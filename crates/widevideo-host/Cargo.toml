@@ -1,0 +1,13 @@
+[package]
+name = "widevideo-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+widevideo-core = { path = "../widevideo-core" }
+widevideo-project = { path = "../widevideo-project" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+roxmltree.workspace = true

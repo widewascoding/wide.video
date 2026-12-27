@@ -1,0 +1,7 @@
+# Normalise source text to LF, but keep upstream fixtures and binary media
+# byte-exact across checkouts.
+* text=auto eol=lf
+*.mp4 binary
+*.png binary
+*.kdenlive -text
+*.csv -text

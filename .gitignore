@@ -1,0 +1,17 @@
+/target/
+/artifacts/
+/.cargo/
+*.tmp
+/.qt/
+/build/
+
+# Root launch copy of the Qt editor (mirrored by tools\shell\build.ps1)
+/widevideo-shell.exe
+/*.dll
+/platforms/
+/styles/
+/imageformats/
+/iconengines/
+/generic/
+/tls/
+/networkinformation/
