@@ -35,14 +35,20 @@ QString PlaybackPlayer::resolveFfplay(const QString &explicitPath) {
     if (isExecutableFile(fromEnv)) {
         return QDir::cleanPath(fromEnv);
     }
-    // Kdenlive ships ffplay next to melt; reuse it like the host does.
+    const QDir appDir(QCoreApplication::applicationDirPath());
+    // Prefer the media runtime bundled with the portable package.
+    const QString bundled = appDir.filePath(QStringLiteral("media/bin/ffplay.exe"));
+    if (isExecutableFile(bundled)) {
+        return QDir::cleanPath(bundled);
+    }
+    const QString sibling = appDir.filePath(QStringLiteral("ffplay.exe"));
+    if (isExecutableFile(sibling)) {
+        return QDir::cleanPath(sibling);
+    }
+    // Fall back to Kdenlive when it is installed on this machine.
     const QString kdenlive = QStringLiteral("C:/Program Files/Kdenlive/bin/ffplay.exe");
     if (isExecutableFile(kdenlive)) {
         return kdenlive;
-    }
-    const QString sibling = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("ffplay.exe"));
-    if (isExecutableFile(sibling)) {
-        return sibling;
     }
     return QStandardPaths::findExecutable(QStringLiteral("ffplay"));
 }
@@ -98,7 +104,7 @@ bool PlaybackPlayer::start(const QString &file, const QRect &geometry, QString *
     m_program = resolveFfplay();
     if (m_program.isEmpty()) {
         if (error) {
-            *error = QStringLiteral("ffplay was not found (install Kdenlive or set WIDEVIDEO_FFPLAY)");
+            *error = QStringLiteral("ffplay was not found (use the portable package, install Kdenlive or set WIDEVIDEO_FFPLAY)");
         }
         return false;
     }

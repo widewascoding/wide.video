@@ -1,0 +1,44 @@
+wide.video portable package - third-party media runtime
+==========================================================
+
+The media/ folder in this package contains third-party tools so wide.video can
+preview, probe and render without an installed Kdenlive. These components are
+separate works distributed under their own licenses; wide.video itself remains
+GPL-3.0-or-later (see the package LICENSE file).
+
+Included components
+-------------------
+
+MLT Framework 7.43.0 ("melt", libmlt, libmlt++, MLT modules and data)
+  Source:  https://www.mltframework.org/
+  License: LGPL-2.1-or-later (some modules, including the GPL module,
+           are GPL-2.0-or-later). License texts are in media/licenses/ and
+           the upstream MLT source has full module details.
+
+Kdenlive 26.08.3 MLT modules and data
+  Source:  https://kdenlive.org/
+  License: GPL-2.0-or-later
+
+FFmpeg n8.1.4 shared GPL build (ffmpeg, ffprobe, ffplay and libav* DLLs)
+  Build:   https://github.com/BtbN/FFmpeg-Builds/releases
+           asset: ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip
+  Source:  https://ffmpeg.org/download.html (corresponding commit aa9f7a5289)
+  License: GPL-3.0-or-later. The build enables GPL and version 3 components and
+           does not include nonfree parts. The full license text is in
+           media/licenses/FFmpeg-LICENSE.txt.
+  Note:    The FFmpeg binaries that may be installed alongside Kdenlive on a
+           developer machine were built with --enable-nonfree and are NOT
+           included in this package.
+
+Qt 6.12.0 runtime files (next to melt in media/bin)
+  Source:  https://www.qt.io/
+  License: LGPL-3.0 (text in media/licenses/LGPL-3.0.txt)
+
+Additional runtime libraries in media/bin (including ICU, OpenSSL, Cairo,
+Pixman, FreeType, HarfBuzz, libxml2, SDL2, and audio/codec helper libraries)
+are distributed under their respective open-source licenses (Unicode,
+Apache-2.0, LGPL-2.1-or-later, MIT, BSD and compatible licenses).
+
+The MLT module set bundled here is trimmed to the common Kdenlive editing
+runtime: avformat, core, frei0r, kdenlive, normalize, oldfilm, plus, plusgpl,
+qt6, resample, sdl2, spatialaudio, vidstab and xml.

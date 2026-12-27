@@ -5,6 +5,10 @@
 /.qt/
 /build/
 
+# Portable package archive: too large for GitHub's tracked-file limit;
+# distribute it as a GitHub Release asset (SHA-256 stays tracked)
+/dist/*.zip
+
 # Root launch copy of the Qt editor (mirrored by tools\shell\build.ps1)
 /widevideo-shell.exe
 /*.dll

@@ -55,7 +55,7 @@ enum Commands {
     },
     /// Compare the canonical XML of two Kdenlive projects.
     XmlDiff { left: PathBuf, right: PathBuf },
-    /// Render a project range through Kdenlive's MLT (`melt`) as an oracle or draft.
+    /// Render a project range through MLT (`melt`) as an oracle or draft.
     Render {
         project: PathBuf,
         #[arg(short, long)]
@@ -69,7 +69,7 @@ enum Commands {
         preset: String,
         #[arg(long, default_value_t = 28)]
         crf: u32,
-        /// Path to melt.exe. Defaults to WIDEVIDEO_MELT, the installed Kdenlive build, or PATH.
+        /// Path to melt.exe. Defaults to WIDEVIDEO_MELT, bundled media/bin, the installed Kdenlive build, or PATH.
         #[arg(long)]
         melt: Option<PathBuf>,
         /// Path to ffprobe.exe. Defaults to WIDEVIDEO_FFPROBE, sibling of melt, or PATH.

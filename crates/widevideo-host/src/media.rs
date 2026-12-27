@@ -1,10 +1,10 @@
 //! Render orchestration and media probing.
 //!
-//! Renders go through Kdenlive's own `melt` (MLT) so preview/render parity is
-//! anchored to the target build. Tool resolution order: explicit argument ->
-//! environment variable (`WIDEVIDEO_MELT`, `WIDEVIDEO_FFPROBE`, `WIDEVIDEO_FFMPEG`) -> the
-//! installed Kdenlive `bin` directory -> sibling of `melt`/current executable
-//! -> `PATH`.
+//! Renders go through MLT's `melt` so preview/render parity is anchored to the
+//! target build. Tool resolution order: explicit argument -> environment
+//! variable (`WIDEVIDEO_MELT`, `WIDEVIDEO_FFPROBE`, `WIDEVIDEO_FFMPEG`) ->
+//! bundled `media/bin` or sibling of the current executable -> the installed
+//! Kdenlive `bin` directory -> `PATH`.
 
 use crate::error::HostError;
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,31 @@ use std::sync::mpsc;
 pub fn default_kdenlive_bin(name: &str) -> Option<PathBuf> {
     let base = PathBuf::from(r"C:\Program Files\Kdenlive\bin").join(name);
     base.exists().then_some(base)
+}
+
+/// Directories that may hold bundled media tools, in priority order.
+///
+/// The portable package puts `melt.exe`, `ffmpeg.exe`, `ffprobe.exe` and
+/// `ffplay.exe` in `media/bin` next to `widevideo.exe`. A plain sibling
+/// executable and an executable living in a `bin` folder beside `media/bin`
+/// are also recognised for development builds.
+fn bundled_tool_candidates(exe_dir: &Path, file_name: &str) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let media_bin = exe_dir.join("media").join("bin").join(file_name);
+    candidates.push(media_bin);
+    candidates.push(exe_dir.join(file_name));
+    if let Some(parent) = exe_dir.parent() {
+        candidates.push(parent.join("media").join("bin").join(file_name));
+    }
+    candidates
+}
+
+fn find_bundled_tool(file_name: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    bundled_tool_candidates(dir, file_name)
+        .into_iter()
+        .find(|candidate| candidate.is_file())
 }
 
 pub fn resolve_tool(
@@ -33,17 +58,11 @@ pub fn resolve_tool(
             return PathBuf::from(value);
         }
     }
-    if let Some(path) = default_kdenlive_bin(installed_name) {
+    if let Some(path) = find_bundled_tool(file_name) {
         return path;
     }
-    // Look next to the current executable (useful for bundled releases).
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(file_name);
-            if sibling.exists() {
-                return sibling;
-            }
-        }
+    if let Some(path) = default_kdenlive_bin(installed_name) {
+        return path;
     }
     PathBuf::from(file_name)
 }
@@ -63,10 +82,15 @@ pub fn resolve_sibling_tool(
         }
     }
     if let Some(dir) = main_tool.parent() {
-        let candidate = dir.join(sibling_name);
-        if candidate.exists() {
-            return candidate;
+        if !dir.as_os_str().is_empty() {
+            let candidate = dir.join(sibling_name);
+            if candidate.is_file() {
+                return candidate;
+            }
         }
+    }
+    if let Some(path) = find_bundled_tool(sibling_name) {
+        return path;
     }
     if let Some(path) = default_kdenlive_bin(sibling_name) {
         return path;
@@ -1949,6 +1973,21 @@ mod tests {
         );
         assert_eq!(parse_melt_progress("mlt_repository_init: failed to dlopen"), None);
         assert_eq!(parse_melt_progress("Current Frame: x, percentage: 1"), None);
+    }
+
+    #[test]
+    fn bundled_tool_candidates_prefer_media_bin() {
+        let exe_dir = Path::new("C:/apps/widevideo");
+        let candidates = bundled_tool_candidates(exe_dir, "melt.exe");
+        assert_eq!(
+            candidates[0],
+            exe_dir.join("media").join("bin").join("melt.exe")
+        );
+        assert_eq!(candidates[1], exe_dir.join("melt.exe"));
+        assert_eq!(
+            candidates[2],
+            Path::new("C:/apps").join("media").join("bin").join("melt.exe")
+        );
     }
 
     #[test]

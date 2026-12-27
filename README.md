@@ -218,7 +218,8 @@ text, size and colour picker); titles show as their own Library kind.
   Timeline > Use Proxies for Preview (persisted, default on); real-time playback of short
   proxy-first preview clips in the project viewer (rendered with
   `preview.playback`, played by `ffplay` located via `WIDEVIDEO_FFPLAY` /
-  Kdenlive bin / exe sibling / PATH, with stepped-timer fallback); a Render
+  bundled `media/bin` / exe sibling / Kdenlive bin / PATH, with stepped-timer
+  fallback); a Render
   Queue inspector tab (job list, counts, Cancel Job, background Run Queue
   worker) and a render dialog with export presets plus MP4 / PNG image-sequence
   format (the sequence pattern like `frame-%05d.png` is validated and audio is
@@ -419,25 +420,38 @@ the leftover lock file is reported as `stale` and the next writer takes over.
 
 ### Packaging (Windows, portable)
 
-A prebuilt portable bundle is included at
-`dist/widevideo-0.1.0-windows-x64.zip` (with `dist/SHA256SUMS.txt`). To rebuild
-it from source:
+A prebuilt portable bundle is built to `dist/widevideo-0.1.0-windows-x64.zip`
+(checksum in `dist/SHA256SUMS.txt`). The archive is roughly 150 MB because it
+bundles the MLT/FFmpeg media runtime, which exceeds GitHub's 100 MB per-file
+limit for tracked files, so `dist/*.zip` is git-ignored: attach the ZIP to a
+GitHub Release when publishing. To rebuild it from source:
 
 ```powershell
 .\tools\shell\build.ps1                # once: builds/deploys the Qt shell into build\shell
+.\tools\package\fetch-ffmpeg.ps1        # once: downloads the GPL shared FFmpeg 8.1 build
 .\tools\package\package.ps1             # builds release widevideo.exe, stages, hashes and zips
 ```
 
 `tools\package\package.ps1` builds `target\release\widevideo.exe`, then stages
 `widevideo.exe`, `widevideo-shell.exe`, the windeployqt Qt 6 runtime (DLLs plus
 `platforms`, `styles`, `imageformats`, `iconengines`, `generic`, `tls`,
-`networkinformation`), `README.md`, `LICENSE`, `MANIFEST.json` and `SHA256SUMS.txt` into
-`artifacts\package\widevideo-<version>-windows-x64\`. It runs each staged binary
-with `--version` from the staged folder (the shell under the offscreen
-platform) and writes `artifacts\package\widevideo-<version>-windows-x64.zip`.
+`networkinformation`), the bundled media runtime under `media\`, `README.md`,
+`LICENSE`, `THIRD-PARTY-NOTICES.txt`, `MANIFEST.json` and `SHA256SUMS.txt` into
+`artifacts\package\widevideo-<version>-windows-x64\`. The media runtime carries
+MLT (`melt.exe`, the core MLT plugins and data) from an installed Kdenlive and
+FFmpeg (`ffmpeg.exe`, `ffprobe.exe`, `ffplay.exe` and shared libraries) from the
+redistributable GPL shared build fetched by `fetch-ffmpeg.ps1`; Kdenlive's own
+`--enable-nonfree` FFmpeg binaries are never packaged. Pass `-MediaSource` or
+`-FfmpegSource` to use different local folders (or set `KDENLIVE_DIR` for
+Kdenlive). The script verifies `melt`, `ffmpeg`, the FFmpeg license status and a
+tiny melt render from the staged folder, runs each staged wide.video binary
+with `--version`, and writes `artifacts\package\widevideo-<version>-windows-x64.zip`
+(copy it to `dist\` and record its SHA-256 in `dist\SHA256SUMS.txt`).
 There is no installer or code signing yet; extract the ZIP and run
 `widevideo-shell.exe --project <file.kdenlive>` (it finds the sibling
-`widevideo.exe`).
+`widevideo.exe` and the bundled `media\bin` tools; `WIDEVIDEO_MELT`,
+`WIDEVIDEO_FFMPEG`, `WIDEVIDEO_FFPROBE` and `WIDEVIDEO_FFPLAY` still override
+them).
 
 ### Desktop shell (Qt 6)
 
@@ -508,7 +522,7 @@ crates/widevideo-cli/        `widevideo` binary
 shell/                  Qt 6 desktop shell (`widevideo-shell`)
 tools/oracle/           melt baseline + edit-then-render oracle harnesses
 tools/shell/            Qt shell build + headless smoke scripts
-tools/package/          portable Windows package (release binary + Qt shell + manifest)
+tools/package/          portable Windows package (release binary + Qt shell + bundled media runtime + manifest)
 tools/parity/           ledger generator for installed Kdenlive resources
 tests/corpus/           small Kdenlive fixtures from KDE/kdenlive (GPL-3.0)
 docs/                   plan, status, parity ledger, ADRs
@@ -517,8 +531,11 @@ docs/                   plan, status, parity ledger, ADRs
 
 ## Current limits
 
-- Rendering goes through the installed Kdenlive `melt`; there is no native Rust
-  preview/render pipeline yet.
+- Rendering goes through the bundled MLT `melt` (or an explicit override);
+  there is no native Rust preview/render pipeline yet. The bundled runtime trims
+  optional MLT plugins (OpenCV, Glaxnimate, LADSPA, OpenFX, DeckLink, Xine,
+  RtAudio, SoX); projects that need those filters still require a full MLT
+  install.
 - The model ↔ XML bridge covers tracks (including mute/hide/lock), clips,
   splits/trims/moves/ripple/insert/overwrite/duplicate, zone, user timeline
   transitions, and user clip/track effects with their static parameters,
@@ -542,8 +559,8 @@ docs/                   plan, status, parity ledger, ADRs
   automatic restore path. Save-backup rotation covers the previous 5 saves per
   output file. Event rotation keeps one previous log file, so older events are
   dropped once two generations exist. Packaging produces an unsigned portable
-  ZIP (no installer, no code signing, no auto-update), and the shell currently
-  needs a `melt`/`ffmpeg` setup separately for preview/render.
+  ZIP (no installer, no code signing, no auto-update) with the MLT/FFmpeg media
+  runtime bundled for preview and render.
 - The Qt shell plays back by stepping the playhead and refreshing still frames
   through `melt` (no live video/audio playback), edits static effect params
   but not keyframes, lists pending approvals only, and lacks track
@@ -561,3 +578,6 @@ See [docs/STATUS.md](docs/STATUS.md) for the milestone checklist.
 
 GPL-3.0-or-later. Kdenlive is GPL-3.0; the fixtures under
 `tests/corpus/kdenlive-dataset` come from KDE/kdenlive and retain that license.
+The portable package bundles third-party MLT, Kdenlive MLT modules, Qt and
+FFmpeg binaries under their own licenses; see `media/THIRD-PARTY-NOTICES.txt`
+and `media/licenses/` in the extracted package.
