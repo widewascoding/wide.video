@@ -13,10 +13,6 @@ an all-in-one, Final Cut Pro-inspired editor (replacing DaVinci Resolve and
 After Effects) for cinematic short-form content; Kdenlive round-trip/render
 compatibility is now a secondary (P2) format concern, not the product lens.
 
-**Roadmaps:** we follow the **Main** roadmap (usable working prototype, M1–M8);
-everything else is on the Future roadmap — see
-[docs/ROADMAP.md](docs/ROADMAP.md).
-
 **Status:** M1 "The Cut" is usable from the CLI, local IPC and a first Qt 6
 desktop shell slice (bin, project monitor, timeline). The first M2 slice adds
 timeline markers and guide categories across the model, bridge, CLI and
