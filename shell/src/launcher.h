@@ -15,6 +15,7 @@ class QLabel;
 class QMenu;
 class QPushButton;
 class QScrollArea;
+class QSpinBox;
 class QToolButton;
 class QVBoxLayout;
 
@@ -60,10 +61,13 @@ struct LauncherProfile {
     int width = 0;
     int height = 0;
     int fps = 0;
+    int fpsDen = 1;
 };
 
 /// Linked Aspect ratio, Resolution and Frame rate dropdowns shared by the New
-/// Project dialog and the combined Settings dialog.
+/// Project dialog and the combined Settings dialog. Resolution and Frame rate
+/// each offer a Custom... entry that reveals width/height and fps num/den
+/// spin boxes for sizes and fractional rates outside the presets.
 class ProjectProfileFields {
 public:
     ProjectProfileFields(QWidget *parent, const LauncherProfile &seed,
@@ -73,15 +77,35 @@ public:
     QComboBox *aspectField() const;
     QComboBox *resolutionField() const;
     QComboBox *fpsField() const;
+    /// Field widgets for form rows: the resolution/fps dropdown with the
+    /// custom entry fields underneath (hidden until Custom... is chosen).
+    QWidget *resolutionEditor() const;
+    QWidget *fpsEditor() const;
     LauncherProfile profile() const;
+    /// Reset every field to the given profile, including presets/custom mode.
+    void setProfile(const LauncherProfile &profile);
 
 private:
     void populateResolutions(const QString &aspect);
+    void updateCustomRows();
+    void updateCustomAspect();
+    bool resolutionIsCustom() const;
+    bool fpsIsCustom() const;
 
     LauncherProfile m_seed;
     QComboBox *m_aspect = nullptr;
     QComboBox *m_resolution = nullptr;
     QComboBox *m_fps = nullptr;
+    QWidget *m_resolutionEditor = nullptr;
+    QWidget *m_fpsEditor = nullptr;
+    QWidget *m_sizeRow = nullptr;
+    QWidget *m_rateRow = nullptr;
+    QSpinBox *m_width = nullptr;
+    QSpinBox *m_height = nullptr;
+    QSpinBox *m_fpsNum = nullptr;
+    QSpinBox *m_fpsDen = nullptr;
+    QLabel *m_customAspect = nullptr;
+    QString m_baseAspect;
 };
 
 struct RecentProject {

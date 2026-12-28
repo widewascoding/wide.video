@@ -522,6 +522,7 @@ $launcherRequired = @(
     'templates=6',
     'new_dialog=1',
     'new_dialog_rejects=1',
+    'new_dialog_custom=1',
     'launcher_copy=1',
     'settings_copy=1',
     'settings_dialog=1',
@@ -538,7 +539,8 @@ $launcherRequired = @(
     'prepare_session=1',
     'prepare_archive=1',
     'prepare_errors=1',
-    'prepare_custom=1'
+    'prepare_custom=1',
+    'prepare_ntsc=1'
 )
 foreach ($needle in $launcherRequired) {
     if ("$launcherLine".IndexOf($needle) -lt 0) { throw "launcher smoke assertion failed ($needle): $launcherLine" }

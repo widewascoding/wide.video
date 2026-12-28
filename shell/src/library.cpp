@@ -367,7 +367,7 @@ void LibraryDelegate::paint(QPainter *painter, const QStyleOptionViewItem &optio
         chipPath.addRoundedRect(QRectF(chip), 4.5, 4.5);
         if (proxy == QLatin1String("proxied")) {
             painter->fillPath(chipPath, c.accent);
-            painter->setPen(dark ? QColor(0x0b, 0x12, 0x20) : QColor(255, 255, 255));
+            painter->setPen(Theme::onAccentColor());
         } else if (stale) {
             // Amber warning chip: the source media changed after the proxy was
             // built, so the proxy needs a rebuild to match it again.
@@ -444,7 +444,7 @@ void LibraryDelegate::paint(QPainter *painter, const QStyleOptionViewItem &optio
         QPainterPath badgePath;
         badgePath.addRoundedRect(QRectF(badge), 3.5, 3.5);
         painter->fillPath(badgePath, c.accent);
-        painter->setPen(dark ? QColor(0x0b, 0x12, 0x20) : QColor(255, 255, 255));
+        painter->setPen(Theme::onAccentColor());
         painter->drawText(badge, Qt::AlignCenter, usedText);
         painter->setFont(option.font);
     }

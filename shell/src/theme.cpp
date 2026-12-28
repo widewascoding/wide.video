@@ -145,11 +145,11 @@ QString buildStyleSheet(const Theme::Colors &c, bool dark, bool compact) {
     const QString input = c.inputBg.name();
     const QString hover = c.hoverBg.name();
     const QString card = c.cardBg.name();
-    // Text/icon colour that sits on top of the accent fill. The dark theme's
-    // accent is a light blue, so it takes near-black ink; the light theme's
-    // deeper blue takes white ink.
-    const QString onAccent = dark ? QStringLiteral("#0b1220") : QStringLiteral("#ffffff");
-    const QString accentHover = dark ? QStringLiteral("#409cff") : QStringLiteral("#004fa8");
+    // Text/icon colour that sits on top of the accent fill: white in both
+    // themes so blue buttons read the same everywhere.
+    const QString onAccent = Theme::onAccentColor().name();
+    // Hover deepens the accent a little so white ink keeps its contrast.
+    const QString accentHover = dark ? QStringLiteral("#0071e3") : QStringLiteral("#004fa8");
     QString sheet = QStringLiteral(R"(
 QMainWindow { background: %PANEL%; color: %TEXT%; }
 QDialog { background: %WIN%; color: %TEXT%; }
@@ -183,7 +183,7 @@ QToolBar[pill="true"] QToolButton:pressed { background: %ACCENT%; color: %ONACCE
 QToolBar[pill="true"] QToolButton:checked { background: %ACCENT%; color: %ONACCENT%; border-radius: 13px; }
 QToolBar[corner="true"] { background: transparent; border: none; padding: 0; }
 QToolBar[corner="true"] QToolButton {
-    background: %ACCENT%; border: none; border-radius: 15px; padding: 0;
+    background: %ACCENT%; color: %ONACCENT%; border: none; border-radius: 15px; padding: 0;
     min-width: 30px; max-width: 30px; min-height: 30px; max-height: 30px;
 }
 QToolBar[corner="true"] QToolButton:hover { background: %ACCENTHOVER%; }
@@ -203,7 +203,7 @@ QToolBar#timelineToolbar QToolButton:pressed, QToolBar#timelineToolbarRight QToo
     background: %ACCENTSOFT%;
 }
 QToolBar#timelineToolbar QToolButton:checked, QToolBar#timelineToolbarRight QToolButton:checked {
-    background: %ACCENT%; border-radius: 11px;
+    background: %ACCENT%; color: %ONACCENT%; border-radius: 11px;
 }
 QToolBar#timelineToolbar::separator, QToolBar#timelineToolbarRight::separator {
     width: 1px; background: %LINE%; margin: 5px 4px;
@@ -525,6 +525,10 @@ const Colors &colors() {
     return g_dark ? kDark : kLight;
 }
 
+QColor onAccentColor() {
+    return QColor(0xff, 0xff, 0xff);
+}
+
 bool resolveDark(const QString &preference) {
     const QString value = preference.trimmed().toLower();
     if (value == QLatin1String("light")) {
@@ -618,7 +622,7 @@ void apply(QApplication &app, bool dark, bool compact) {
     palette.setColor(QPalette::Button, c.cardBg);
     palette.setColor(QPalette::ButtonText, c.text);
     palette.setColor(QPalette::Highlight, c.accent);
-    palette.setColor(QPalette::HighlightedText, dark ? QColor(0x0b, 0x12, 0x20) : QColor(0xff, 0xff, 0xff));
+    palette.setColor(QPalette::HighlightedText, Theme::onAccentColor());
     palette.setColor(QPalette::ToolTipBase, c.panelAlt);
     palette.setColor(QPalette::ToolTipText, c.text);
     palette.setColor(QPalette::PlaceholderText, c.textFaint);

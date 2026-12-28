@@ -2132,8 +2132,8 @@ SettingsDialog::SettingsDialog(const QString &widevideoPath, const QJsonObject &
 
     auto *defaultForm = makeForm();
     defaultForm->addRow(QStringLiteral("Aspect ratio"), m_defaultProfile->aspectField());
-    defaultForm->addRow(QStringLiteral("Resolution"), m_defaultProfile->resolutionField());
-    defaultForm->addRow(QStringLiteral("Frame rate"), m_defaultProfile->fpsField());
+    defaultForm->addRow(QStringLiteral("Resolution"), m_defaultProfile->resolutionEditor());
+    defaultForm->addRow(QStringLiteral("Frame rate"), m_defaultProfile->fpsEditor());
     projectLayout->addLayout(defaultForm);
 
     auto *defaultHint = new QLabel(
@@ -2174,7 +2174,7 @@ SettingsDialog::SettingsDialog(const QString &widevideoPath, const QJsonObject &
         const QJsonObject rate = projectProfile.value(QStringLiteral("frame_rate")).toObject();
         m_fpsNum = new QSpinBox(projectPage);
         m_fpsNum->setObjectName(QStringLiteral("settingsProjectFpsNum"));
-        m_fpsNum->setRange(1, 240);
+        m_fpsNum->setRange(1, 100000);
         m_fpsNum->setValue(rate.value(QStringLiteral("num")).toInt(25));
         m_fpsDen = new QSpinBox(projectPage);
         m_fpsDen->setObjectName(QStringLiteral("settingsProjectFpsDen"));
@@ -2324,7 +2324,7 @@ SettingsDialog::SettingsDialog(const QString &widevideoPath, const QJsonObject &
     cancel->setObjectName(QStringLiteral("settingsCancel"));
     auto *save = new QPushButton(QStringLiteral("Save Settings"), this);
     save->setObjectName(QStringLiteral("settingsSave"));
-    Icons::setButtonIcon(save, QStringLiteral("check"), 16, true, QColor(QStringLiteral("#081018")));
+    Icons::setButtonIcon(save, QStringLiteral("check"), 16, true, Theme::onAccentColor());
     save->setDefault(true);
     connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
     connect(save, &QPushButton::clicked, this, &SettingsDialog::accept);
@@ -2621,34 +2621,8 @@ void SettingsDialog::resetCategoryIndex(int index) {
         }
     } else if (index == 1) {
         if (m_defaultProfile) {
-            const LauncherProfile defaults{QStringLiteral("16:9"), 1920, 1080, 25};
-            QComboBox *aspect = m_defaultProfile->aspectField();
-            QComboBox *resolution = m_defaultProfile->resolutionField();
-            QComboBox *fps = m_defaultProfile->fpsField();
-            if (aspect) {
-                const int aspectIndex = aspect->findText(defaults.aspectRatio);
-                aspect->setCurrentIndex(aspectIndex >= 0 ? aspectIndex : 0);
-            }
-            if (resolution) {
-                int match = -1;
-                for (int i = 0; i < resolution->count(); ++i) {
-                    if (resolution->itemData(i, Qt::UserRole).toInt() == defaults.width
-                        && resolution->itemData(i, Qt::UserRole + 1).toInt() == defaults.height) {
-                        match = i;
-                        break;
-                    }
-                }
-                if (match < 0) {
-                    match = qMin(2, resolution->count() - 1);
-                }
-                if (match >= 0) {
-                    resolution->setCurrentIndex(match);
-                }
-            }
-            if (fps) {
-                const int fpsIndex = fps->findData(defaults.fps);
-                fps->setCurrentIndex(fpsIndex >= 0 ? fpsIndex : 0);
-            }
+            m_defaultProfile->setProfile(
+                LauncherProfile{QStringLiteral("16:9"), 1920, 1080, 25});
         }
         if (m_hasProject && m_width && m_height && m_fpsNum && m_fpsDen) {
             const int width = m_base.value(QStringLiteral("width")).toInt(1920);
@@ -2768,6 +2742,7 @@ void SettingsDialog::accept() {
     settings.setValue(QStringLiteral("launcher/defaultWidth"), chosen.width);
     settings.setValue(QStringLiteral("launcher/defaultHeight"), chosen.height);
     settings.setValue(QStringLiteral("launcher/defaultFps"), chosen.fps);
+    settings.setValue(QStringLiteral("launcher/defaultFpsDen"), chosen.fpsDen > 0 ? chosen.fpsDen : 1);
     settings.setValue(QStringLiteral("ui/theme"), themeValue);
     settings.setValue(QStringLiteral("ui/density"), densityValue);
     settings.setValue(QStringLiteral("launcher/widevideoExe"), QDir::cleanPath(exe));

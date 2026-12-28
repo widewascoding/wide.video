@@ -1642,3 +1642,30 @@ passing, including the core, host and project suites. `tools/shell/build.ps1
 `icons_count=74`, `palette_all=46` and `loop_zone_ok=1`. The first smoke run
 failed only the timing-sensitive loop check and passed without code changes
 on immediate rerun.
+
+## White-on-blue buttons and custom profile controls (2026-12-28)
+
+Text and icons on accent-blue buttons and chips are now white in both
+themes, including New Project, the launcher badges, checked timeline
+toolbar buttons and painted empty-state actions. The dark-theme accent
+hover colour was darkened to `#0071e3` to keep white text readable.
+
+The New Project dialog and the Settings default-profile form now share a
+resolution and frame-rate editor with a `Custom...` entry in each combo.
+Choosing Custom reveals width/height spin boxes (16-16384) and a frame-rate
+numerator/denominator pair (1-100000 over 1-1001, effective 1-240 fps),
+including NTSC rates such as 30000/1001. Custom resolutions derive a
+reduced aspect ratio, add it to the aspect combo when it is not a standard
+ratio and return to the previous aspect when Custom is left. Settings
+persists `launcher/defaultFpsDen`, and Reset Category / Reset All restore
+the 1920x1080 25 fps default through the shared field editor.
+
+Verification: `tools/shell/build.ps1` exited 0 and relinked
+`widevideo-shell.exe`. `widevideo-shell.exe --launcher-smoke
+artifacts\shell\launcher-smoke.png --widevideo
+target\release\widevideo.exe` exited 0 with `LAUNCHER_OK`, every prior token
+still 1, and new tokens `new_dialog_custom=1` and `prepare_ntsc=1`; the
+1920x1200 30000/1001 session generated `working.kdenlive` with the expected
+size, rate and 8:5 display aspect. The screenshot was inspected and shows
+the white New Project label and icon on the blue button. The full editor
+smoke (`tools/shell/smoke.ps1`) was not rerun after this final edit.

@@ -1577,7 +1577,7 @@ MainWindow::MainWindow(QWidget *parent)
     approvalButtons->setSpacing(6);
     QPushButton *btnApprove = new QPushButton(QStringLiteral("Approve"), approvalsHost);
     btnApprove->setObjectName(QStringLiteral("primaryButton"));
-    Icons::setButtonIcon(btnApprove, QStringLiteral("check"), 14, true, QColor(QStringLiteral("#081018")));
+    Icons::setButtonIcon(btnApprove, QStringLiteral("check"), 14, true, Theme::onAccentColor());
     QPushButton *btnReject = new QPushButton(QStringLiteral("Reject"), approvalsHost);
     Icons::setButtonIcon(btnReject, QStringLiteral("x"), 14);
     approvalButtons->addWidget(btnApprove);
@@ -1604,7 +1604,7 @@ MainWindow::MainWindow(QWidget *parent)
     snapButtons->setSpacing(6);
     auto *btnSaveSnap = new QPushButton(QStringLiteral("Save Snapshot"), snapshotsHost);
     btnSaveSnap->setObjectName(QStringLiteral("primaryButton"));
-    Icons::setButtonIcon(btnSaveSnap, QStringLiteral("camera"), 14, true, QColor(QStringLiteral("#081018")));
+    Icons::setButtonIcon(btnSaveSnap, QStringLiteral("camera"), 14, true, Theme::onAccentColor());
     auto *btnRestoreSnap = new QPushButton(QStringLiteral("Restore as Copy"), snapshotsHost);
     Icons::setButtonIcon(btnRestoreSnap, QStringLiteral("history"), 14);
     btnRestoreSnap->setToolTip(QStringLiteral("Restore the selected snapshot as a new session copy; the current session is untouched"));
@@ -1675,7 +1675,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_btnRunQueue = new QPushButton(QStringLiteral("Run Queue"), queueHost);
     m_btnRunQueue->setObjectName(QStringLiteral("primaryButton"));
     m_btnRunQueue->setToolTip(QStringLiteral("Render queued jobs in the background, one at a time"));
-    Icons::setButtonIcon(m_btnRunQueue, QStringLiteral("play"), 14, true, QColor(QStringLiteral("#081018")));
+    Icons::setButtonIcon(m_btnRunQueue, QStringLiteral("play"), 14, true, Theme::onAccentColor());
     m_btnCancelQueue = new QPushButton(QStringLiteral("Cancel Job"), queueHost);
     Icons::setButtonIcon(m_btnCancelQueue, QStringLiteral("square"), 14);
     m_btnCancelQueue->setToolTip(QStringLiteral("Cancel the selected job while it is still waiting"));
@@ -2112,8 +2112,7 @@ MainWindow::MainWindow(QWidget *parent)
         renderButton->setToolButtonStyle(Qt::ToolButtonIconOnly);
         renderButton->setIconSize(QSize(17, 17));
         renderButton->setFixedSize(30, 30);
-        const QColor onAccent = Theme::isDark() ? QColor(0x0b, 0x12, 0x20) : QColor(0xff, 0xff, 0xff);
-        renderButton->setIcon(Icons::icon(QStringLiteral("clapperboard"), onAccent));
+        renderButton->setIcon(Icons::icon(QStringLiteral("clapperboard"), Theme::onAccentColor()));
         renderButton->setToolTip(QStringLiteral("Open the Render dialog (Ctrl+Enter)"));
         renderButton->setAccessibleName(QStringLiteral("Render"));
         renderButton->setAccessibleDescription(QStringLiteral("Open the Render dialog (Ctrl+Enter)"));

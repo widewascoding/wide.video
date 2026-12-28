@@ -50,7 +50,7 @@ QByteArray svgSource(const QString &name) {
 
 // Matches the %ONACCENT% token in theme.cpp.
 QColor onAccentColor() {
-    return Theme::isDark() ? QColor(0x0b, 0x12, 0x20) : QColor(0xff, 0xff, 0xff);
+    return Theme::onAccentColor();
 }
 
 QColor resolveColor(QIcon::Mode mode, QIcon::State state, const QColor &fixedColor,

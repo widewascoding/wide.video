@@ -42,6 +42,8 @@ struct Colors {
 
 bool isDark();
 const Colors &colors();
+/// Text and icon colour used on top of the accent fill in both themes.
+QColor onAccentColor();
 
 /// Resolve a stored ui/theme preference. "dark" and "light" are manual
 /// overrides; anything else ("system") follows the Windows color scheme.

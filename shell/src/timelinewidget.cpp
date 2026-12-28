@@ -1593,7 +1593,7 @@ void TimelineWidget::paintEvent(QPaintEvent *event) {
             painter.setPen(Qt::NoPen);
             painter.setBrush(c.accent);
             painter.drawRoundedRect(QRectF(button), 7.0, 7.0);
-            painter.setPen(dark ? QColor(0x0b, 0x12, 0x20) : QColor(0xff, 0xff, 0xff));
+            painter.setPen(Theme::onAccentColor());
             painter.drawText(button, Qt::AlignCenter, emptyActionText());
             painter.setFont(baseFont);
         }

@@ -37,6 +37,7 @@
 #include <QScrollArea>
 #include <QSettings>
 #include <QSignalBlocker>
+#include <QSpinBox>
 #include <QStackedWidget>
 #include <QStandardPaths>
 #include <QStyleHints>
@@ -161,12 +162,42 @@ const QList<int> &fpsChoices() {
     return list;
 }
 
-bool isKnownAspect(const QString &aspect) {
-    return aspectChoices().contains(aspect);
+bool isSupportedFrameRate(int num, int den) {
+    if (num < 1 || num > 100000 || den < 1 || den > 1001) {
+        return false;
+    }
+    // Keep the effective rate between 1 and 240 fps.
+    return num >= den && num <= 240 * den;
 }
 
-bool isKnownFps(int fps) {
-    return fpsChoices().contains(fps);
+int gcdInt(int a, int b) {
+    a = qAbs(a);
+    b = qAbs(b);
+    while (b != 0) {
+        const int t = a % b;
+        a = b;
+        b = t;
+    }
+    return a > 0 ? a : 1;
+}
+
+QString reducedAspect(int width, int height) {
+    const int w = qMax(1, width);
+    const int h = qMax(1, height);
+    const int g = gcdInt(w, h);
+    return QStringLiteral("%1:%2").arg(w / g).arg(h / g);
+}
+
+QString profileLabel(const LauncherProfile &profile) {
+    const int den = profile.fpsDen > 0 ? profile.fpsDen : 1;
+    if (den == 1) {
+        return QStringLiteral("%1x%2 %3 fps").arg(profile.width).arg(profile.height).arg(profile.fps);
+    }
+    return QStringLiteral("%1x%2 %3/%4 fps")
+        .arg(profile.width)
+        .arg(profile.height)
+        .arg(profile.fps)
+        .arg(den);
 }
 
 class NewProjectDialog : public FramelessDialog {
@@ -176,7 +207,7 @@ public:
         setObjectName(QStringLiteral("launcherNewDialog"));
         setWindowTitle(QStringLiteral("New Project"));
         setModal(true);
-        setMinimumWidth(420);
+        setMinimumWidth(460);
 
         auto *layout = new QVBoxLayout(this);
         layout->setContentsMargins(22, 20, 22, 18);
@@ -222,8 +253,8 @@ public:
                                              QStringLiteral("projectResolution"),
                                              QStringLiteral("projectFps"));
         form->addRow(QStringLiteral("Aspect ratio"), m_profile->aspectField());
-        form->addRow(QStringLiteral("Resolution"), m_profile->resolutionField());
-        form->addRow(QStringLiteral("Frame rate"), m_profile->fpsField());
+        form->addRow(QStringLiteral("Resolution"), m_profile->resolutionEditor());
+        form->addRow(QStringLiteral("Frame rate"), m_profile->fpsEditor());
 
         layout->addLayout(form);
 
@@ -242,7 +273,7 @@ public:
         cancel->setObjectName(QStringLiteral("newProjectCancel"));
         auto *create = new QPushButton(QStringLiteral("Create Project"), this);
         create->setObjectName(QStringLiteral("newProjectCreate"));
-        Icons::setButtonIcon(create, QStringLiteral("folder-plus"), 16, true, QColor(QStringLiteral("#081018")));
+        Icons::setButtonIcon(create, QStringLiteral("folder-plus"), 16, true, Theme::onAccentColor());
         create->setDefault(true);
         connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
         connect(create, &QPushButton::clicked, this, &NewProjectDialog::accept);
@@ -283,10 +314,13 @@ public:
         const int width = selected.width;
         const int height = selected.height;
         const int fps = selected.fps;
+        const int fpsDen = selected.fpsDen > 0 ? selected.fpsDen : 1;
         m_request = LauncherRequest();
         m_request.kind = LauncherRequest::Kind::NewFromTemplate;
-        m_request.templateId = QStringLiteral("launcher-%1x%2-%3").arg(width).arg(height).arg(fps);
-        m_request.templateLabel = QStringLiteral("%1x%2 %3 fps").arg(width).arg(height).arg(fps);
+        m_request.templateId = fpsDen == 1
+            ? QStringLiteral("launcher-%1x%2-%3").arg(width).arg(height).arg(fps)
+            : QStringLiteral("launcher-%1x%2-%3x%4").arg(width).arg(height).arg(fps).arg(fpsDen);
+        m_request.templateLabel = profileLabel(selected);
         m_request.projectName = name;
         m_request.baseDir = absoluteFolder;
         m_request.aspectRatio = aspect;
@@ -295,7 +329,7 @@ public:
         m_request.width = width;
         m_request.height = height;
         m_request.fpsNum = fps;
-        m_request.fpsDen = 1;
+        m_request.fpsDen = fpsDen;
         QDialog::accept();
     }
 
@@ -318,6 +352,10 @@ ProjectProfileFields::ProjectProfileFields(QWidget *parent, const LauncherProfil
                                            const QString &aspectName, const QString &resolutionName,
                                            const QString &fpsName)
     : m_seed(seed) {
+    if (m_seed.fpsDen <= 0) {
+        m_seed.fpsDen = 1;
+    }
+
     m_aspect = new QComboBox(parent);
     m_aspect->setObjectName(aspectName);
     m_aspect->setAccessibleName(QStringLiteral("Aspect ratio"));
@@ -326,34 +364,275 @@ ProjectProfileFields::ProjectProfileFields(QWidget *parent, const LauncherProfil
     m_resolution = new QComboBox(parent);
     m_resolution->setObjectName(resolutionName);
     m_resolution->setAccessibleName(QStringLiteral("Resolution"));
+    m_resolution->setToolTip(QStringLiteral("Frame size preset, or Custom to type width and height"));
+
+    QString widthName = resolutionName;
+    QString heightName = resolutionName;
+    if (widthName.contains(QStringLiteral("Resolution"))) {
+        widthName.replace(QStringLiteral("Resolution"), QStringLiteral("Width"));
+        heightName.replace(QStringLiteral("Resolution"), QStringLiteral("Height"));
+    } else {
+        widthName += QStringLiteral("Width");
+        heightName += QStringLiteral("Height");
+    }
+    m_width = new QSpinBox(parent);
+    m_width->setObjectName(widthName);
+    m_width->setAccessibleName(QStringLiteral("Custom width"));
+    m_width->setToolTip(QStringLiteral("Frame width in pixels (16-16384)"));
+    m_width->setRange(16, 16384);
+    m_width->setValue(qBound(16, m_seed.width > 0 ? m_seed.width : 1920, 16384));
+    m_width->setMinimumWidth(82);
+
+    m_height = new QSpinBox(parent);
+    m_height->setObjectName(heightName);
+    m_height->setAccessibleName(QStringLiteral("Custom height"));
+    m_height->setToolTip(QStringLiteral("Frame height in pixels (16-16384)"));
+    m_height->setRange(16, 16384);
+    m_height->setValue(qBound(16, m_seed.height > 0 ? m_seed.height : 1080, 16384));
+    m_height->setMinimumWidth(82);
+
+    m_customAspect = new QLabel(parent);
+    m_customAspect->setObjectName(resolutionName + QStringLiteral("AspectHint"));
+    m_customAspect->setAccessibleName(QStringLiteral("Custom aspect ratio"));
+
+    m_sizeRow = new QWidget(parent);
+    m_sizeRow->setObjectName(resolutionName + QStringLiteral("Custom"));
+    auto *sizeLayout = new QHBoxLayout(m_sizeRow);
+    sizeLayout->setContentsMargins(0, 0, 0, 0);
+    sizeLayout->setSpacing(5);
+    sizeLayout->addWidget(m_width, 1);
+    sizeLayout->addWidget(new QLabel(QStringLiteral("x"), m_sizeRow), 0);
+    sizeLayout->addWidget(m_height, 1);
+    sizeLayout->addWidget(m_customAspect, 0);
+
+    m_resolutionEditor = new QWidget(parent);
+    m_resolutionEditor->setObjectName(resolutionName + QStringLiteral("Editor"));
+    auto *resLayout = new QVBoxLayout(m_resolutionEditor);
+    resLayout->setContentsMargins(0, 0, 0, 0);
+    resLayout->setSpacing(4);
+    resLayout->addWidget(m_resolution);
+    resLayout->addWidget(m_sizeRow);
 
     m_fps = new QComboBox(parent);
     m_fps->setObjectName(fpsName);
     m_fps->setAccessibleName(QStringLiteral("Frame rate"));
+    m_fps->setToolTip(QStringLiteral("Frame rate preset, or Custom to enter a rate as num/den (e.g. 30000/1001)"));
     for (int fps : fpsChoices()) {
         m_fps->addItem(QStringLiteral("%1 fps").arg(fps), fps);
+        m_fps->setItemData(m_fps->count() - 1, 1, Qt::UserRole + 1);
     }
+    m_fps->addItem(QStringLiteral("Custom..."), 0);
+    m_fps->setItemData(m_fps->count() - 1, 0, Qt::UserRole + 1);
+
+    m_fpsNum = new QSpinBox(parent);
+    m_fpsNum->setObjectName(fpsName + QStringLiteral("Num"));
+    m_fpsNum->setAccessibleName(QStringLiteral("Custom frame rate numerator"));
+    m_fpsNum->setToolTip(QStringLiteral("Frame rate numerator (1-100000, e.g. 30000 with 1001 for 29.97 fps)"));
+    m_fpsNum->setRange(1, 100000);
+    m_fpsNum->setValue(qBound(1, m_seed.fps > 0 ? m_seed.fps : 30, 100000));
+    m_fpsNum->setMinimumWidth(72);
+
+    m_fpsDen = new QSpinBox(parent);
+    m_fpsDen->setObjectName(fpsName + QStringLiteral("Den"));
+    m_fpsDen->setAccessibleName(QStringLiteral("Custom frame rate denominator"));
+    m_fpsDen->setToolTip(QStringLiteral("Frame rate denominator (1-1001)"));
+    m_fpsDen->setRange(1, 1001);
+    m_fpsDen->setValue(qBound(1, m_seed.fpsDen, 1001));
+    m_fpsDen->setMinimumWidth(72);
+
+    m_rateRow = new QWidget(parent);
+    m_rateRow->setObjectName(fpsName + QStringLiteral("Custom"));
+    auto *rateLayout = new QHBoxLayout(m_rateRow);
+    rateLayout->setContentsMargins(0, 0, 0, 0);
+    rateLayout->setSpacing(5);
+    rateLayout->addWidget(m_fpsNum, 1);
+    rateLayout->addWidget(new QLabel(QStringLiteral("/"), m_rateRow), 0);
+    rateLayout->addWidget(m_fpsDen, 1);
+    rateLayout->addWidget(new QLabel(QStringLiteral("fps"), m_rateRow), 0);
+    rateLayout->addStretch(1);
+
+    m_fpsEditor = new QWidget(parent);
+    m_fpsEditor->setObjectName(fpsName + QStringLiteral("Editor"));
+    auto *fpsLayout = new QVBoxLayout(m_fpsEditor);
+    fpsLayout->setContentsMargins(0, 0, 0, 0);
+    fpsLayout->setSpacing(4);
+    fpsLayout->addWidget(m_fps);
+    fpsLayout->addWidget(m_rateRow);
 
     const int aspectIndex = m_aspect->findText(m_seed.aspectRatio);
     m_aspect->setCurrentIndex(aspectIndex >= 0 ? aspectIndex : 0);
+
+    const int presetFpsIndex = m_seed.fps > 0 ? m_fps->findData(m_seed.fps) : -1;
+    const bool customFps = m_seed.fpsDen > 1 || presetFpsIndex < 0;
+    m_fps->setCurrentIndex(customFps ? m_fps->count() - 1 : presetFpsIndex);
+
     populateResolutions(m_aspect->currentText());
-    const int fpsIndex = m_fps->findData(m_seed.fps);
-    m_fps->setCurrentIndex(fpsIndex >= 0 ? fpsIndex : 1);
+    bool seedIsPreset = false;
+    for (int i = 0; i < m_resolution->count(); ++i) {
+        if (m_resolution->itemData(i, Qt::UserRole).toInt() == m_seed.width
+            && m_resolution->itemData(i, Qt::UserRole + 1).toInt() == m_seed.height) {
+            seedIsPreset = true;
+            break;
+        }
+    }
+    if (!seedIsPreset && m_seed.width >= 16 && m_seed.height >= 16) {
+        m_resolution->setCurrentIndex(m_resolution->count() - 1);
+    }
+
     QObject::connect(m_aspect, &QComboBox::currentIndexChanged, m_aspect, [this](int) {
+        if (m_aspect->currentData().toString() == QLatin1String("custom")) {
+            return;
+        }
+        m_baseAspect = m_aspect->currentText();
         populateResolutions(m_aspect->currentText());
+        updateCustomRows();
     });
+    QObject::connect(m_resolution, &QComboBox::currentIndexChanged, m_resolution, [this](int) {
+        updateCustomRows();
+    });
+    QObject::connect(m_fps, &QComboBox::currentIndexChanged, m_fps, [this](int) {
+        updateCustomRows();
+    });
+    QObject::connect(m_width, QOverload<int>::of(&QSpinBox::valueChanged), m_width, [this](int) {
+        updateCustomAspect();
+    });
+    QObject::connect(m_height, QOverload<int>::of(&QSpinBox::valueChanged), m_height, [this](int) {
+        updateCustomAspect();
+    });
+    updateCustomRows();
 }
 
 QComboBox *ProjectProfileFields::aspectField() const { return m_aspect; }
 QComboBox *ProjectProfileFields::resolutionField() const { return m_resolution; }
 QComboBox *ProjectProfileFields::fpsField() const { return m_fps; }
+QWidget *ProjectProfileFields::resolutionEditor() const { return m_resolutionEditor; }
+QWidget *ProjectProfileFields::fpsEditor() const { return m_fpsEditor; }
+
+void ProjectProfileFields::setProfile(const LauncherProfile &profile) {
+    const QSignalBlocker aspectBlocker(m_aspect);
+    const QSignalBlocker resolutionBlocker(m_resolution);
+    const QSignalBlocker fpsBlocker(m_fps);
+    const QSignalBlocker widthBlocker(m_width);
+    const QSignalBlocker heightBlocker(m_height);
+    m_baseAspect.clear();
+
+    const int aspectIndex = m_aspect->findText(profile.aspectRatio);
+    m_aspect->setCurrentIndex(aspectIndex >= 0 ? aspectIndex : 0);
+    populateResolutions(m_aspect->currentText());
+
+    int resIndex = -1;
+    for (int i = 0; i < m_resolution->count(); ++i) {
+        if (m_resolution->itemData(i, Qt::UserRole).toInt() == profile.width
+            && m_resolution->itemData(i, Qt::UserRole + 1).toInt() == profile.height) {
+            resIndex = i;
+            break;
+        }
+    }
+    if (resIndex < 0) {
+        if (profile.width >= 16 && profile.width <= 16384
+            && profile.height >= 16 && profile.height <= 16384) {
+            m_width->setValue(profile.width);
+            m_height->setValue(profile.height);
+            resIndex = m_resolution->count() - 1;
+        } else {
+            resIndex = qMin(1, m_resolution->count() - 1);
+        }
+    }
+    m_resolution->setCurrentIndex(resIndex);
+
+    const int fpsDen = profile.fpsDen > 0 ? profile.fpsDen : 1;
+    const int fpsIndex = (fpsDen == 1 && profile.fps > 0) ? m_fps->findData(profile.fps) : -1;
+    if (fpsIndex >= 0) {
+        m_fps->setCurrentIndex(fpsIndex);
+    } else {
+        if (profile.fps > 0) {
+            m_fpsNum->setValue(qBound(1, profile.fps, 100000));
+        }
+        m_fpsDen->setValue(qBound(1, fpsDen, 1001));
+        m_fps->setCurrentIndex(m_fps->count() - 1);
+    }
+    updateCustomRows();
+}
+
+bool ProjectProfileFields::resolutionIsCustom() const {
+    return m_resolution && m_resolution->count() > 0 && m_resolution->currentIndex() >= 0
+        && m_resolution->currentData(Qt::UserRole).toInt() <= 0;
+}
+
+bool ProjectProfileFields::fpsIsCustom() const {
+    return m_fps && m_fps->count() > 0 && m_fps->currentIndex() >= 0
+        && m_fps->currentData(Qt::UserRole).toInt() <= 0;
+}
+
+void ProjectProfileFields::updateCustomRows() {
+    if (m_sizeRow) {
+        m_sizeRow->setVisible(resolutionIsCustom());
+    }
+    if (m_rateRow) {
+        m_rateRow->setVisible(fpsIsCustom());
+    }
+    updateCustomAspect();
+}
+
+void ProjectProfileFields::updateCustomAspect() {
+    if (!m_aspect) {
+        return;
+    }
+    const bool custom = resolutionIsCustom();
+    const QSignalBlocker blocker(m_aspect);
+    // Drop a previously added dynamic aspect entry.
+    for (int i = m_aspect->count() - 1; i >= 0; --i) {
+        if (m_aspect->itemData(i).toString() == QLatin1String("custom")) {
+            m_aspect->removeItem(i);
+        }
+    }
+    if (custom && m_width && m_height && m_customAspect) {
+        if (m_baseAspect.isEmpty()) {
+            m_baseAspect = m_aspect->currentText();
+        }
+        const QString derived = reducedAspect(m_width->value(), m_height->value());
+        m_customAspect->setText(QStringLiteral("(%1)").arg(derived));
+        int match = m_aspect->findText(derived);
+        if (match < 0) {
+            m_aspect->addItem(derived, QStringLiteral("custom"));
+            match = m_aspect->count() - 1;
+        }
+        m_aspect->setCurrentIndex(match);
+    } else {
+        if (m_customAspect) {
+            m_customAspect->clear();
+        }
+        if (!m_baseAspect.isEmpty()) {
+            const int baseIndex = m_aspect->findText(m_baseAspect);
+            if (baseIndex >= 0) {
+                m_aspect->setCurrentIndex(baseIndex);
+            }
+            m_baseAspect.clear();
+        }
+        if (m_aspect->currentIndex() < 0 && m_aspect->count() > 0) {
+            m_aspect->setCurrentIndex(0);
+        }
+    }
+}
 
 LauncherProfile ProjectProfileFields::profile() const {
     LauncherProfile out;
-    out.aspectRatio = m_aspect->currentText();
-    out.width = m_resolution->currentData(Qt::UserRole).toInt();
-    out.height = m_resolution->currentData(Qt::UserRole + 1).toInt();
-    out.fps = m_fps->currentData().toInt();
+    if (resolutionIsCustom()) {
+        out.width = m_width->value();
+        out.height = m_height->value();
+        out.aspectRatio = reducedAspect(out.width, out.height);
+    } else {
+        out.aspectRatio = m_aspect->currentText();
+        out.width = m_resolution->currentData(Qt::UserRole).toInt();
+        out.height = m_resolution->currentData(Qt::UserRole + 1).toInt();
+    }
+    if (fpsIsCustom()) {
+        out.fps = m_fpsNum->value();
+        out.fpsDen = m_fpsDen->value();
+    } else {
+        out.fps = m_fps->currentData(Qt::UserRole).toInt();
+        out.fpsDen = 1;
+    }
     return out;
 }
 
@@ -362,7 +641,8 @@ void ProjectProfileFields::populateResolutions(const QString &aspect) {
     m_resolution->clear();
     const QList<ResolutionChoice> choices = resolutionsForAspect(aspect);
     int preferred = -1;
-    for (int i = 0; i < choices.size(); ++i) {
+    const int presetCount = choices.size();
+    for (int i = 0; i < presetCount; ++i) {
         const ResolutionChoice &choice = choices.at(i);
         m_resolution->addItem(QStringLiteral("%1 x %2").arg(choice.width).arg(choice.height),
                               choice.width);
@@ -371,10 +651,12 @@ void ProjectProfileFields::populateResolutions(const QString &aspect) {
             preferred = i;
         }
     }
-    if (preferred < 0 && m_resolution->count() > 0) {
-        preferred = qMin(1, m_resolution->count() - 1);
+    m_resolution->addItem(QStringLiteral("Custom..."), 0);
+    m_resolution->setItemData(presetCount, 0, Qt::UserRole + 1);
+    if (preferred < 0 && presetCount > 0) {
+        preferred = qMin(1, presetCount - 1);
     }
-    m_resolution->setCurrentIndex(preferred);
+    m_resolution->setCurrentIndex(preferred >= 0 ? preferred : presetCount);
 }
 
 namespace Launcher {
@@ -404,16 +686,25 @@ const QList<LauncherTemplate> &templates() {
 }
 
 QString templateIdForProfile(const LauncherProfile &profile) {
+    const int fpsDen = profile.fpsDen > 0 ? profile.fpsDen : 1;
     for (const LauncherTemplate &tpl : templates()) {
         if (tpl.aspectRatio == profile.aspectRatio && tpl.width == profile.width
-            && tpl.height == profile.height && tpl.fpsNum == profile.fps) {
+            && tpl.height == profile.height && tpl.fpsNum == profile.fps
+            && tpl.fpsDen == fpsDen) {
             return tpl.id;
         }
     }
-    return QStringLiteral("launcher-%1x%2-%3")
+    if (fpsDen == 1) {
+        return QStringLiteral("launcher-%1x%2-%3")
+            .arg(profile.width)
+            .arg(profile.height)
+            .arg(profile.fps);
+    }
+    return QStringLiteral("launcher-%1x%2-%3x%4")
         .arg(profile.width)
         .arg(profile.height)
-        .arg(profile.fps);
+        .arg(profile.fps)
+        .arg(fpsDen);
 }
 
 QString sanitizeName(const QString &raw) {
@@ -648,8 +939,13 @@ LauncherProfile defaultProjectProfile(const QString &templateId) {
     const int width = settings.value(QStringLiteral("launcher/defaultWidth")).toInt();
     const int height = settings.value(QStringLiteral("launcher/defaultHeight")).toInt();
     const int fps = settings.value(QStringLiteral("launcher/defaultFps")).toInt();
-    if (isKnownAspect(aspect) && width > 0 && height > 0 && isKnownFps(fps)) {
-        return LauncherProfile{aspect, width, height, fps};
+    int fpsDen = settings.value(QStringLiteral("launcher/defaultFpsDen"), 1).toInt();
+    if (fpsDen <= 0) {
+        fpsDen = 1;
+    }
+    if (!aspect.isEmpty() && width >= 16 && width <= 16384 && height >= 16 && height <= 16384
+        && isSupportedFrameRate(fps, fpsDen)) {
+        return LauncherProfile{aspect, width, height, fps, fpsDen};
     }
     if (requested.isEmpty()) {
         const QString savedTemplate = defaultTemplateId();
@@ -737,7 +1033,7 @@ bool prepareSession(const LauncherRequest &request, const QString &widevideoExe,
                                 .arg(request.width).arg(request.height));
             }
             const int fpsDen = request.fpsDen > 0 ? request.fpsDen : 1;
-            if (request.fpsNum < 1 || request.fpsNum > 240 || fpsDen < 1 || fpsDen > 1001) {
+            if (!isSupportedFrameRate(request.fpsNum, fpsDen)) {
                 return fail(QStringLiteral("Frame rate %1/%2 is outside the supported range.")
                                 .arg(request.fpsNum).arg(fpsDen));
             }
@@ -779,8 +1075,8 @@ bool prepareSession(const LauncherRequest &request, const QString &widevideoExe,
                 }
             }
             const int fpsDen = request.fpsDen > 0 ? request.fpsDen : 1;
-            const QString label = QStringLiteral("%1x%2 %3 fps")
-                                      .arg(request.width).arg(request.height).arg(request.fpsNum);
+            const QString label = profileLabel(LauncherProfile{
+                request.aspectRatio, request.width, request.height, request.fpsNum, fpsDen});
             QJsonObject frameRate;
             frameRate.insert(QStringLiteral("num"), request.fpsNum);
             frameRate.insert(QStringLiteral("den"), fpsDen);
@@ -1024,7 +1320,7 @@ void LauncherWindow::buildUi() {
     auto *btnNew = makeAction(QStringLiteral("launcherNewProject"), QStringLiteral("New Project"),
                               QStringLiteral("folder-plus"),
                               QStringLiteral("Create a new session from a template (Ctrl+N)"),
-                              QColor(QStringLiteral("#081018")));
+                              Theme::onAccentColor());
     auto *btnOpenProject = makeAction(QStringLiteral("launcherOpenProject"), QStringLiteral("Open Project"),
                                       QStringLiteral("folder-open"),
                                       QStringLiteral("Create a session from a .kdenlive project and open it (Ctrl+O)"));
@@ -1583,7 +1879,7 @@ void LauncherWindow::runSmoke(const QString &screenshotPath) {
 
     const QString newProjectIcon = Icons::icon(QStringLiteral("play")).pixmap(24, 24).isNull()
         ? QString() : QStringLiteral("ok");
-    const QIcon fixedIcon = Icons::icon(QStringLiteral("check"), QColor(QStringLiteral("#081018")));
+    const QIcon fixedIcon = Icons::icon(QStringLiteral("check"), Theme::onAccentColor());
     const bool iconsOk = Icons::count() >= 60 && Icons::has(QStringLiteral("play"))
         && Icons::has(QStringLiteral("clapperboard")) && Icons::has(QStringLiteral("settings"))
         && Icons::has(QStringLiteral("trash-2")) && newProjectIcon == QStringLiteral("ok")
@@ -1684,13 +1980,15 @@ void LauncherWindow::runSmoke(const QString &screenshotPath) {
         const int portraitIndex = aspectCombo->findText(QStringLiteral("9:16"));
         if (portraitIndex >= 0) {
             aspectCombo->setCurrentIndex(portraitIndex);
-            aspectLinkedOk = resolutionCombo->count() == 3
+            aspectLinkedOk = resolutionCombo->count() == 4
                 && resolutionCombo->currentData(Qt::UserRole).toInt() == 1080
-                && resolutionCombo->currentData(Qt::UserRole + 1).toInt() == 1920;
+                && resolutionCombo->currentData(Qt::UserRole + 1).toInt() == 1920
+                && resolutionCombo->itemText(resolutionCombo->count() - 1) == QStringLiteral("Custom...");
         }
     }
     const bool newDialogPopulated = nameEdit && folderEdit && aspectCombo && resolutionCombo && fpsCombo
-        && aspectCombo->count() == 5 && defaultResolutionCount == 4 && fpsCombo->count() == 5
+        && aspectCombo->count() == 5 && defaultResolutionCount == 5 && fpsCombo->count() == 6
+        && fpsCombo->itemText(fpsCombo->count() - 1) == QStringLiteral("Custom...")
         && aspectLinkedOk
         && newDialog.findChild<QLabel *>(QStringLiteral("launcherDialogTitle")) == nullptr
         && !nameEdit->text().trimmed().isEmpty()
@@ -1722,6 +2020,54 @@ void LauncherWindow::runSmoke(const QString &screenshotPath) {
             && request.aspectNum == 9 && request.aspectDen == 16
             && request.width == 1080 && request.height == 1920
             && request.fpsNum == 30 && request.fpsDen == 1;
+    }
+
+    // Custom resolution and fractional frame rate: Custom... reveals the
+    // width/height and num/den spin boxes, and the accepted request carries
+    // the explicit values and derived aspect ratio.
+    bool newDialogCustomOk = false;
+    {
+        NewProjectDialog customDialog(this, tempRoot, QStringLiteral("hd-1080p25"));
+        auto *cName = customDialog.findChild<QLineEdit *>(QStringLiteral("projectName"));
+        auto *cFolder = customDialog.findChild<QLineEdit *>(QStringLiteral("projectFolder"));
+        auto *cResolution = customDialog.findChild<QComboBox *>(QStringLiteral("projectResolution"));
+        auto *cFps = customDialog.findChild<QComboBox *>(QStringLiteral("projectFps"));
+        auto *cAspect = customDialog.findChild<QComboBox *>(QStringLiteral("projectAspect"));
+        auto *cWidth = customDialog.findChild<QSpinBox *>(QStringLiteral("projectWidth"));
+        auto *cHeight = customDialog.findChild<QSpinBox *>(QStringLiteral("projectHeight"));
+        auto *cFpsNum = customDialog.findChild<QSpinBox *>(QStringLiteral("projectFpsNum"));
+        auto *cFpsDen = customDialog.findChild<QSpinBox *>(QStringLiteral("projectFpsDen"));
+        if (cName && cFolder && cResolution && cFps && cAspect && cWidth && cHeight && cFpsNum && cFpsDen) {
+            const bool hiddenBefore = !cWidth->isVisibleTo(&customDialog)
+                && !cHeight->isVisibleTo(&customDialog)
+                && !cFpsNum->isVisibleTo(&customDialog) && !cFpsDen->isVisibleTo(&customDialog);
+            const int resCustom = cResolution->findText(QStringLiteral("Custom..."));
+            const int fpsCustom = cFps->findText(QStringLiteral("Custom..."));
+            if (resCustom >= 0 && fpsCustom >= 0) {
+                cResolution->setCurrentIndex(resCustom);
+                cFps->setCurrentIndex(fpsCustom);
+            }
+            const bool shownAfter = cWidth->isVisibleTo(&customDialog)
+                && cHeight->isVisibleTo(&customDialog)
+                && cFpsNum->isVisibleTo(&customDialog) && cFpsDen->isVisibleTo(&customDialog);
+            cWidth->setValue(1000);
+            cHeight->setValue(1000);
+            cFpsNum->setValue(24000);
+            cFpsDen->setValue(1001);
+            const bool aspectFollowed = cAspect->currentText() == QStringLiteral("1:1");
+            cName->setText(QStringLiteral("Custom Profile Project"));
+            cFolder->setText(tempRoot);
+            customDialog.accept();
+            const LauncherRequest request = customDialog.request();
+            newDialogCustomOk = hiddenBefore && shownAfter && aspectFollowed
+                && customDialog.result() == QDialog::Accepted
+                && request.aspectRatio == QStringLiteral("1:1")
+                && request.aspectNum == 1 && request.aspectDen == 1
+                && request.width == 1000 && request.height == 1000
+                && request.fpsNum == 24000 && request.fpsDen == 1001
+                && request.templateId == QStringLiteral("launcher-1000x1000-24000x1001")
+                && request.templateLabel == QStringLiteral("1000x1000 24000/1001 fps");
+        }
     }
 
     SettingsDialog settingsDialog(m_widevideoPath, QJsonObject(), false, this);
@@ -1759,7 +2105,7 @@ void LauncherWindow::runSmoke(const QString &screenshotPath) {
         const int portraitIndex = defaultAspect->findText(QStringLiteral("9:16"));
         if (portraitIndex >= 0) {
             defaultAspect->setCurrentIndex(portraitIndex);
-            defaultProfileLinked = defaultResolution->count() == 3
+            defaultProfileLinked = defaultResolution->count() == 4
                 && defaultResolution->currentData(Qt::UserRole).toInt() == 1080
                 && defaultResolution->currentData(Qt::UserRole + 1).toInt() == 1920;
         }
@@ -1773,7 +2119,11 @@ void LauncherWindow::runSmoke(const QString &screenshotPath) {
     const bool settingsCopyOk = !staleSettingsCopy;
     const bool settingsDialogOk = themeCombo && themeCombo->count() == 3
         && defaultAspect && defaultAspect->count() == 5
-        && defaultResolution && defaultFps && defaultFps->count() == 5
+        && defaultResolution && defaultFps && defaultFps->count() == 6
+        && settingsDialog.findChild<QSpinBox *>(QStringLiteral("settingsDefaultWidth")) != nullptr
+        && settingsDialog.findChild<QSpinBox *>(QStringLiteral("settingsDefaultHeight")) != nullptr
+        && settingsDialog.findChild<QSpinBox *>(QStringLiteral("settingsDefaultFpsNum")) != nullptr
+        && settingsDialog.findChild<QSpinBox *>(QStringLiteral("settingsDefaultFpsDen")) != nullptr
         && defaultProfileLinked
         && settingsDialog.findChild<QComboBox *>(QStringLiteral("settingsDefaultTemplate")) == nullptr
         && exeEdit && !exeEdit->text().trimmed().isEmpty() && skipSetting
@@ -1915,8 +2265,10 @@ void LauncherWindow::runSmoke(const QString &screenshotPath) {
     bool prepareArchiveOk = false;
     bool prepareErrorsOk = false;
     bool prepareCustomOk = false;
+    bool prepareNtscOk = false;
     QString createdSessionDir;
     QString customSessionDir;
+    QString ntscSessionDir;
     QString projectSessionDir;
     QString restoredSessionDir;
     {
@@ -1973,6 +2325,45 @@ void LauncherWindow::runSmoke(const QString &screenshotPath) {
                 && xml.contains(QStringLiteral("height=\"1920\""))
                 && xml.contains(QStringLiteral("frame_rate_num=\"30\""))
                 && xml.contains(QStringLiteral("display_aspect_num=\"9\""));
+        }
+        // Fractional frame rate and a non-preset resolution: 29.97 fps at
+        // 1920x1200, verified in the generated project XML.
+        LauncherRequest ntscRequest;
+        ntscRequest.kind = LauncherRequest::Kind::NewFromTemplate;
+        ntscRequest.templateId = QStringLiteral("launcher-1920x1200-30000x1001");
+        ntscRequest.templateLabel = QStringLiteral("1920x1200 30000/1001 fps");
+        ntscRequest.projectName = QStringLiteral("Launcher NTSC Profile");
+        ntscRequest.baseDir = QDir(tempRoot).filePath(QStringLiteral("projects"));
+        ntscRequest.aspectRatio = QStringLiteral("8:5");
+        ntscRequest.aspectNum = 8;
+        ntscRequest.aspectDen = 5;
+        ntscRequest.width = 1920;
+        ntscRequest.height = 1200;
+        ntscRequest.fpsNum = 30000;
+        ntscRequest.fpsDen = 1001;
+        QString ntscDirOut;
+        QString ntscNameOut;
+        QString ntscKindOut;
+        QString ntscError;
+        prepareNtscOk = Launcher::prepareSession(ntscRequest, m_widevideoPath, &ntscDirOut,
+                                                 &ntscNameOut, &ntscKindOut, &ntscError);
+        ntscSessionDir = ntscDirOut;
+        if (prepareNtscOk) {
+            const QString projectFile = QDir(ntscSessionDir).filePath(QStringLiteral("working.kdenlive"));
+            QFile projectSource(projectFile);
+            QString xml;
+            if (projectSource.open(QIODevice::ReadOnly)) {
+                xml = QString::fromUtf8(projectSource.readAll());
+            }
+            prepareNtscOk = QFileInfo(ntscSessionDir).isDir()
+                && QFileInfo::exists(QDir(ntscSessionDir).filePath(QStringLiteral("session.json")))
+                && ntscKindOut == QStringLiteral("template")
+                && xml.contains(QStringLiteral("width=\"1920\""))
+                && xml.contains(QStringLiteral("height=\"1200\""))
+                && xml.contains(QStringLiteral("frame_rate_num=\"30000\""))
+                && xml.contains(QStringLiteral("frame_rate_den=\"1001\""))
+                && xml.contains(QStringLiteral("display_aspect_num=\"8\""))
+                && xml.contains(QStringLiteral("display_aspect_den=\"5\""));
         }
         if (prepareNewOk) {
             const QString projectFile = QDir(createdSessionDir).filePath(QStringLiteral("working.kdenlive"));
@@ -2069,7 +2460,7 @@ void LauncherWindow::runSmoke(const QString &screenshotPath) {
     }
     settings.sync();
     QDir(tempRoot).removeRecursively();
-    for (const QString &dir : {createdSessionDir, customSessionDir}) {
+    for (const QString &dir : {createdSessionDir, customSessionDir, ntscSessionDir}) {
         if (!dir.isEmpty()) {
             QDir(dir).removeRecursively();
         }
@@ -2084,9 +2475,10 @@ void LauncherWindow::runSmoke(const QString &screenshotPath) {
     const bool ok = iconsOk && actionsOk && launcherCopyOk && settingsCopyOk
         && recentsUiOk && reopenMenuOk && roundtrip && missingDetected
         && recoveryDetected && capOk && newDialogPopulated && newDialogRejects && newDialogAccepts
+        && newDialogCustomOk
         && settingsDialogOk && openLastToggleOk && dropOk
         && settingsScreenshotOk && dialogChromeOk && templatesOk && sanitizeOk && uniqueOk
-        && prepareNewOk && prepareCustomOk && prepareProjectOk && prepareSessionOk && prepareArchiveOk
+        && prepareNewOk && prepareCustomOk && prepareNtscOk && prepareProjectOk && prepareSessionOk && prepareArchiveOk
         && prepareErrorsOk && screenshotOk;
     out << "LAUNCHER_OK"
         << " icons_count=" << Icons::count()
@@ -2104,6 +2496,7 @@ void LauncherWindow::runSmoke(const QString &screenshotPath) {
         << " templates=" << Launcher::templates().size()
         << " new_dialog=" << (newDialogPopulated && newDialogAccepts ? 1 : 0)
         << " new_dialog_rejects=" << (newDialogRejects ? 1 : 0)
+        << " new_dialog_custom=" << (newDialogCustomOk ? 1 : 0)
         << " settings_dialog=" << (settingsDialogOk ? 1 : 0)
         << " settings_categories=" << ((settingsCategoriesOk && categorySwitchOk) ? 1 : 0)
         << " open_last_toggle=" << (openLastToggleOk ? 1 : 0)
@@ -2114,6 +2507,7 @@ void LauncherWindow::runSmoke(const QString &screenshotPath) {
         << " unique_dir=" << (uniqueOk ? 1 : 0)
         << " prepare_new=" << (prepareNewOk ? 1 : 0)
         << " prepare_custom=" << (prepareCustomOk ? 1 : 0)
+        << " prepare_ntsc=" << (prepareNtscOk ? 1 : 0)
         << " prepare_project=" << (prepareProjectOk ? 1 : 0)
         << " prepare_session=" << (prepareSessionOk ? 1 : 0)
         << " prepare_archive=" << (prepareArchiveOk ? 1 : 0)
