@@ -4,6 +4,10 @@ A Kdenlive-compatible hybrid video editor for **humans and AI agents**, built as
 **Rust core** with a Qt 6 desktop shell to follow. The full plan is in
 [docs/PLAN.md](docs/PLAN.md).
 
+**Download (Windows x64):** the ready-to-run portable package is attached to the
+[latest GitHub Release](https://github.com/widewascoding/wide.video/releases/latest)
+(`widevideo-0.1.0-windows-x64.zip`, ~154 MB; checksum in `dist/SHA256SUMS.txt`).
+
 **Product direction (2026-12-19):** see [docs/DIRECTION.md](docs/DIRECTION.md) —
 an all-in-one, Final Cut Pro-inspired editor (replacing DaVinci Resolve and
 After Effects) for cinematic short-form content; Kdenlive round-trip/render
@@ -422,10 +426,12 @@ the leftover lock file is reported as `stale` and the next writer takes over.
 ### Packaging (Windows, portable)
 
 A prebuilt portable bundle is built to `dist/widevideo-0.1.0-windows-x64.zip`
-(checksum in `dist/SHA256SUMS.txt`). The archive is roughly 150 MB because it
-bundles the MLT/FFmpeg media runtime, which exceeds GitHub's 100 MB per-file
-limit for tracked files, so `dist/*.zip` is git-ignored: attach the ZIP to a
-GitHub Release when publishing. To rebuild it from source:
+(checksum in `dist/SHA256SUMS.txt`) and published as an asset on the
+[latest GitHub Release](https://github.com/widewascoding/wide.video/releases/latest).
+The archive is roughly 150 MB because it bundles the MLT/FFmpeg media runtime,
+which exceeds GitHub's 100 MB per-file limit for tracked files, so `dist/*.zip`
+is git-ignored and belongs on the release rather than in a commit. To rebuild it
+from source:
 
 ```powershell
 .\tools\shell\build.ps1                # once: builds/deploys the Qt shell into build\shell
