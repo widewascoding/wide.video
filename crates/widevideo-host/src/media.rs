@@ -762,8 +762,11 @@ pub struct FrameResult {
     pub elapsed_ms: u128,
 }
 
-/// Render a single project frame to a PNG still through `melt` (used by the
-/// desktop shell's project monitor). Returns the path of the written PNG.
+/// Render a single project frame to a PNG still (used by the desktop shell's
+/// project monitor, scope analysis and contact-sheet tiles). When the resolved
+/// `melt` belongs to a portable MLT runtime, the frame comes from the
+/// in-process MLT engine; otherwise (or on any native failure) this falls back
+/// to spawning `melt`. Returns the path of the written PNG.
 pub fn render_frame_png(project: &Path, options: &FrameOptions) -> Result<FrameResult, HostError> {
     if options.frame < 0 {
         return Err(HostError::Render("frame must be non-negative".into()));
@@ -788,6 +791,50 @@ pub fn render_frame_png(project: &Path, options: &FrameOptions) -> Result<FrameR
     if let (Some(width), Some(height)) = (options.width, options.height) {
         if width == 0 || height == 0 {
             return Err(HostError::Render("tile width and height must be positive".into()));
+        }
+    }
+    if let Some((width, height)) = options.draft_size {
+        if width == 0 || height == 0 {
+            return Err(HostError::Render("draft width and height must be positive".into()));
+        }
+        if options.source_profile.is_none() {
+            return Err(HostError::Render(
+                "draft_size requires the source profile".into(),
+            ));
+        }
+    }
+    // Draft previews render through the draft dimensions; scope and
+    // contact-sheet stills pass explicit tile dimensions. Everything else
+    // renders at the project's profile size.
+    let requested_size = match (options.draft_size, options.width, options.height) {
+        (Some(size), _, _) => Some(size),
+        (None, Some(width), Some(height)) => Some((width, height)),
+        _ => None,
+    };
+    {
+        let began = std::time::Instant::now();
+        if crate::mlt_native::render_frame_png(
+            &melt,
+            &project_arg,
+            options.frame,
+            &options.out,
+            requested_size,
+        )
+        .is_some()
+        {
+            if let Ok(meta) = fs::metadata(&options.out) {
+                if meta.len() > 0 {
+                    return Ok(FrameResult {
+                        project: project.display().to_string(),
+                        output: options.out.display().to_string(),
+                        frame: options.frame,
+                        output_bytes: meta.len(),
+                        elapsed_ms: began.elapsed().as_millis(),
+                    });
+                }
+            }
+            // The native engine wrote nothing usable; clean up and fall back.
+            let _ = fs::remove_file(&options.out);
         }
     }
     let profile_file = match (options.draft_size, &options.source_profile) {
@@ -2063,6 +2110,91 @@ mod tests {
         assert!(first.percent < 100, "{first:?}");
         assert!(!out.exists(), "partial output should be removed after cancel");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The in-process renderer must produce the same picture as the melt
+    /// fallback for a draft-sized still. Skipped when no MLT runtime or no
+    /// ffmpeg for the PSNR check is available.
+    #[test]
+    fn native_still_render_matches_melt_draft_output() {
+        if !melt_available() {
+            eprintln!("skipping native parity test: no melt binary found");
+            return;
+        }
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("tests")
+            .join("corpus")
+            .join("kdenlive-dataset")
+            .join("av.kdenlive");
+        if !project.is_file() {
+            eprintln!("skipping native parity test: corpus project missing");
+            return;
+        }
+        let melt = resolve_tool(None, "WIDEVIDEO_MELT", "melt.exe", "melt.exe");
+        let ffmpeg = resolve_sibling_tool(None, "WIDEVIDEO_FFMPEG", "ffmpeg.exe", &melt);
+        if !ffmpeg.is_file() {
+            eprintln!("skipping native parity test: no ffmpeg binary found");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "widevideo-media-parity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let native_out = dir.join("native.png");
+        let draft = (160u32, 90u32);
+        if crate::mlt_native::render_frame_png(
+            &melt,
+            &project,
+            25,
+            &native_out,
+            Some(draft),
+        )
+        .is_none()
+        {
+            eprintln!("skipping native parity test: native MLT unavailable");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let source = widevideo_core::Profile::hd_1080p25();
+        let profile_file = write_draft_profile(&source, draft.0, draft.1).unwrap();
+        let melt_out = dir.join("melt.png");
+        let runtime = MeltRuntime::for_melt(&melt);
+        let mut cmd = Command::new(&runtime.program);
+        runtime.configure(&mut cmd);
+        cmd.arg("-profile")
+            .arg(&profile_file)
+            .arg(absolute_for_child(&project))
+            .arg("in=25")
+            .arg("out=25")
+            .arg("-consumer")
+            .arg(format!("avformat:{}", melt_out.display()))
+            .arg("vcodec=png")
+            .arg("real_time=-1")
+            .arg("an=1");
+        let output = cmd.output().unwrap();
+        let _ = fs::remove_file(&profile_file);
+        assert!(
+            output.status.success(),
+            "melt failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let psnr = compute_psnr(&ffmpeg, &melt_out, &native_out)
+            .unwrap()
+            .expect("psnr between stills");
+        assert!(
+            psnr >= 35.0,
+            "native draft frame diverged from melt: {psnr:.2} dB"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

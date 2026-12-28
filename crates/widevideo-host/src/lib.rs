@@ -26,6 +26,7 @@ pub mod journal;
 pub mod lock;
 pub mod mcp;
 pub mod media;
+mod mlt_native;
 pub mod project_templates;
 pub mod proxies;
 pub mod render_xml;

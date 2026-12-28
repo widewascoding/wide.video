@@ -196,7 +196,8 @@ text, size and colour picker); titles show as their own Library kind.
   (Effects, History, Approvals, Snapshots + archived backups). The Library
   supports Import... (probe + bin source), insert/overwrite-at-playhead, and
   audio waveform peaks on audio clips; viewers show stills rendered through
-  the host (`preview.frame` -> `melt`). The zoomable/scrollable custom-painted
+  the host (`preview.frame` -> in-process MLT with a `melt` fallback). The
+  zoomable/scrollable custom-painted
   timeline has playhead, clip selection, snapping to core snap points,
   drag-move/edge-trim with optimistic previews, marker drag along the ruler,
   split, lift/extract, duplicate, track add/remove and M/H/L chips, zone
@@ -451,7 +452,7 @@ There is no installer or code signing yet; extract the ZIP and run
 `widevideo-shell.exe --project <file.kdenlive>` (it finds the sibling
 `widevideo.exe` and the bundled `media\bin` tools; `WIDEVIDEO_MELT`,
 `WIDEVIDEO_FFMPEG`, `WIDEVIDEO_FFPROBE` and `WIDEVIDEO_FFPLAY` still override
-them).
+them; `WIDEVIDEO_NATIVE_MLT=0` forces `melt` subprocess rendering for stills).
 
 ### Desktop shell (Qt 6)
 
@@ -531,11 +532,17 @@ docs/                   plan, status, parity ledger, ADRs
 
 ## Current limits
 
-- Rendering goes through the bundled MLT `melt` (or an explicit override);
-  there is no native Rust preview/render pipeline yet. The bundled runtime trims
-  optional MLT plugins (OpenCV, Glaxnimate, LADSPA, OpenFX, DeckLink, Xine,
-  RtAudio, SoX); projects that need those filters still require a full MLT
-  install.
+- Stills (project monitor previews, scope frames and contact-sheet tiles) are
+  rendered in-process through the bundled MLT runtime when `melt` sits in the
+  portable layout (`media\bin` beside `media\lib\mlt` and `media\share\mlt`),
+  falling back to spawning `melt` on any failure. Projects that use the bundled
+  Qt-module services (titles, Qt transitions/filters) always take the `melt`
+  path because those services need melt's Qt application context;
+  `WIDEVIDEO_NATIVE_MLT=0` forces the subprocess path. Video/sequence renders and playback preview
+  encoding still go through `melt` (or an explicit override). The bundled
+  runtime trims optional MLT plugins (OpenCV, Glaxnimate, LADSPA, OpenFX,
+  DeckLink, Xine, RtAudio, SoX); projects that need those filters still require
+  a full MLT install.
 - The model ↔ XML bridge covers tracks (including mute/hide/lock), clips,
   splits/trims/moves/ripple/insert/overwrite/duplicate, zone, user timeline
   transitions, and user clip/track effects with their static parameters,
@@ -562,7 +569,7 @@ docs/                   plan, status, parity ledger, ADRs
   ZIP (no installer, no code signing, no auto-update) with the MLT/FFmpeg media
   runtime bundled for preview and render.
 - The Qt shell plays back by stepping the playhead and refreshing still frames
-  through `melt` (no live video/audio playback), edits static effect params
+  through the host (no live video/audio playback), edits static effect params
   but not keyframes, lists pending approvals only, and lacks track
   reorder/drag, marker drag-to-move and separate ripple-trim gestures.
 - Media analysis is read-only: peaks, silence and scene cuts are reported by
