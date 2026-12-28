@@ -1696,11 +1696,10 @@ mod tests {
         assert_eq!(result.missing_media, vec![missing_text.clone()]);
         let manifest = read_manifest(&archive);
         assert!(!manifest.files.iter().any(|file| file.path.contains("tokens.json")
-            || file.path.contains("approvals.json")
             || file.path.starts_with("proxies/")
             || file.path.contains("autosave")
             || file.path.contains(".tmp-")));
-        assert!(manifest.files.iter().any(|file| file.path == "control.json"));
+        assert!(manifest.files.iter().any(|file| file.path == "events.jsonl"));
         assert_eq!(manifest.missing_media, vec![missing_text.clone()]);
 
         let restored_dir = root.join("restored");
@@ -1709,15 +1708,12 @@ mod tests {
         let status = restored.status().unwrap();
         let source = status.sources.iter().find(|s| s.id == "s-missing").unwrap();
         assert_eq!(source.resource, missing_text);
-        // Tokens and approvals are never carried over: init_control creates
-        // fresh empty control files instead of restoring the private ones.
+        // Scoped tokens are never carried over: init_control creates a fresh
+        // empty token registry instead of restoring the private one.
         let tokens = fs::read_to_string(restored_dir.join("tokens.json")).unwrap();
         assert!(!tokens.contains("secret"), "{tokens}");
-        assert_eq!(control::pending_approval_count(&restored_dir), 0);
         assert!(!restored_dir.join("proxies").exists());
         assert!(!restored_dir.join("autosave.kdenlive").exists());
-        assert!(restored_dir.join("control.json").is_file());
-        assert!(restored_dir.join("approvals.json").is_file());
 
         // A non-empty destination is refused; the existing session is untouched.
         let err = restore_archive(&archive, &restored_dir).unwrap_err();

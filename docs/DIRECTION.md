@@ -3,12 +3,12 @@
 Recorded 2026-12-19 from the owner's questionnaire answers (kept private, not
 published; commit baseline: slice 6, `6e12c24`).
 
-Status: **confirmed by the owner 2026-12-19** (all section 9 items resolved).
+Status: **confirmed by the owner 2026-12-19** (all section 8 items resolved).
 This replaces the Kdenlive-parity-first framing in [PLAN.md](PLAN.md) as the
 product brief; PLAN.md stays as the technical plan until it is re-based.
 
 Slice 7 starts from the recorded direction: **Shell 2.0 — FCP-inspired UX +
-recovery UX** (see section 10).
+recovery UX** (see section 9).
 
 ## 1. Vision
 
@@ -30,13 +30,12 @@ recovery UX** (see section 10).
 
 1. Creating cinematic masterpieces.
 2. Colour grading.
-3. Great collaboration with AI on editing.
-4. **Extra, rated P0**: copy the edit style of any reference video seen on the
+3. **Extra, rated P0**: copy the edit style of any reference video seen on the
    internet and apply it to own footage (turn the reference into a template).
 
 Typical workflow the owner described: find a cool reference video → gather own
-footage → import and build a rough timeline → use AI for inspiration and first
-steps, copy the reference's edit style, adjust to taste → export → post.
+footage → import and build a rough timeline → copy the reference's edit style,
+adjust to taste → export → post.
 
 ## 3. Feature priorities (owner's ratings)
 
@@ -61,8 +60,6 @@ steps, copy the reference's edit style, adjust to taste → export → post.
 - Recovery / dirty-session prompt in the shell.
 - Export: generic H.264/AAC MP4; image sequence / frame export.
 - Named project snapshots / versions ("extremely needed").
-- AI approvals: overwriting existing exports, importing media from outside the
-  project.
 
 ### P1 — should have
 
@@ -70,8 +67,7 @@ steps, copy the reference's edit style, adjust to taste → export → post.
 - Export presets; source monitor; render/export dialog with presets.
 - Keyframe graph editor (resolved).
 - Markers / guides list; track header drag-reorder.
-- MLT 7.43 XML in general; MCP clients (Claude Code, Freecode) driving the editor.
-- AI approvals: deleting clips/tracks/markers.
+- MLT 7.43 XML in general.
 
 ### P2 — nice to have
 
@@ -79,18 +75,15 @@ steps, copy the reference's edit style, adjust to taste → export → post.
 - Batch/automated jobs; audio-only export.
 - Effect stack / inspector.
 - History / undo stack dock; undo history jump-to-state.
-- AI panel: approvals, events, provenance, tokens.
 - Keyframe authoring in the shell effect dialog.
 - Ripple-trim gesture on clip edges; multi-select / box select.
 - Groups / nested tracks; track reorder.
-- Mode / token / admin changes needing approval.
 - `.kdenlive` open/save/render parity (was the old P0 goal).
 - Real-time simultaneous editing (resolved: not a priority for now).
 
 ### W — waived / not wanted
 
-- CLI scripting / automation as a product surface (RPC/MCP stays).
-- Human approval for batch renders.
+- CLI scripting / automation as a product surface (RPC stays).
 - Platform-specific export presets (B5 rates "export presets" P1; H1 waives the
   platform-preset list — see Q3).
 - Linux / macOS (Linux ticked in C5 but noted "not a priority; stick to
@@ -132,20 +125,7 @@ steps, copy the reference's edit style, adjust to taste → export → post.
 - Clutter and a missing intuitive manual are the biggest trust risks →
   uncluttered layouts and a real user guide/help are part of the bar.
 
-## 6. Hybrid AI
-
-- Use pattern: **occasionally** ask an agent to inspect/propose edits that the
-  owner approves.
-- MCP clients named: **Claude Code** and **Freecode**.
-- Default safety mode stays **`co_edit`**.
-- Approval requirements: P0 overwriting existing exports and importing media
-  from outside the project; P1 deleting clips/tracks/markers; P2 mode/token/
-  admin changes; W batch renders.
-- Prompt-logging policy left blank → keep **opt-in** (Q9).
-- First AI workflows desired: creative inspiration, and an agent that can
-  **watch a reference video and describe/apply its editing style**.
-
-## 7. Performance, scale and reliability
+## 6. Performance, scale and reliability
 
 - Target hardware (dev and users): **Intel Celeron N4020, 4 GB DDR4,
   integrated GPU**; secondary machine i5-4590. GPU encoders are "not much" of
@@ -160,7 +140,7 @@ steps, copy the reference's edit style, adjust to taste → export → post.
 - Named project versions are "extremely needed"; 5 rotating backups is fine;
   30 s autosave is fine; expect crash tests (about 10+ per project).
 
-## 8. Export, packaging, quality gates
+## 7. Export, packaging, quality gates
 
 - Export: H.264/AAC MP4 P0; image sequence P0; project archive/interchange P1;
   audio-only P2; render queue and presets P0 (resolved); quality-control
@@ -173,10 +153,10 @@ steps, copy the reference's edit style, adjust to taste → export → post.
   (necessary), 500-clip latency within the hardware's capacity, parity-ledger
   triage (priority), crash tests (yes), property-based tests (not now),
   installer/signing/auto-update (not now), UI parity checklist (unsure),
-  tests/CI blocking only before releases (see Q10).
+  tests/CI blocking only before releases (see Q9).
 - Non-goal for the next 3 months: making it consumer-ready.
 
-## 9. Resolved items (owner answers, 2026-12-19)
+## 8. Resolved items (owner answers, 2026-12-19)
 
 All items were confirmed by the owner; the resolutions below are settled
 direction for slice 7 onward.
@@ -191,14 +171,13 @@ direction for slice 7 onward.
 | 6 | Bundling FFmpeg/MLT | **Confirmed**: after the immediate UX/feature slices; installed Kdenlive tools are acceptable meanwhile. |
 | 7 | Budget realism | **Proxies-first confirmed.** Latency numbers are targets for proxy/HD material, measured on the target machine. |
 | 8 | Real-time simultaneous editing | **Not a priority for now** — deferred. |
-| 9 | Prompt logging | **Opt-in** (unchanged: prompt text/hash only stored when `session.policy` enables it). |
-| 10 | Per-slice checks | **Keep the fast local checks green at every slice** (tests, oracle baselines, shell smoke, no CI workflow yet); release gating stays "before releases". |
-| 11 | Parity ledger | **Confirmed**: triage for import/export compatibility and build a cross-editor (FCP/Resolve/AE) feature checklist for M3. |
-| 12 | `.kdenlive` as working format | **Confirmed**: keep it for the session format now; add native/interchange export later. |
-| 13 | Platforms | **Windows-only now**; Linux later (not a priority); macOS out of scope. |
-| 14 | Installer / auto-update | **Not a priority for now**: deferred past the 3-month non-consumer-ready window. |
+| 9 | Per-slice checks | **Keep the fast local checks green at every slice** (tests, oracle baselines, shell smoke, no CI workflow yet); release gating stays "before releases". |
+| 10 | Parity ledger | **Confirmed**: triage for import/export compatibility and build a cross-editor (FCP/Resolve/AE) feature checklist for M3. |
+| 11 | `.kdenlive` as working format | **Confirmed**: keep it for the session format now; add native/interchange export later. |
+| 12 | Platforms | **Windows-only now**; Linux later (not a priority); macOS out of scope. |
+| 13 | Installer / auto-update | **Not a priority for now**: deferred past the 3-month non-consumer-ready window. |
 
-## 10. Proposed slice 7+ roadmap (for confirmation)
+## 9. Proposed slice 7+ roadmap (for confirmation)
 
 Baseline: current slice 6 shell + host are healthy (101 tests, both oracles
 pass, packaged ZIP works).
@@ -232,10 +211,9 @@ groups/nested.
 grade presets), transitions and motion presets, speed ramps, zoom/pan,
 project colour settings.
 
-**Slice 11 — "Style-copy AI + templates"**: reference-video analysis (shots,
+**Slice 11 — "Style-copy + templates"**: reference-video analysis (shots,
 cuts, pacing, transitions, text, colour, beat), style template model, apply to
-own footage, AI inspiration workflow, new MCP tools; reusable project
-templates/presets.
+own footage; reusable project templates/presets.
 
 **Slice 12 — "Export queue, interchange + bundle"**: render queue + presets
 (P0), MP4 quality presets, image sequence, audio-only, project archive,
@@ -244,7 +222,7 @@ EDL/FCPXML/AAF/SRT (any order), bundle pinned GPL-compatible FFmpeg/MLT.
 **Later**: installer + auto-update, real-time collaboration, Linux, parity
 report, consumer-ready release.
 
-## 11. Repo consequences
+## 10. Repo consequences
 
 - README/PLAN/STATUS still describe the Kdenlive-parity-first plan; update them
   after the [CONFIRM] items are settled (a slice-7 kickoff step).

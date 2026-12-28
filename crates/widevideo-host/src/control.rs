@@ -1,74 +1,22 @@
-//! Hybrid AI control plane: caller identity, permission modes, approvals and
-//! scoped tokens.
+//! Caller identity, capability scopes and scoped tokens.
 //!
-//! The control plane sits between transports (CLI, IPC, MCP) and the session
-//! journal. It decides whether an edit commits immediately or is queued for a
-//! human approval, and records who requested it, who approved it and under
-//! which mode.
+//! The control plane sits between transports (CLI, IPC) and the session
+//! journal. It records who requested an edit through scoped tokens and
+//! resolves user-supplied output paths relative to the session directory.
 
 use crate::error::HostError;
-use crate::events::{self, EventFields};
+use crate::events;
 use crate::journal::now_unix;
 use crate::session::atomic_write;
-use widevideo_core::{Operation, Transaction};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::hash_map::RandomState;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 
-pub const CONTROL_FORMAT: &str = "widevideo-control/1";
-pub const APPROVALS_FORMAT: &str = "widevideo-approvals/1";
 pub const TOKENS_FORMAT: &str = "widevideo-tokens/1";
-const CONTROL_FILE: &str = "control.json";
-const APPROVALS_FILE: &str = "approvals.json";
 const TOKENS_FILE: &str = "tokens.json";
-
-/// Who originated an action. Human actors commit directly; AI actors are
-/// subject to the session permission mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum Origin {
-    #[default]
-    Human,
-    Ai,
-}
-
-impl Origin {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Origin::Human => "human",
-            Origin::Ai => "ai",
-        }
-    }
-
-    /// Heuristic used for transports without an explicit caller identity
-    /// (notably the CLI). Actors that look like AI/agent clients are treated as
-    /// AI; everything else is human.
-    pub fn classify_actor(actor: &str) -> Self {
-        let lower = actor.trim().to_ascii_lowercase();
-        let looks_ai = lower.starts_with("ai")
-            || lower.starts_with("agent")
-            || lower.starts_with("mcp")
-            || lower.starts_with("bot")
-            || lower.starts_with("assistant")
-            || lower.starts_with("llm")
-            || lower.contains(":agent")
-            || lower.contains(":ai");
-        if looks_ai {
-            Origin::Ai
-        } else {
-            Origin::Human
-        }
-    }
-}
-
-impl std::fmt::Display for Origin {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
 
 /// Capability scopes carried by IPC tokens and callers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -116,34 +64,16 @@ impl Scope {
 #[derive(Debug, Clone)]
 pub struct Caller {
     pub actor: String,
-    pub origin: Origin,
     pub scopes: Vec<Scope>,
 }
 
 impl Caller {
-    /// The local owner (in-process CLI/desktop, discovery-token IPC): human
-    /// and allowed to do everything.
+    /// The local owner (in-process CLI/desktop, discovery-token IPC): allowed
+    /// to do everything.
     pub fn owner() -> Self {
         Self {
             actor: "owner".into(),
-            origin: Origin::Human,
             scopes: Scope::ALL.to_vec(),
-        }
-    }
-
-    /// The MCP adapter is an AI client: it may observe, edit, render and export
-    /// inside the session, but it cannot approve its own requests or change
-    /// tokens/mode.
-    pub fn mcp() -> Self {
-        Self {
-            actor: "mcp".into(),
-            origin: Origin::Ai,
-            scopes: vec![
-                Scope::Observe,
-                Scope::Edit,
-                Scope::Render,
-                Scope::Export,
-            ],
         }
     }
 
@@ -164,77 +94,8 @@ impl Caller {
     }
 }
 
-/// Session permission mode for AI callers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionMode {
-    /// Every AI transaction is queued for human approval.
-    SuggestOnly,
-    /// Default: non-destructive AI edits commit directly, destructive ones
-    /// (and overwriting an existing export) need approval.
-    #[default]
-    CoEdit,
-    /// AI edits commit directly within the session's audit history.
-    Autonomous,
-}
-
-impl SessionMode {
-    pub const ALL: [SessionMode; 3] = [
-        SessionMode::SuggestOnly,
-        SessionMode::CoEdit,
-        SessionMode::Autonomous,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SessionMode::SuggestOnly => "suggest_only",
-            SessionMode::CoEdit => "co_edit",
-            SessionMode::Autonomous => "autonomous",
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<SessionMode> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "suggest_only" | "suggest-only" => Some(SessionMode::SuggestOnly),
-            "co_edit" | "co-edit" => Some(SessionMode::CoEdit),
-            "autonomous" => Some(SessionMode::Autonomous),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ControlFile {
-    format: String,
-    mode: SessionMode,
-    /// Off by default: prompt text/hash metadata on transactions is rejected
-    /// unless the user explicitly enables it for this session.
-    #[serde(default)]
-    prompt_logging: bool,
-}
-
 /// Create the control-plane files for a new session (idempotent).
 pub fn init_control(dir: &Path) -> Result<(), HostError> {
-    let path = dir.join(CONTROL_FILE);
-    if !path.exists() {
-        let control = ControlFile {
-            format: CONTROL_FORMAT.into(),
-            mode: SessionMode::default(),
-            prompt_logging: false,
-        };
-        write_json(&path, &control)?;
-    }
-    let approvals = dir.join(APPROVALS_FILE);
-    if !approvals.exists() {
-        write_json(
-            &approvals,
-            &ApprovalsFile {
-                format: APPROVALS_FORMAT.into(),
-                next_id: 1,
-                approvals: Vec::new(),
-            },
-        )?;
-    }
     let tokens = dir.join(TOKENS_FILE);
     if !tokens.exists() {
         write_json(
@@ -257,396 +118,6 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), HostError> {
 }
 
 // ---------------------------------------------------------------------------
-// Permission mode
-// ---------------------------------------------------------------------------
-
-fn read_control(dir: &Path) -> Result<ControlFile, HostError> {
-    let path = dir.join(CONTROL_FILE);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ControlFile {
-                format: CONTROL_FORMAT.into(),
-                mode: SessionMode::default(),
-                prompt_logging: false,
-            });
-        }
-        Err(err) => return Err(HostError::io(format!("failed to read {}", path.display()), err)),
-    };
-    let control: ControlFile = serde_json::from_str(&text)
-        .map_err(|err| HostError::Session(format!("invalid {}: {err}", path.display())))?;
-    if control.format != CONTROL_FORMAT {
-        return Err(HostError::Session(format!(
-            "unsupported control format '{}' in {}",
-            control.format,
-            path.display()
-        )));
-    }
-    Ok(control)
-}
-
-fn write_control(dir: &Path, control: &ControlFile) -> Result<(), HostError> {
-    write_json(&dir.join(CONTROL_FILE), control)
-}
-
-pub fn read_mode(dir: &Path) -> Result<SessionMode, HostError> {
-    Ok(read_control(dir)?.mode)
-}
-
-pub fn write_mode(dir: &Path, mode: SessionMode) -> Result<SessionMode, HostError> {
-    let mut control = read_control(dir)?;
-    let previous = control.mode;
-    control.mode = mode;
-    write_control(dir, &control)?;
-    if previous != mode {
-        events::append_event(
-            dir,
-            "session.mode_changed",
-            EventFields {
-                actor: Some("owner".into()),
-                data: json!({ "previous": previous, "mode": mode }),
-                ..Default::default()
-            },
-        )?;
-    }
-    Ok(previous)
-}
-
-/// Whether prompt text/hash metadata may be stored in the journal.
-pub fn read_prompt_logging(dir: &Path) -> Result<bool, HostError> {
-    Ok(read_control(dir)?.prompt_logging)
-}
-
-/// Enable or disable prompt metadata logging. Returns the previous value.
-pub fn write_prompt_logging(dir: &Path, enabled: bool) -> Result<bool, HostError> {
-    let mut control = read_control(dir)?;
-    let previous = control.prompt_logging;
-    control.prompt_logging = enabled;
-    write_control(dir, &control)?;
-    if previous != enabled {
-        events::append_event(
-            dir,
-            "session.policy_changed",
-            EventFields {
-                actor: Some("owner".into()),
-                data: json!({ "prompt_logging": enabled }),
-                ..Default::default()
-            },
-        )?;
-    }
-    Ok(previous)
-}
-
-/// Metadata keys that carry prompt text or a prompt hash. They are only
-/// accepted when prompt logging is enabled for the session.
-pub fn prompt_metadata_keys(metadata: &std::collections::BTreeMap<String, String>) -> Vec<String> {
-    metadata
-        .keys()
-        .filter(|key| {
-            let lower = key.to_ascii_lowercase();
-            lower == "prompt" || lower == "prompt_hash" || lower == "prompt_text"
-        })
-        .cloned()
-        .collect()
-}
-
-// ---------------------------------------------------------------------------
-// Destructive-operation classification
-// ---------------------------------------------------------------------------
-
-/// Return a human-readable reason when a transaction contains an operation
-/// that deletes or overwrites project content and therefore needs approval in
-/// `co_edit` mode. Trims, moves, splits, additions and property edits are
-/// treated as non-destructive (all are reversible through the journal).
-pub fn destructive_reason(operations: &[Operation]) -> Option<String> {
-    for op in operations {
-        let reason = match op {
-            Operation::RemoveTrack { track_id } => format!("removes track '{track_id}'"),
-            Operation::RemoveClip { track_id, clip_id }
-            | Operation::LiftClip { track_id, clip_id }
-            | Operation::ExtractClip { track_id, clip_id } => {
-                format!("deletes clip '{clip_id}' from track '{track_id}'")
-            }
-            Operation::OverwriteClip { track_id, clip } => {
-                format!("overwrites content on track '{track_id}' with clip '{}'", clip.id)
-            }
-            Operation::ReplaceClip { track_id, clip } => {
-                format!("replaces clip '{}' on track '{track_id}'", clip.id)
-            }
-            Operation::RemoveEffect {
-                track_id,
-                clip_id,
-                effect_id,
-            } => match clip_id {
-                Some(clip) => format!("removes effect '{effect_id}' from clip '{clip}' on track '{track_id}'"),
-                None => format!("removes effect '{effect_id}' from track '{track_id}'"),
-            },
-            Operation::RemoveTransition { transition_id } => {
-                format!("removes transition '{transition_id}'")
-            }
-            Operation::RemoveMarker { marker_id } => format!("removes marker '{marker_id}'"),
-            Operation::RemoveSource { source_id } => {
-                format!("removes bin source '{source_id}'")
-            }
-            _ => continue,
-        };
-        return Some(reason);
-    }
-    None
-}
-
-// ---------------------------------------------------------------------------
-// Approvals
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalStatus {
-    Pending,
-    Committed,
-    Rejected,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ApprovalAction {
-    Transaction { transaction: Transaction },
-    Render { method: String, params: Value },
-}
-
-impl ApprovalAction {
-    pub fn kind(&self) -> &'static str {
-        match self {
-            ApprovalAction::Transaction { .. } => "transaction",
-            ApprovalAction::Render { .. } => "render",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApprovalRequest {
-    pub id: String,
-    pub status: ApprovalStatus,
-    pub created_at: u64,
-    pub requested_by: String,
-    pub base_revision: u64,
-    pub reason: String,
-    pub action: ApprovalAction,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decided_by: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decided_at: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub journal_seq: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result_revision: Option<u64>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ApprovalsFile {
-    format: String,
-    next_id: u64,
-    approvals: Vec<ApprovalRequest>,
-}
-
-fn read_approvals_file(dir: &Path) -> Result<ApprovalsFile, HostError> {
-    let path = dir.join(APPROVALS_FILE);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ApprovalsFile {
-                format: APPROVALS_FORMAT.into(),
-                next_id: 1,
-                approvals: Vec::new(),
-            });
-        }
-        Err(err) => return Err(HostError::io(format!("failed to read {}", path.display()), err)),
-    };
-    serde_json::from_str(&text)
-        .map_err(|err| HostError::Session(format!("invalid {}: {err}", path.display())))
-}
-
-fn write_approvals_file(dir: &Path, file: &ApprovalsFile) -> Result<(), HostError> {
-    write_json(&dir.join(APPROVALS_FILE), file)
-}
-
-pub fn list_approvals(
-    dir: &Path,
-    status: Option<ApprovalStatus>,
-) -> Result<Vec<ApprovalRequest>, HostError> {
-    let file = read_approvals_file(dir)?;
-    Ok(file
-        .approvals
-        .into_iter()
-        .filter(|approval| status.map_or(true, |wanted| approval.status == wanted))
-        .collect())
-}
-
-pub fn pending_approval_count(dir: &Path) -> usize {
-    list_approvals(dir, Some(ApprovalStatus::Pending))
-        .map(|list| list.len())
-        .unwrap_or(0)
-}
-
-pub fn get_approval(dir: &Path, id: &str) -> Result<Option<ApprovalRequest>, HostError> {
-    let file = read_approvals_file(dir)?;
-    Ok(file.approvals.into_iter().find(|approval| approval.id == id))
-}
-
-/// Queue an approval request, deduplicating identical pending actions.
-/// Returns `(request, created)`.
-pub fn request_approval(
-    dir: &Path,
-    action: ApprovalAction,
-    requested_by: &str,
-    base_revision: u64,
-    reason: &str,
-) -> Result<(ApprovalRequest, bool), HostError> {
-    let mut file = read_approvals_file(dir)?;
-    if let Some(existing) = file
-        .approvals
-        .iter()
-        .find(|approval| approval.status == ApprovalStatus::Pending && approval.action == action)
-    {
-        return Ok((existing.clone(), false));
-    }
-    let id = format!("apr-{:04}", file.next_id);
-    file.next_id += 1;
-    let request = ApprovalRequest {
-        id: id.clone(),
-        status: ApprovalStatus::Pending,
-        created_at: now_unix(),
-        requested_by: requested_by.to_string(),
-        base_revision,
-        reason: reason.to_string(),
-        action: action.clone(),
-        decided_by: None,
-        decided_at: None,
-        note: None,
-        journal_seq: None,
-        result_revision: None,
-    };
-    file.approvals.push(request.clone());
-    write_approvals_file(dir, &file)?;
-    let label = match &action {
-        ApprovalAction::Transaction { transaction } => Some(transaction.label.clone()),
-        ApprovalAction::Render { .. } => None,
-    };
-    events::append_event(
-        dir,
-        "approval.requested",
-        EventFields {
-            revision: Some(base_revision),
-            actor: Some(requested_by.to_string()),
-            label,
-            approval_id: Some(id),
-            data: json!({
-                "reason": reason,
-                "action_kind": action.kind(),
-                "base_revision": base_revision,
-            }),
-            ..Default::default()
-        },
-    )?;
-    Ok((request, true))
-}
-
-/// Mark a pending approval as committed. `journal_seq`/`result_revision` are
-/// set for transaction approvals; render approvals leave them unset.
-pub fn complete_approval(
-    dir: &Path,
-    id: &str,
-    approved_by: &str,
-    note: Option<&str>,
-    journal_seq: Option<u64>,
-    result_revision: Option<u64>,
-) -> Result<ApprovalRequest, HostError> {
-    let mut file = read_approvals_file(dir)?;
-    let approval = file
-        .approvals
-        .iter_mut()
-        .find(|approval| approval.id == id)
-        .ok_or_else(|| HostError::Session(format!("approval '{id}' not found")))?;
-    if approval.status != ApprovalStatus::Pending {
-        return Err(HostError::Session(format!(
-            "approval '{id}' is not pending (status: {:?})",
-            approval.status
-        )));
-    }
-    approval.status = ApprovalStatus::Committed;
-    approval.decided_by = Some(approved_by.to_string());
-    approval.decided_at = Some(now_unix());
-    approval.note = note.map(str::to_string);
-    approval.journal_seq = journal_seq;
-    approval.result_revision = result_revision;
-    let result = approval.clone();
-    write_approvals_file(dir, &file)?;
-    events::append_event(
-        dir,
-        "approval.approved",
-        EventFields {
-            revision: result_revision,
-            actor: Some(approved_by.to_string()),
-            approval_id: Some(id.to_string()),
-            transaction_id: None,
-            label: match &result.action {
-                ApprovalAction::Transaction { transaction } => Some(transaction.label.clone()),
-                ApprovalAction::Render { .. } => None,
-            },
-            data: json!({
-                "action_kind": result.action.kind(),
-                "journal_seq": journal_seq,
-                "result_revision": result_revision,
-            }),
-        },
-    )?;
-    Ok(result)
-}
-
-pub fn reject_approval(
-    dir: &Path,
-    id: &str,
-    rejected_by: &str,
-    note: Option<&str>,
-) -> Result<ApprovalRequest, HostError> {
-    let mut file = read_approvals_file(dir)?;
-    let approval = file
-        .approvals
-        .iter_mut()
-        .find(|approval| approval.id == id)
-        .ok_or_else(|| HostError::Session(format!("approval '{id}' not found")))?;
-    if approval.status != ApprovalStatus::Pending {
-        return Err(HostError::Session(format!(
-            "approval '{id}' is not pending (status: {:?})",
-            approval.status
-        )));
-    }
-    approval.status = ApprovalStatus::Rejected;
-    approval.decided_by = Some(rejected_by.to_string());
-    approval.decided_at = Some(now_unix());
-    approval.note = note.map(str::to_string);
-    let result = approval.clone();
-    write_approvals_file(dir, &file)?;
-    events::append_event(
-        dir,
-        "approval.rejected",
-        EventFields {
-            actor: Some(rejected_by.to_string()),
-            approval_id: Some(id.to_string()),
-            label: match &result.action {
-                ApprovalAction::Transaction { transaction } => Some(transaction.label.clone()),
-                ApprovalAction::Render { .. } => None,
-            },
-            data: json!({ "action_kind": result.action.kind() }),
-            ..Default::default()
-        },
-    )?;
-    Ok(result)
-}
-
-// ---------------------------------------------------------------------------
 // Scoped tokens
 // ---------------------------------------------------------------------------
 
@@ -654,7 +125,6 @@ pub fn reject_approval(
 struct TokenRecord {
     id: String,
     actor: String,
-    origin: Origin,
     scopes: Vec<Scope>,
     token: String,
     created_at: u64,
@@ -672,7 +142,6 @@ struct TokensFile {
 pub struct TokenInfo {
     pub id: String,
     pub actor: String,
-    pub origin: Origin,
     pub scopes: Vec<Scope>,
     pub created_at: u64,
 }
@@ -682,7 +151,6 @@ impl From<&TokenRecord> for TokenInfo {
         Self {
             id: record.id.clone(),
             actor: record.actor.clone(),
-            origin: record.origin,
             scopes: record.scopes.clone(),
             created_at: record.created_at,
         }
@@ -731,7 +199,6 @@ fn generate_token() -> String {
 pub fn create_token(
     dir: &Path,
     actor: &str,
-    origin: Origin,
     scopes: &[Scope],
 ) -> Result<(TokenInfo, String), HostError> {
     let actor = actor.trim();
@@ -755,7 +222,6 @@ pub fn create_token(
     let record = TokenRecord {
         id: id.clone(),
         actor: actor.to_string(),
-        origin,
         scopes: unique,
         token: token.clone(),
         created_at: now_unix(),
@@ -766,7 +232,7 @@ pub fn create_token(
     events::append_event(
         dir,
         "token.created",
-        EventFields {
+        crate::events::EventFields {
             actor: Some("owner".into()),
             data: json!({ "token_id": id, "token_actor": info.actor, "scopes": info.scopes }),
             ..Default::default()
@@ -795,7 +261,7 @@ pub fn revoke_token(dir: &Path, id: &str) -> Result<TokenInfo, HostError> {
     events::append_event(
         dir,
         "token.revoked",
-        EventFields {
+        crate::events::EventFields {
             actor: Some("owner".into()),
             data: json!({ "token_id": id, "token_actor": removed.actor }),
             ..Default::default()
@@ -814,31 +280,19 @@ pub fn caller_for_token(dir: &Path, token: &str) -> Result<Option<Caller>, HostE
         .find(|record| record.token == token)
         .map(|record| Caller {
             actor: record.actor,
-            origin: record.origin,
             scopes: record.scopes,
         }))
 }
 
-/// Resolve a user-supplied output path and, for AI callers, require it to stay
-/// inside the session directory (the granted export area for this slice).
-pub fn resolve_output_path(
-    session_dir: &Path,
-    out: &str,
-    origin: Origin,
-) -> Result<PathBuf, HostError> {
+/// Resolve a user-supplied output path: relative paths are taken against the
+/// session directory, absolute paths are used as given.
+pub fn resolve_output_path(session_dir: &Path, out: &str) -> PathBuf {
     let raw = PathBuf::from(out);
-    let resolved = if raw.is_relative() {
+    if raw.is_relative() {
         session_dir.join(raw)
     } else {
         raw
-    };
-    if origin == Origin::Ai && !path_is_within(session_dir, &resolved) {
-        return Err(HostError::Session(format!(
-            "access denied: AI clients may only write inside the session directory ({})",
-            session_dir.display()
-        )));
     }
-    Ok(resolved)
 }
 
 /// Lexical containment check after resolving the session directory as far as
@@ -902,45 +356,9 @@ fn normalize_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use widevideo_core::Source;
 
     #[test]
-    fn actor_classification_and_destructive_ops() {
-        for actor in ["agent", "agent:claude", "mcp", "AI reviewer", "assistant", "bot-1"] {
-            assert_eq!(Origin::classify_actor(actor), Origin::Ai, "{actor}");
-        }
-        for actor in ["human", "human:reviewer", "shell", "cli", "owner", "editor"] {
-            assert_eq!(Origin::classify_actor(actor), Origin::Human, "{actor}");
-        }
-        let remove = Operation::RemoveMarker {
-            marker_id: "m1".into(),
-        };
-        assert!(destructive_reason(std::slice::from_ref(&remove)).is_some());
-        let zone = Operation::SetZone { zone: None };
-        assert!(destructive_reason(std::slice::from_ref(&zone)).is_none());
-        let remove_source = Operation::RemoveSource {
-            source_id: "s1".into(),
-        };
-        assert!(destructive_reason(std::slice::from_ref(&remove_source))
-            .unwrap()
-            .contains("removes bin source 's1'"));
-        let add_source = Operation::AddSource {
-            source: Source {
-                id: "s1".into(),
-                service: "avformat".into(),
-                resource: "clip.mp4".into(),
-                length: None,
-                caption: None,
-                hash: None,
-                extra: Default::default(),
-                title: None,
-            },
-        };
-        assert!(destructive_reason(std::slice::from_ref(&add_source)).is_none());
-    }
-
-    #[test]
-    fn scoped_tokens_roundtrip_and_path_containment() {
+    fn scoped_tokens_roundtrip_and_path_resolution() {
         let dir = std::env::temp_dir().join(format!("widevideo-control-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -948,16 +366,14 @@ mod tests {
 
         let (info, token) = create_token(
             &dir,
-            "agent:editor",
-            Origin::Ai,
+            "editor:review",
             &[Scope::Observe, Scope::Edit, Scope::Observe],
         )
         .unwrap();
         assert_eq!(info.id, "tok-0001");
         assert_eq!(info.scopes, vec![Scope::Observe, Scope::Edit]);
         let caller = caller_for_token(&dir, &token).unwrap().unwrap();
-        assert_eq!(caller.actor, "agent:editor");
-        assert_eq!(caller.origin, Origin::Ai);
+        assert_eq!(caller.actor, "editor:review");
         assert!(caller.has(Scope::Edit) && !caller.has(Scope::Admin));
         assert!(caller_for_token(&dir, "nope").unwrap().is_none());
         assert_eq!(list_tokens(&dir).unwrap().len(), 1);
@@ -966,12 +382,10 @@ mod tests {
         assert_eq!(revoked.id, "tok-0001");
         assert!(caller_for_token(&dir, &token).unwrap().is_none());
 
-        let inside = resolve_output_path(&dir, "out.mp4", Origin::Ai).unwrap();
+        let inside = resolve_output_path(&dir, "out.mp4");
         assert!(path_is_within(&dir, &inside));
-        let escape = resolve_output_path(&dir, "../escape.mp4", Origin::Ai);
-        assert!(escape.is_err());
-        // Humans may export anywhere.
-        assert!(resolve_output_path(&dir, "../escape.mp4", Origin::Human).is_ok());
+        let escape = resolve_output_path(&dir, "../escape.mp4");
+        assert!(!path_is_within(&dir, &escape));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,7 +1,7 @@
 # wide.video
 
-A Kdenlive-compatible hybrid video editor for **humans and AI agents**, built as a
-**Rust core** with a Qt 6 desktop shell to follow. The full plan is in
+A Kdenlive-compatible video editor built on a **Rust core** with a Qt 6 desktop
+shell. The full plan is in
 [docs/PLAN.md](docs/PLAN.md).
 
 **Download (Windows x64):** the ready-to-run portable package is attached to the
@@ -17,28 +17,26 @@ compatibility is now a secondary (P2) format concern, not the product lens.
 everything else is on the Future roadmap — see
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
-**Status:** M1 "The Cut" is usable from the CLI, local IPC, MCP, and a first Qt 6
+**Status:** M1 "The Cut" is usable from the CLI, local IPC and a first Qt 6
 desktop shell slice (bin, project monitor, timeline). The first M2 slice adds
-timeline markers and guide categories across the model, bridge, CLI, MCP and
+timeline markers and guide categories across the model, bridge, CLI and
 shell. Step 1 of the next build adds timeline editing semantics (lift, ripple
 extract/trim, insert/overwrite, duplicate, track reorder/state, typed timeline
 transitions and core-owned snap points). Slice 2 adds user effects with
-keyframes, and slice 3 adds the hybrid AI control plane: permission modes,
-approvals, provenance, scoped tokens, a durable event log, predicted proposal
-diffs, draft renders and contact sheets. Slice 4 expands the Qt shell into a
+keyframes, and slice 3 adds the control plane: scoped tokens, a durable event
+log, predicted proposal diffs, draft renders and contact sheets. Slice 4 expands the Qt shell into a
 daily driver: zoom/scroll and snapping timeline, track M/H/L controls, lift/
-extract/duplicate/insert/overwrite, marker and effect dialogs, history and
-approvals docks with AI mode selection, stepped playback and a render dialog.
+extract/duplicate/insert/overwrite, marker and effect dialogs, history dock,
+stepped playback and a render dialog.
 Slice 5 adds media services: bin source add/remove operations, FFprobe/FFmpeg
-media helpers (probe, waveform peaks, silence, scene cuts, thumbnails), RPC and
-MCP media tools, CLI commands, and bin import with audio waveforms in the shell.
+media helpers (probe, waveform peaks, silence, scene cuts, thumbnails), RPC tools, CLI commands, and bin import with audio waveforms in the shell.
 Slice 6 adds durability and packaging: an OS-backed per-session write lock,
 torn-journal tail recovery, rotating save backups, idempotent autosave
 snapshots (also run by the shell and on window close), `session recover`,
 log rotation for events, a bulk-edit performance guard and a portable Windows
 ZIP package with a SHA-256 manifest. Slice 7 is the first Shell 2.0 pass: an
 FCP-inspired dark/light visual system and layout (thumbnail Library, Source and
-Project viewers, tabbed Inspector with Effects/History/Approvals/Snapshots, and
+Project viewers, tabbed Inspector with Effects/History/Snapshots, and
 a bottom transport/timecode strip), an open-time recovery prompt summarising
 `session.recovery` (Recover / Open Read-Only / Cancel), named snapshots with
 restore-as-copy, marker drag-to-move along the ruler, a Project Settings dialog
@@ -61,8 +59,7 @@ profile on the job, and the worker renders that snapshot from the pinned
 plan/profile, so later timeline or profile edits never change an
 already-queued export; legacy, snapshot-less or unpinned queue records are
 refused explicitly instead of rendering a newer revision or re-planning
-against live state. Approval-gated AI enqueues are pinned when the human
-approves, not when the request is first made.
+against live state.
 
 Slice 9 starts with native title clips: `kdenlivetitle` producers with an empty
 `resource` and the title document embedded in `xmldata` (the representation
@@ -103,13 +100,13 @@ text, size and colour picker); titles show as their own Library kind.
   untouched imported title is left byte-for-byte alone. 32 tests.
 - `widevideo-host`: edit sessions (untouched `base.kdenlive`, append-only
   `journal.jsonl`, derived `working.kdenlive`), render/probe/compare
-  orchestration, a transport-agnostic JSON-RPC dispatcher, loopback IPC server,
-  and the MCP stdio adapter. Transactions accept an optional
-  `idempotency_key`, so an agent can safely retry after a dropped response:
+  orchestration, a transport-agnostic JSON-RPC dispatcher and loopback IPC
+  server. Transactions accept an optional `idempotency_key`, so a client can
+  safely retry after a dropped response:
   the same key and payload returns the recorded commit without appending, while
-  reusing a key for a different payload is an error. The hybrid control plane
-  (`control.rs`, `events.rs`) adds caller identity/origin, permission modes,
-  approval requests, scoped tokens and the durable event log; `media.rs` adds
+  reusing a key for a different payload is an error. The control plane
+  (`control.rs`, `events.rs`) adds caller identity, scoped tokens and the
+  durable event log; `media.rs` adds
   draft renders (temporary downscaled MLT profile), FFmpeg-tiled contact
   sheets, timeline analysis (waveform peaks, silence intervals, scene cuts) and
   thumbnail extraction. Slice 6 adds durability: `lock.rs` (exclusive OS file
@@ -135,17 +132,14 @@ text, size and colour picker); titles show as their own Library kind.
   - `inspect`, `validate`, `roundtrip`, `xml-diff`;
   - `render`, `compare` — render through Kdenlive's pinned `melt` and compare
     outputs (metadata + video PSNR);
-  - `session init|status|history|save|recover|autosave|lock|mode|policy|approvals|approve|reject|events|provenance|token-create|tokens|token-revoke`
+  - `session init|status|history|save|recover|autosave|lock|events|token-create|tokens|token-revoke`
     — start, inspect and materialise an edit session; `save` keeps up to five
     rotating backups of previous output files in `<session>/backups/`;
     `recover` repairs a session after an unclean shutdown (torn journal tail,
     leftover temp files, stale `working.kdenlive`) and archives any leftover
     autosave, `autosave` writes an idempotent crash-safety snapshot and `lock`
-    shows the session lock state; set the AI mode
-    (`suggest_only`, `co_edit`, `autonomous`), opt into prompt metadata,
-    review/approve/reject approvals, poll events from a cursor, query
-    provenance and manage scoped IPC tokens (secrets are only printed once at
-    creation);
+    shows the session lock state; poll events from a cursor and manage scoped
+    IPC tokens (secrets are only printed once at creation);
   - `edit <session> split|move|trim|ripple-trim|add-clip|remove-clip|lift|extract|insert|overwrite|duplicate|add-source|remove-source|reorder-track|set-track-state|add-transition|remove-transition|add-effect|update-effect|remove-effect|add-marker|update-marker|remove-marker|add-title|update-title|apply|propose|undo|redo|snap`
     — journaled, transactional edits (JSON transactions via `apply`/`propose`);
     `add-source` imports a media file into the bin (service, resource, optional
@@ -183,21 +177,13 @@ text, size and colour picker); titles show as their own Library kind.
   - `rpc <session> <method>` — call the JSON-RPC dispatcher in-process;
   - `serve <session>` / `ipc-call <session> <method>` — local JSON-RPC 2.0 server
     on `127.0.0.1` with a token handshake and `server.json` discovery;
-  - `mcp <session>` — MCP stdio adapter exposing 16 tools: `project_inspect`,
-    `timeline_inspect`, `edit_propose`, `edit_apply`, `edit_undo`,
-    `edit_redo`, `approval_list`, `events_list`, `provenance_list`,
-    `render_start`, `render_draft`, `preview_contact_sheet`, `media_probe`,
-    `media_peaks`, `media_analyze`, `media_thumbnail`. It acts as an AI
-    caller: it can observe, edit, render and export inside the session
-    directory (including media reads), but cannot approve its own requests or
-    change mode/tokens.
 - Qt 6 shell (`widevideo-shell`, C++/Widgets in `shell/`): Shell 2.0
   FCP-inspired layout with a neutral graphite dark theme and a light theme
   (View > Dark Theme / Ctrl+Shift+T), a frameless custom title bar with
   close/minimize/zoom traffic lights, inline menus and an icon-only tool bar
   (`shell/src/titlebar.{h,cpp}`), a thumbnail Library with kind
   filter, search and source viewer, Project viewer, and a tabbed Inspector
-  (Effects, History, Approvals, Snapshots + archived backups). The Library
+  (Effects, History, Snapshots + archived backups). The Library
   supports Import... (probe + bin source), insert/overwrite-at-playhead, and
   audio waveform peaks on audio clips; viewers show stills rendered through
   the host (`preview.frame` -> in-process MLT with a `melt` fallback). The
@@ -206,7 +192,7 @@ text, size and colour picker); titles show as their own Library kind.
   drag-move/edge-trim with optimistic previews, marker drag along the ruler,
   split, lift/extract, duplicate, track add/remove and M/H/L chips, zone
   set/clear and stepped playback. A bottom strip holds transport, the
-  `HH:MM:SS:FF` timecode entry, snapping, AI mode, theme and render. Opening a
+  `HH:MM:SS:FF` timecode entry, snapping, theme and render. Opening a
   session that needs repair shows a recovery prompt (summary of torn journal,
   stale files/lock, autosave, backups and snapshots; Recover / Open Read-Only /
   Cancel). Named snapshots can be saved and restored as a new session copy.
@@ -261,18 +247,18 @@ text, size and colour picker); titles show as their own Library kind.
   menu offers Build Proxy / Rebuild Proxy / Delete Proxy.
 - RPC methods: `session.status`/`project.inspect`/`timeline.inspect` (the
   latter adds core-computed `snap_points` and accepts the snap query params),
-  `snap.query`, `history.list`, `provenance.list`, `events.list`,
+  `snap.query`, `history.list`, `events.list`,
   `events.subscribe` (returns the current cursor; poll `events.list` with
-  `since`), `approval.list|approve|reject`,
+  `since`),
   `edit.propose|apply|undo|redo`, `session.save`, `session.context`,
   `session.lock`, `session.autosave`, `session.recover`, `session.recovery`,
   `snapshot.create|list|restore`,
-  `session.mode`, `session.policy`, `token.create|list|revoke`,
+  `token.create|list|revoke`,
   `preview.frame`, `preview.playback`, `preview.contact_sheet`, `render.start`,
   `render.draft`, `render.presets`, `render.enqueue`, `render.queue`,
   `render.status`, `render.run_next`, `render.cancel`,
   `media.probe|peaks|analyze|thumbnail`, `media.proxy|proxies|proxy.delete`.
-  Methods require scopes: observe (inspect/history/events/approvals,
+  Methods require scopes: observe (inspect/history/events,
   `session.lock`/`session.recovery`/`snapshot.list`, media
   probe/peaks/analyze, `render.presets`/`render.queue`/`render.status`/`media.proxies`),
   edit (edit.undo/redo/apply, `session.autosave`/`session.recover`,
@@ -280,11 +266,9 @@ text, size and colour picker); titles show as their own Library kind.
   (preview/preview.playback/render.draft,
   media.thumbnail/media.proxy/media.proxy.delete, `render.cancel`), export
   (`render.start`/`render.enqueue`/`render.run_next`/`session.save`) and admin
-  (approve/reject, mode/policy changes, token management).
+  (token management).
 - Oracle harnesses: `tools/oracle/run-baseline.ps1` (render parity) and
   `tools/oracle/run-edit-baseline.ps1` (edit → save → re-import → render).
-  `crates/widevideo-cli/tests/mcp_five_edit_cut.rs` drives a real `widevideo mcp` process
-  over stdio for a five-edit cut, a render and a full undo batch.
 - Parity ledger: `tools/parity/generate-ledger.ps1` generated
   [docs/parity-ledger.csv](docs/parity-ledger.csv) with **626** entries from the
   installed Kdenlive 26.08.3 resources.
@@ -333,62 +317,41 @@ $sess   = "artifacts\sessions\demo"
 
 Every step is appended to `journal.jsonl`; `working.kdenlive` is rewritten
 atomically only after replaying the journal and checking the re-imported model.
-For agent access, run `widevideo serve <session>` (or `widevideo mcp <session>` for MCP
-stdio). Agents inspect the session, `edit_propose` a transaction, then
-`edit_apply` it with the current `base_revision`; stale or invalid transactions
-are rejected without side effects.
+For external clients, run `widevideo serve <session>`. Clients inspect the
+session, propose a transaction, then apply it with the current `base_revision`;
+stale or invalid transactions are rejected without side effects.
 
-### Hybrid AI control plane
+### Scoped tokens, events and previews
 
-Actors that look like AI clients (`agent*`, `mcp*`, `bot*`, `assistant*`,
-`llm*`) are treated as AI; everything else is human. AI edits must carry
-`base_revision`. Three session modes decide whether an AI edit commits or is
-queued for a human approval:
-
-- `co_edit` (default): non-destructive AI edits commit and are attributed as
-  `origin: ai`; deletions/removals/overwrites (remove track/clip/marker/
-  transition/effect, lift, extract, overwrite/replace) and overwriting an
-  existing export need approval.
-- `suggest_only`: every AI edit is queued; AI undo/redo is blocked.
-- `autonomous`: AI edits commit directly (still journaled and undoable).
-
-Journal entries record `transaction_id` (`tx-000001`), `origin`,
-`approval_id`/`approved_by` when approved, plus caller-supplied `metadata`.
-Prompt text/hash metadata (`prompt`, `prompt_hash`, `prompt_text`) is rejected
-unless the owner opts in with `widevideo session policy <session> --prompt-logging on`.
+Every edit commits directly and is journaled with a `transaction_id`
+(`tx-000001`) and caller-supplied `metadata`. Relative output paths resolve
+inside the session directory.
 
 ```powershell
-& $widevideo session mode $sess --set suggest-only
-& $widevideo edit $sess --actor agent:claude remove-clip --track v1 --clip right   # queued
-& $widevideo session approvals $sess --status pending
-& $widevideo session approve $sess apr-0001 --actor human:editor --note "approved"
-& $widevideo session provenance $sess --origin ai
 & $widevideo session events $sess --kind project.changed
-& $widevideo session token-create $sess --actor agent:viewer --scopes observe,render
-& $widevideo rpc $sess render.draft --params '{\"out\":\"drafts\/check.mp4\",\"frames\":25,\"width\":480}'
-& $widevideo rpc $sess preview.contact_sheet --params '{\"frames\":[0,12,24],\"columns\":2,\"tile_width\":160,\"out\":\"sheets\/check.png\"}'
+& $widevideo session token-create $sess --actor viewer --scopes observe,render
+& $widevideo rpc $sess render.draft --params '{"out":"drafts/check.mp4","frames":25,"width":480}'
+& $widevideo rpc $sess preview.contact_sheet --params '{"frames":[0,12,24],"columns":2,"tile_width":160,"out":"sheets/check.png"}'
 ```
 
 Scoped tokens created with `token.create` authenticate IPC connections with
-only their actor/origin/scopes (the `server.json` discovery token remains the
-full-access owner). AI callers may only write inside the session directory.
-Events are appended to `<session>/events.jsonl` (`project.changed`,
-`approval.requested|approved|rejected`, `session.mode_changed`,
-`session.policy_changed`, `session.autosaved`, `session.recovered`,
-`token.created|revoked`, `render.started|finished|
-failed|contact_sheet`); once the live log reaches 1000 entries it rotates to
-`events.1.jsonl` (one previous generation is kept) and a torn final line is
-ignored. Poll events with `events.list` using `since`/`next_since`.
-`render.draft` renders through a temporary downscaled MLT profile and
-`preview.contact_sheet` tiles real `melt` frames with FFmpeg.
+only their actor and scopes (the `server.json` discovery token remains the
+full-access owner). Events are appended to `<session>/events.jsonl`
+(`project.changed`, `session.autosaved`, `session.recovered`,
+`token.created|revoked`, `render.started|finished|failed|contact_sheet`); once
+the live log reaches 1000 entries it rotates to `events.1.jsonl` (one previous
+generation is kept) and a torn final line is ignored. Poll events with
+`events.list` using `since`/`next_since`. `render.draft` renders through a
+temporary downscaled MLT profile and `preview.contact_sheet` tiles real
+`melt` frames with FFmpeg.
 
 ### Durability, recovery and locking
 
 A session is single-writer. `widevideo serve` takes an exclusive OS file lock on
 `<session>/session.lock` (with the holder recorded in `session.lock.owner`) for
-its lifetime; every mutating operation (`edit.apply/undo/redo`, approvals,
-`session.save/autosave/recover`, mode/policy changes, tokens, renders,
-thumbnails) also takes that lock for the duration of the write. A second
+its lifetime; every mutating operation (`edit.apply/undo/redo`,
+`session.save/autosave/recover`, tokens, renders, thumbnails) also takes that
+lock for the duration of the write. A second
 process that tries to write — or a second `widevideo serve` for the same session
 — is refused with an error naming the holder's pid and role. Read-only calls
 still work. The lock is re-entrant for the process that owns it (IPC request
@@ -497,9 +460,8 @@ jump between markers, `Ctrl+I` imports a media file into the bin,
 size and foreground colour of the selected title clip (one text item on a
 transparent background; titles appear in the Library under their own kind),
 and `Ctrl+Z`/`Ctrl+Shift+Z` undo/redo. The right-hand
-docks hold the effect stack, the project history, and pending AI approvals
-with the AI-mode selector in the toolbar. `Ctrl+Return` opens the render
-dialog.
+docks hold the effect stack, the project history, snapshots and the render
+queue. `Ctrl+Return` opens the render dialog.
 
 The oracle harness locates the installed Kdenlive `melt.exe` and its sibling
 `ffprobe`/`ffmpeg`. Override with `--melt`, `--ffprobe`, `--ffmpeg`, or the
@@ -524,7 +486,7 @@ A portable setup is to install MinGW/MSVC and Rust in a space-free path instead.
 ```text
 crates/widevideo-core/       model, time, operations, transactions, undo
 crates/widevideo-project/    .kdenlive XML DOM, inspection, round-trip, model <-> XML bridge
-crates/widevideo-host/       edit sessions/journal, render orchestration, JSON-RPC, IPC, MCP
+crates/widevideo-host/       edit sessions/journal, render orchestration, JSON-RPC, IPC
 crates/widevideo-cli/        `widevideo` binary
 shell/                  Qt 6 desktop shell (`widevideo-shell`)
 tools/oracle/           melt baseline + edit-then-render oracle harnesses
@@ -576,13 +538,13 @@ docs/                   plan, status, parity ledger, ADRs
   runtime bundled for preview and render.
 - The Qt shell plays back by stepping the playhead and refreshing still frames
   through the host (no live video/audio playback), edits static effect params
-  but not keyframes, lists pending approvals only, and lacks track
-  reorder/drag, marker drag-to-move and separate ripple-trim gestures.
+  but not keyframes, and lacks track reorder/drag, marker drag-to-move and
+  separate ripple-trim gestures.
 - Media analysis is read-only: peaks, silence and scene cuts are reported by
-  the CLI/RPC/MCP and drawn as waveforms in the shell, but there is no
+  the CLI/RPC and drawn as waveforms in the shell, but there is no
   silence- or scene-based auto-cut transaction yet. Thumbnails are not cached
   between requests. Generator bin sources (`color`, `blipflash`, `<producer>`)
-  have no file to probe and are rejected. AI callers may only read media inside
+  have no file to probe and are rejected. Relative media paths resolve inside
   the session directory or the original project directory.
 
 See [docs/STATUS.md](docs/STATUS.md) for the milestone checklist.

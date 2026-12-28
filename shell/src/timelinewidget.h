@@ -90,15 +90,6 @@ public:
     QString selectedClip() const { return m_selectedClip; }
     QJsonObject selectedClipObject() const;
 
-    /// Purple preview highlight for a pending AI approval: affected clips and
-    /// track headers glow until the selection changes or the approval runs.
-    void setApprovalHighlight(const QVector<ClipRef> &clips, const QStringList &tracks,
-                              int firstFrame);
-    void clearApprovalHighlight();
-    int approvalHighlightClipCount() const { return m_approvalClips.size(); }
-    int approvalHighlightTrackCount() const { return m_approvalTracks.size(); }
-    int approvalHighlightFrame() const { return m_approvalFrame; }
-
     /// Keyboard move for the current selection: shift every selected clip by
     /// `deltaFrames` and/or move every clip by `deltaRows` display rows (same
     /// kind and unlocked tracks only). The whole selection is emitted as one
@@ -318,9 +309,6 @@ private:
     /// Full selection keyed `trackId + QChar(0x1f) + clipId`. The primary pair
     /// above is always one of these (or empty when nothing is selected).
     QSet<QString> m_selected;
-    QSet<QString> m_approvalClips;
-    QSet<QString> m_approvalTracks;
-    int m_approvalFrame = -1;
     QString m_activeTrack;
     bool m_snapEnabled = true;
     double m_snapTolerancePx = 10.0;

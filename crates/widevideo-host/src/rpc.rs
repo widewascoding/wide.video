@@ -1,14 +1,11 @@
 //! Transport-agnostic JSON-RPC 2.0 dispatcher.
 //!
-//! The CLI, the loopback IPC server, the MCP stdio adapter and the desktop
-//! shell all route through [`Host::call`] so every edit, approval, undo and
-//! render goes down one path. Each `Host` carries a [`Caller`] (actor, origin
-//! and scopes); the dispatcher enforces method scopes and the session
-//! permission mode before anything touches the journal.
+//! The CLI, the loopback IPC server and the desktop shell all route through
+//! [`Host::call`] so every edit, undo and render goes down one path. Each
+//! `Host` carries a [`Caller`] (actor and scopes); the dispatcher enforces
+//! method scopes before anything touches the journal.
 
-use crate::control::{
-    self, ApprovalAction, ApprovalStatus, Caller, Origin, Scope, SessionMode,
-};
+use crate::control::{self, Scope, Caller};
 use crate::error::HostError;
 use crate::events::{self, EventFields};
 use crate::jobs;
@@ -21,7 +18,7 @@ use crate::media::{
 use crate::proxies;
 use crate::render_xml::render_window_xml;
 use crate::scopes;
-use crate::session::{ApplyOutcome, ApprovalOutcome, Session};
+use crate::session::{CommitResult, Session};
 use widevideo_core::{nearest_snap, snap_points, Frame, Profile, SnapQuery, Transaction};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -88,12 +85,12 @@ pub struct Host {
 }
 
 impl Host {
-    /// In-process host with owner (human, all scopes) privileges.
+    /// In-process host with owner (all scopes) privileges.
     pub fn new(dir: &Path) -> Result<Self, HostError> {
         Self::with_caller(dir, Caller::owner())
     }
 
-    /// Host acting for a specific caller (IPC token, MCP adapter, tests).
+    /// Host acting for a specific caller (IPC token, tests).
     pub fn with_caller(dir: &Path, caller: Caller) -> Result<Self, HostError> {
         Session::open(dir)?;
         Ok(Self {
@@ -121,14 +118,14 @@ impl Host {
         if !params.is_object() {
             return Err(RpcError::invalid_params("params must be a JSON object"));
         }
-        if let Some(scopes) = required_scopes(method, &params) {
+        if let Some(scopes) = required_scopes(method) {
             for scope in scopes {
                 self.caller.require(scope).map_err(RpcError::forbidden)?;
             }
         }
         // Mutating methods take the session lock (re-entrant inside a server or
         // nested call) so a second process cannot interleave a write.
-        let _lock = if method_locks_session(method, &params) {
+        let _lock = if method_locks_session(method) {
             Some(crate::lock::lock_operation(&self.dir).map_err(RpcError::from)?)
         } else {
             None
@@ -157,8 +154,6 @@ impl Host {
             "backup.restore" => self.backup_restore(&params),
             "project.archive" => self.project_archive(&params),
             "project.restore" => self.project_restore(&params),
-            "session.mode" => self.session_mode(&params),
-            "session.policy" => self.session_policy(&params),
             "token.create" => self.token_create(&params),
             "token.list" => to_value(json!({ "tokens": control::list_tokens(&self.dir)? })),
             "token.revoke" => self.token_revoke(&params),
@@ -180,12 +175,8 @@ impl Host {
                 let entries = self.session()?.history()?;
                 to_value(entries)
             }
-            "provenance.list" => self.provenance_list(&params),
             "events.list" => self.events_list(&params),
             "events.subscribe" => self.events_subscribe(&params),
-            "approval.list" => self.approval_list(&params),
-            "approval.approve" => self.approval_approve(&params),
-            "approval.reject" => self.approval_reject(&params),
             "edit.propose" => {
                 let tx = parse_transaction(&params)?;
                 let proposal = self.session()?.propose(&tx)?;
@@ -193,18 +184,15 @@ impl Host {
             }
             "edit.apply" => {
                 let tx = parse_transaction(&params)?;
-                let outcome = self.session()?.apply_controlled(tx, self.caller.origin)?;
-                to_value(outcome)
+                apply_value(self.session()?.apply(tx)?)
             }
             "edit.undo" => {
                 let actor = actor_param(&params);
-                let commit = self.session()?.undo_controlled(&actor, self.caller.origin)?;
-                to_value(ApplyOutcome::Committed { commit })
+                apply_value(self.session()?.undo(&actor)?)
             }
             "edit.redo" => {
                 let actor = actor_param(&params);
-                let commit = self.session()?.redo_controlled(&actor, self.caller.origin)?;
-                to_value(ApplyOutcome::Committed { commit })
+                apply_value(self.session()?.redo(&actor)?)
             }
             "render.start" => self.render_request("render.start", &params),
             "render.draft" => self.render_request("render.draft", &params),
@@ -248,16 +236,10 @@ impl Host {
     }
 
     fn session_context(&self) -> Result<Value, RpcError> {
-        let session = self.session()?;
         Ok(json!({
             "session": self.dir.display().to_string(),
             "actor": self.caller.actor,
-            "origin": self.caller.origin,
             "scopes": self.caller.scopes,
-            "mode": session.mode()?,
-            "modes": SessionMode::ALL,
-            "prompt_logging": control::read_prompt_logging(&self.dir)?,
-            "pending_approvals": control::pending_approval_count(&self.dir),
             "project_lock": lock_status_json(&self.dir),
         }))
     }
@@ -309,8 +291,7 @@ impl Host {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| RpcError::invalid_params("snapshot.restore requires an 'out' directory"))?;
-        let out_path = control::resolve_output_path(&self.dir, out, self.caller.origin)
-            .map_err(|err| RpcError::forbidden(err.to_string()))?;
+        let out_path = control::resolve_output_path(&self.dir, out);
         let restored = self.session()?.restore_snapshot(id, &out_path)?;
         let status = restored.status()?;
         Ok(json!({
@@ -334,8 +315,7 @@ impl Host {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| RpcError::invalid_params("backup.restore requires an 'out' directory"))?;
-        let out_path = control::resolve_output_path(&self.dir, out, self.caller.origin)
-            .map_err(|err| RpcError::forbidden(err.to_string()))?;
+        let out_path = control::resolve_output_path(&self.dir, out);
         let restored = self.session()?.restore_backup(name, &out_path)?;
         let status = restored.status()?;
         Ok(json!({
@@ -347,7 +327,7 @@ impl Host {
 
     /// Collect the session and its media into one portable `.widearchive`.
     /// Params: `{ "out": string }`. Relative output paths resolve against the
-    /// session directory; AI callers may only write inside it.
+    /// session directory.
     fn project_archive(&self, params: &Value) -> Result<Value, RpcError> {
         let out = params
             .get("out")
@@ -355,16 +335,15 @@ impl Host {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| RpcError::invalid_params("project.archive requires an 'out' archive path"))?;
-        let out_path = control::resolve_output_path(&self.dir, out, self.caller.origin)
-            .map_err(|err| RpcError::forbidden(err.to_string()))?;
+        let out_path = control::resolve_output_path(&self.dir, out);
         let result = self.session()?.create_archive(&out_path)?;
         to_value(result)
     }
 
     /// Restore a portable `.widearchive` as a new session copy. Params:
     /// `{ "path" | "archive": string, "out": string }`. Relative archive paths
-    /// resolve against the session directory; AI callers may only read
-    /// archives inside it. Returns the restore result plus `{ status }`.
+    /// resolve against the session directory. Returns the restore result plus
+    /// `{ status }`.
     fn project_restore(&self, params: &Value) -> Result<Value, RpcError> {
         let raw = params
             .get("path")
@@ -381,68 +360,19 @@ impl Host {
         } else {
             self.dir.join(raw_path)
         };
-        if self.caller.origin == Origin::Ai && !control::path_is_within(&self.dir, &archive_path) {
-            return Err(RpcError::forbidden(format!(
-                "access denied: AI clients may only read archives inside the session directory ({})",
-                self.dir.display()
-            )));
-        }
         let out = params
             .get("out")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| RpcError::invalid_params("project.restore requires an 'out' directory"))?;
-        let out_path = control::resolve_output_path(&self.dir, out, self.caller.origin)
-            .map_err(|err| RpcError::forbidden(err.to_string()))?;
+        let out_path = control::resolve_output_path(&self.dir, out);
         let (session, result) = crate::archive::restore_archive(&archive_path, &out_path)?;
         let mut value = to_value(result)?;
         if let Some(object) = value.as_object_mut() {
             object.insert("status".into(), to_value(session.status()?)?);
         }
         Ok(value)
-    }
-
-    fn session_mode(&self, params: &Value) -> Result<Value, RpcError> {
-        let session = self.session()?;
-        match params.get("mode").and_then(Value::as_str) {
-            Some(raw) => {
-                let mode = SessionMode::parse(raw)
-                    .ok_or_else(|| RpcError::invalid_params(format!("unknown mode '{raw}' (expected suggest_only, co_edit or autonomous)")))?;
-                let previous = control::write_mode(&self.dir, mode)?;
-                Ok(json!({
-                    "mode": mode,
-                    "previous": previous,
-                    "changed": previous != mode,
-                    "modes": SessionMode::ALL,
-                    "pending_approvals": control::pending_approval_count(&self.dir),
-                }))
-            }
-            None => Ok(json!({
-                "mode": session.mode()?,
-                "modes": SessionMode::ALL,
-                "pending_approvals": control::pending_approval_count(&self.dir),
-            })),
-        }
-    }
-
-    fn session_policy(&self, params: &Value) -> Result<Value, RpcError> {
-        match params.get("prompt_logging") {
-            None | Some(Value::Null) => Ok(json!({
-                "prompt_logging": control::read_prompt_logging(&self.dir)?,
-            })),
-            Some(value) => {
-                let enabled = value.as_bool().ok_or_else(|| {
-                    RpcError::invalid_params("'prompt_logging' must be a boolean")
-                })?;
-                let previous = control::write_prompt_logging(&self.dir, enabled)?;
-                Ok(json!({
-                    "prompt_logging": enabled,
-                    "previous": previous,
-                    "changed": previous != enabled,
-                }))
-            }
-        }
     }
 
     fn token_create(&self, params: &Value) -> Result<Value, RpcError> {
@@ -468,17 +398,7 @@ impl Host {
             })?;
             scopes.push(scope);
         }
-        let origin = match params.get("origin").or_else(|| params.get("kind")).and_then(Value::as_str) {
-            Some("ai") => Origin::Ai,
-            Some("human") => Origin::Human,
-            Some(other) => {
-                return Err(RpcError::invalid_params(format!(
-                    "unknown origin '{other}' (expected ai or human)"
-                )))
-            }
-            None => Origin::classify_actor(actor),
-        };
-        let (info, token) = control::create_token(&self.dir, actor, origin, &scopes)?;
+        let (info, token) = control::create_token(&self.dir, actor, &scopes)?;
         let mut value = to_value(info)?;
         if let Some(object) = value.as_object_mut() {
             object.insert("token".into(), Value::String(token));
@@ -490,94 +410,6 @@ impl Host {
         let id = required_str(params, "id", "token.revoke")?;
         let info = control::revoke_token(&self.dir, &id)?;
         Ok(json!({ "revoked": info }))
-    }
-
-    fn approval_list(&self, params: &Value) -> Result<Value, RpcError> {
-        let status = match params.get("status").and_then(Value::as_str) {
-            Some("pending") => Some(ApprovalStatus::Pending),
-            Some("committed") => Some(ApprovalStatus::Committed),
-            Some("rejected") => Some(ApprovalStatus::Rejected),
-            Some(other) => {
-                return Err(RpcError::invalid_params(format!(
-                    "unknown approval status '{other}'"
-                )))
-            }
-            None => None,
-        };
-        let approvals = control::list_approvals(&self.dir, status)?;
-        Ok(json!({
-            "mode": control::read_mode(&self.dir)?,
-            "pending": approvals.iter().filter(|a| a.status == ApprovalStatus::Pending).count(),
-            "approvals": approvals,
-        }))
-    }
-
-    fn approval_approve(&self, params: &Value) -> Result<Value, RpcError> {
-        let id = required_str(params, "id", "approval.approve")?;
-        let decided_by = match params.get("actor").and_then(Value::as_str).map(str::trim) {
-            Some(actor) if !actor.is_empty() => actor.to_string(),
-            _ => self.caller.actor.clone(),
-        };
-        let note = params.get("note").and_then(Value::as_str);
-        let approval = control::get_approval(&self.dir, &id)?
-            .ok_or_else(|| RpcError::invalid_params(format!("approval '{id}' not found")))?;
-        if approval.status != ApprovalStatus::Pending {
-            return Err(RpcError::application(format!(
-                "approval '{id}' is not pending (status: {:?})",
-                approval.status
-            )));
-        }
-        let session = self.session()?;
-        match approval.action.clone() {
-            ApprovalAction::Transaction { transaction } => {
-                let commit = session.apply_approved(transaction, &id, &decided_by)?;
-                let finished = control::complete_approval(
-                    &self.dir,
-                    &id,
-                    &decided_by,
-                    note,
-                    Some(commit.entry.seq),
-                    Some(commit.entry.applied_revision),
-                )?;
-                to_value(ApprovalOutcome {
-                    approval: finished,
-                    commit: Some(commit),
-                    render: None,
-                })
-            }
-            ApprovalAction::Render { method, params } => {
-                // Approved renders execute as the owner would: the path was
-                // already checked when the request was queued.
-                let render = if method == "render.enqueue" {
-                    self.execute_enqueue(&session, &params, true)?
-                } else if method == "render.update" {
-                    let job_id = params
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            RpcError::invalid_params("approval is missing the render job id")
-                        })?;
-                    self.execute_update(&session, job_id, &params, true)?
-                } else {
-                    self.execute_render(&session, &method, &params, &decided_by, true)?
-                };
-                let outcome = session.complete_render_approval(&id, &decided_by, note, render)?;
-                to_value(outcome)
-            }
-        }
-    }
-
-    fn approval_reject(&self, params: &Value) -> Result<Value, RpcError> {
-        let id = required_str(params, "id", "approval.reject")?;
-        let decided_by = match params.get("actor").and_then(Value::as_str).map(str::trim) {
-            Some(actor) if !actor.is_empty() => actor.to_string(),
-            _ => self.caller.actor.clone(),
-        };
-        let note = params.get("note").and_then(Value::as_str);
-        let approval = control::reject_approval(&self.dir, &id, &decided_by, note)?;
-        Ok(json!({ "approval": approval }))
     }
 
     fn events_list(&self, params: &Value) -> Result<Value, RpcError> {
@@ -622,25 +454,6 @@ impl Host {
         }))
     }
 
-    fn provenance_list(&self, params: &Value) -> Result<Value, RpcError> {
-        let entries = self.session()?.history()?;
-        let actor = params.get("actor").and_then(Value::as_str);
-        let origin = params.get("origin").and_then(Value::as_str);
-        let approval_id = params.get("approval_id").and_then(Value::as_str);
-        let transaction_id = params.get("transaction_id").and_then(Value::as_str);
-        let filtered: Vec<_> = entries
-            .into_iter()
-            .filter(|entry| {
-                actor.map_or(true, |wanted| entry.actor == wanted)
-                    && origin.map_or(true, |wanted| entry.origin.as_str() == wanted)
-                    && approval_id.map_or(true, |wanted| entry.approval_id.as_deref() == Some(wanted))
-                    && transaction_id
-                        .map_or(true, |wanted| entry.transaction_id == wanted)
-            })
-            .collect();
-        to_value(filtered)
-    }
-
     /// The status object plus core-computed snap points (clip edges, markers,
     /// zone, optional playhead), with the same shape as `session.status`.
     /// Optional params narrow the query: `playhead`, `track_id`,
@@ -681,8 +494,7 @@ impl Host {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| RpcError::invalid_params("session.save requires a non-empty 'out' path"))?;
-        let path = control::resolve_output_path(&self.dir, out, self.caller.origin)
-            .map_err(|err| RpcError::forbidden(err.to_string()))?;
+        let path = control::resolve_output_path(&self.dir, out);
         let saved = self.session()?.save(&path)?;
         to_value(saved)
     }
@@ -699,8 +511,7 @@ impl Host {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("captions.srt");
-        let out_path = control::resolve_output_path(&self.dir, out, self.caller.origin)
-            .map_err(|err| RpcError::forbidden(err.to_string()))?;
+        let out_path = control::resolve_output_path(&self.dir, out);
         let track_filter = params
             .get("track_id")
             .and_then(Value::as_str)
@@ -742,8 +553,7 @@ impl Host {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("timeline.edl");
-        let out_path = control::resolve_output_path(&self.dir, out, self.caller.origin)
-            .map_err(|err| RpcError::forbidden(err.to_string()))?;
+        let out_path = control::resolve_output_path(&self.dir, out);
         let title_override = params
             .get("title")
             .and_then(Value::as_str)
@@ -784,8 +594,7 @@ impl Host {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("timeline.fcpxml");
-        let out_path = control::resolve_output_path(&self.dir, out, self.caller.origin)
-            .map_err(|err| RpcError::forbidden(err.to_string()))?;
+        let out_path = control::resolve_output_path(&self.dir, out);
         let title_override = params
             .get("title")
             .and_then(Value::as_str)
@@ -834,8 +643,7 @@ impl Host {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("timeline.aaf");
-        let out_path = control::resolve_output_path(&self.dir, out, self.caller.origin)
-            .map_err(|err| RpcError::forbidden(err.to_string()))?;
+        let out_path = control::resolve_output_path(&self.dir, out);
         let title_override = params
             .get("title")
             .and_then(Value::as_str)
@@ -873,8 +681,7 @@ impl Host {
     /// Import an AAF composition as one edit transaction. Params: `{ "path":
     /// string, "label"?: string, "base_revision"?: integer,
     /// "idempotency_key"?: string }`. `path` is an AAF file (relative paths
-    /// resolve against the session directory; AI callers may only read files
-    /// inside it). Relative media URLs resolve against the AAF file's
+    /// resolve against the session directory). Relative media URLs resolve against the AAF file's
     /// directory; media files that exist there or at an absolute path are
     /// added to the bin. Clips are matched to bin sources by media path or
     /// file name; unsupported components and clips without media are skipped
@@ -895,12 +702,6 @@ impl Host {
         } else {
             self.dir.join(raw_path)
         };
-        if self.caller.origin == Origin::Ai && !control::path_is_within(&self.dir, &path) {
-            return Err(RpcError::forbidden(format!(
-                "access denied: AI clients may only read AAF files inside the session directory ({})",
-                self.dir.display()
-            )));
-        }
         let bytes = std::fs::read(&path)
             .map_err(|err| RpcError::invalid_params(format!("cannot read '{}': {err}", path.display())))?;
         let session = self.session()?;
@@ -922,7 +723,6 @@ impl Host {
                     RpcError::invalid_params("'base_revision' must be non-negative")
                 })?)
             }
-            _ if self.caller.origin == Origin::Ai => Some(state.engine.revision()),
             _ => None,
         };
         let mut tx = Transaction::new(label, actor, imported.operations);
@@ -935,8 +735,7 @@ impl Host {
         {
             tx.idempotency_key = Some(key.to_string());
         }
-        let outcome = session.apply_controlled(tx, self.caller.origin)?;
-        let mut value = to_value(outcome)?;
+        let mut value = apply_value(session.apply(tx)?)?;
         if let Some(object) = value.as_object_mut() {
             object.insert("aaf".into(), Value::String(path.display().to_string()));
             object.insert("title".into(), json!(imported.title));
@@ -953,8 +752,7 @@ impl Host {
     /// Import a CMX3600 EDL as one edit transaction. Params: `{ "path":
     /// string, "label"?: string, "base_revision"?: integer,
     /// "idempotency_key"?: string }`. `path` is an EDL file (relative paths
-    /// resolve against the session directory; AI callers may only read files
-    /// inside it). Relative `* SOURCE FILE:` comments resolve against the
+    /// resolve against the session directory). Relative `* SOURCE FILE:` comments resolve against the
     /// EDL's directory; media files that exist there or at an absolute path
     /// are added to the bin. Events are matched to bin sources by source
     /// file, reel name or clip name; `AX` (generator) events and unmatched
@@ -975,12 +773,6 @@ impl Host {
         } else {
             self.dir.join(raw_path)
         };
-        if self.caller.origin == Origin::Ai && !control::path_is_within(&self.dir, &path) {
-            return Err(RpcError::forbidden(format!(
-                "access denied: AI clients may only read EDL files inside the session directory ({})",
-                self.dir.display()
-            )));
-        }
         let text = std::fs::read_to_string(&path)
             .map_err(|err| RpcError::invalid_params(format!("cannot read '{}': {err}", path.display())))?;
         let session = self.session()?;
@@ -1002,7 +794,6 @@ impl Host {
                     RpcError::invalid_params("'base_revision' must be non-negative")
                 })?)
             }
-            _ if self.caller.origin == Origin::Ai => Some(state.engine.revision()),
             _ => None,
         };
         let mut tx = Transaction::new(label, actor, imported.operations);
@@ -1015,8 +806,7 @@ impl Host {
         {
             tx.idempotency_key = Some(key.to_string());
         }
-        let outcome = session.apply_controlled(tx, self.caller.origin)?;
-        let mut value = to_value(outcome)?;
+        let mut value = apply_value(session.apply(tx)?)?;
         if let Some(object) = value.as_object_mut() {
             object.insert("edl".into(), Value::String(path.display().to_string()));
             object.insert("title".into(), json!(imported.title));
@@ -1043,12 +833,6 @@ impl Host {
         } else {
             self.dir.join(raw_path)
         };
-        if self.caller.origin == Origin::Ai && !control::path_is_within(&self.dir, &path) {
-            return Err(RpcError::forbidden(format!(
-                "access denied: AI clients may only read FCPXML files inside the session directory ({})",
-                self.dir.display()
-            )));
-        }
         let text = std::fs::read_to_string(&path)
             .map_err(|err| RpcError::invalid_params(format!("cannot read '{}': {err}", path.display())))?;
         let session = self.session()?;
@@ -1070,7 +854,6 @@ impl Host {
                     RpcError::invalid_params("'base_revision' must be non-negative")
                 })?)
             }
-            _ if self.caller.origin == Origin::Ai => Some(state.engine.revision()),
             _ => None,
         };
         let mut tx = Transaction::new(label, actor, imported.operations);
@@ -1083,8 +866,7 @@ impl Host {
         {
             tx.idempotency_key = Some(key.to_string());
         }
-        let outcome = session.apply_controlled(tx, self.caller.origin)?;
-        let mut value = to_value(outcome)?;
+        let mut value = apply_value(session.apply(tx)?)?;
         if let Some(object) = value.as_object_mut() {
             object.insert("fcpxml".into(), Value::String(path.display().to_string()));
             object.insert("title".into(), json!(imported.title));
@@ -1105,8 +887,7 @@ impl Host {
     /// Params: `{ "reference"?: string }`. Without `reference` the current
     /// session's timeline is analysed; with `reference` that path is analysed
     /// instead - a `.kdenlive` file or a session directory (whose
-    /// `working.kdenlive` or `base.kdenlive` is read). AI callers may only read
-    /// references inside the session directory.
+    /// `working.kdenlive` or `base.kdenlive` is read).
     /// Capture the session project's setup (profile and track layout) as a
     /// reusable project template. Read-only: clips, media and markers are not
     /// copied and the session is not modified.
@@ -1157,11 +938,9 @@ impl Host {
 
     /// Load a reference project for style analysis / style templates: a
     /// `.kdenlive` file, or a session directory whose `working.kdenlive`
-    /// (then `base.kdenlive`) is read. AI callers may only read files inside
-    /// the session directory.
+    /// (then `base.kdenlive`) is read.
     fn load_reference_project(&self, raw: &str) -> Result<(widevideo_core::Project, String), RpcError> {
-        let path = crate::control::resolve_output_path(&self.dir, raw, self.caller.origin)
-            .map_err(|err| RpcError::forbidden(err.to_string()))?;
+        let path = crate::control::resolve_output_path(&self.dir, raw);
         let project_path = if path.is_dir() {
             let working = path.join("working.kdenlive");
             let base = path.join("base.kdenlive");
@@ -1193,8 +972,8 @@ impl Host {
     /// either built-in (`template`) or derived from a reference project
     /// (`reference`): its grade and zoom/position are written onto every clip
     /// on the video tracks (or only `track_id`) as one transaction through the
-    /// normal controlled edit path (journal, approvals, provenance). Clips that
-    /// already match are skipped; audio tracks are never touched.
+    /// normal edit path (journal and events). Clips that already match are
+    /// skipped; audio tracks are never touched.
     ///
     /// Params: `{ "template"?: string, "reference"?: string, "track_id"?:
     /// string, "dry_run"?: bool, "label"?: string }`. Exactly one of
@@ -1255,12 +1034,10 @@ impl Host {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let session = self.session()?;
-        let (operations, base_revision) = {
+        let operations = {
             let state = session.state()?;
-            let operations =
-                crate::style::template_operations(state.engine.project(), &template, track)
-                    .map_err(RpcError::invalid_params)?;
-            (operations, state.engine.revision())
+            crate::style::template_operations(state.engine.project(), &template, track)
+                .map_err(RpcError::invalid_params)?
         };
         let grades = operations
             .iter()
@@ -1290,23 +1067,18 @@ impl Host {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("apply style template '{}'", template.name));
-        let mut tx = Transaction::new(label, self.caller.actor.clone(), operations);
-        if self.caller.origin != Origin::Human {
-            tx.base_revision = Some(base_revision);
-        }
-        let outcome = session
-            .apply_controlled(tx, self.caller.origin)
-            .map_err(RpcError::from)?;
-        let applied = outcome.commit().is_some();
+        let tx = Transaction::new(label, self.caller.actor.clone(), operations);
+        let commit = session.apply(tx).map_err(RpcError::from)?;
+        let outcome = apply_value(commit)?;
         Ok(json!({
-            "applied": applied,
+            "applied": true,
             "dry_run": false,
             "template": template,
             "source": source,
             "operation_count": operation_count,
             "grades": grades,
             "motions": motions,
-            "outcome": to_value(outcome)?,
+            "outcome": outcome,
         }))
     }
 
@@ -1367,10 +1139,10 @@ impl Host {
         let with_look = params.get("look").and_then(Value::as_bool).unwrap_or(true);
         let dry_run = params.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
         let session = self.session()?;
-        let (plan, base_revision) = {
+        let plan = {
             let state = session.state()?;
             let project = state.engine.project();
-            let plan = match (&template, &profile) {
+            match (&template, &profile) {
                 (Some(template), _) => {
                     crate::recut::recut_operations_from_template(project, template, track, with_look)
                 }
@@ -1379,8 +1151,7 @@ impl Host {
                 }
                 _ => unreachable!("template or reference was resolved"),
             }
-            .map_err(RpcError::invalid_params)?;
-            (plan, state.engine.revision())
+            .map_err(RpcError::invalid_params)?
         };
         let operation_count = plan.operations.len();
         let mut result = json!({
@@ -1422,25 +1193,19 @@ impl Host {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("auto re-cut ({source})"));
-        let mut tx = Transaction::new(label, self.caller.actor.clone(), plan.operations);
-        if self.caller.origin != Origin::Human {
-            tx.base_revision = Some(base_revision);
-        }
-        let outcome = session
-            .apply_controlled(tx, self.caller.origin)
-            .map_err(RpcError::from)?;
-        result["applied"] = json!(outcome.commit().is_some());
-        result["outcome"] = to_value(outcome)?;
+        let tx = Transaction::new(label, self.caller.actor.clone(), plan.operations);
+        let commit = session.apply(tx).map_err(RpcError::from)?;
+        result["applied"] = json!(true);
+        result["outcome"] = apply_value(commit)?;
         Ok(result)
     }
     /// Import a SubRip (`.srt`) caption file as title clips, one title source
     /// and one clip per cue, on a video track (default: topmost video track).
     /// Params: `{ "path": string, "track_id"?: string, "font_size"?: u32,
     /// "color"?: string, "actor"?: string, "label"?: string,
-    /// "base_revision"?: u64 }`. The edit goes through the normal control
-    /// plane (journal, approvals, provenance); AI callers may only read SRT
-    /// files inside the session directory. Returns the apply outcome plus
-    /// `track_id`, `cues` and `srt`.
+    /// "base_revision"?: u64 }`. The edit is committed to the journal and
+    /// event log. Returns the commit result plus `track_id`, `cues` and
+    /// `srt`.
     fn captions_import(&self, params: &Value) -> Result<Value, RpcError> {
         let raw = params
             .get("path")
@@ -1454,12 +1219,6 @@ impl Host {
         } else {
             self.dir.join(raw_path)
         };
-        if self.caller.origin == Origin::Ai && !control::path_is_within(&self.dir, &path) {
-            return Err(RpcError::forbidden(format!(
-                "access denied: AI clients may only read caption files inside the session directory ({})",
-                self.dir.display()
-            )));
-        }
         let text = std::fs::read_to_string(&path)
             .map_err(|err| RpcError::invalid_params(format!("cannot read '{}': {err}", path.display())))?;
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
@@ -1510,7 +1269,6 @@ impl Host {
                     RpcError::invalid_params("'base_revision' must be non-negative")
                 })?)
             }
-            _ if self.caller.origin == Origin::Ai => Some(state.engine.revision()),
             _ => None,
         };
         let mut tx = Transaction::new(label, actor, operations);
@@ -1523,8 +1281,7 @@ impl Host {
         {
             tx.idempotency_key = Some(key.to_string());
         }
-        let outcome = session.apply_controlled(tx, self.caller.origin)?;
-        let mut value = to_value(outcome)?;
+        let mut value = apply_value(session.apply(tx)?)?;
         if let Some(object) = value.as_object_mut() {
             object.insert("track_id".into(), Value::String(track));
             object.insert("cues".into(), json!(cues));
@@ -1575,8 +1332,7 @@ impl Host {
         };
         let working = session.working_path();
         let out_path = match params.get("out").and_then(Value::as_str).map(str::trim) {
-            Some(out) if !out.is_empty() => control::resolve_output_path(&self.dir, out, self.caller.origin)
-                .map_err(|err| RpcError::forbidden(err.to_string()))?,
+            Some(out) if !out.is_empty() => control::resolve_output_path(&self.dir, out),
             _ => self.dir.join("preview").join(format!("frame-{frame}.png")),
         };
         // An optional `transaction` renders the project as that transaction
@@ -1936,8 +1692,7 @@ impl Host {
             }
         };
         let out_path = match params.get("out").and_then(Value::as_str).map(str::trim) {
-            Some(out) if !out.is_empty() => control::resolve_output_path(&self.dir, out, self.caller.origin)
-                .map_err(|err| RpcError::forbidden(err.to_string()))?,
+            Some(out) if !out.is_empty() => control::resolve_output_path(&self.dir, out),
             _ => self.dir.join("contact-sheets").join(format!(
                 "sheet-{}-{}.png",
                 unix_millis(),
@@ -1980,7 +1735,6 @@ impl Host {
     /// `source_id` (a project bin source; its resource is resolved relative to
     /// the original project directory) or `path` (relative paths resolve
     /// against the session directory first, then the project directory).
-    /// AI callers may only read files inside the session or project directory.
     fn media_target(&self, session: &Session, params: &Value) -> Result<PathBuf, RpcError> {
         let source_id = params
             .get("source_id")
@@ -2058,18 +1812,6 @@ impl Host {
                 ))
             }
         };
-        if self.caller.origin == Origin::Ai {
-            let in_session = control::path_is_within(&self.dir, &candidate);
-            let in_project = source_dir
-                .as_ref()
-                .is_some_and(|dir| control::path_is_within(dir, &candidate));
-            if !in_session && !in_project {
-                return Err(RpcError::forbidden(format!(
-                    "access denied: AI clients may only read media inside the session ({}) or project directory",
-                    self.dir.display()
-                )));
-            }
-        }
         if !candidate.exists() {
             return Err(RpcError::application(format!(
                 "media file not found: {}",
@@ -2205,8 +1947,7 @@ impl Host {
             }
         };
         let out_path = match params.get("out").and_then(Value::as_str).map(str::trim) {
-            Some(out) if !out.is_empty() => control::resolve_output_path(&self.dir, out, self.caller.origin)
-                .map_err(|err| RpcError::forbidden(err.to_string()))?,
+            Some(out) if !out.is_empty() => control::resolve_output_path(&self.dir, out),
             _ => self.dir.join("thumbs").join(format!(
                 "thumb-{}-{}.png",
                 unix_millis(),
@@ -2414,55 +2155,12 @@ impl Host {
     /// normalises an enqueue request's export parameters.
     fn render_enqueue(&self, params: &Value) -> Result<Value, RpcError> {
         let session = self.session()?;
-        let status = session.status()?;
-        let planned = self.normalise_render_params(
-            &session,
-            &status,
-            "render.start",
-            params,
-            self.caller.origin,
-        )?;
-        let out_path = planned.out_path.clone();
-        if out_path.exists()
-            && self.caller.origin == Origin::Ai
-            && session.mode()? != SessionMode::Autonomous
-        {
-            let mut stored = params.clone();
-            if let Some(object) = stored.as_object_mut() {
-                object.insert("out".into(), Value::String(out_path.display().to_string()));
-            }
-            let state = session.state()?;
-            let base_revision = state.engine.revision();
-            let (approval, _) = control::request_approval(
-                &self.dir,
-                ApprovalAction::Render {
-                    method: "render.enqueue".to_string(),
-                    params: stored,
-                },
-                &self.caller.actor,
-                base_revision,
-                &format!(
-                    "overwriting existing export '{}' needs approval",
-                    out_path.display()
-                ),
-            )?;
-            return Ok(json!({
-                "status": "pending_approval",
-                "approval": approval,
-            }));
-        }
-        self.execute_enqueue(&session, params, false)
+        self.execute_enqueue(&session, params)
     }
 
-    fn execute_enqueue(
-        &self,
-        session: &Session,
-        params: &Value,
-        approved: bool,
-    ) -> Result<Value, RpcError> {
+    fn execute_enqueue(&self, session: &Session, params: &Value) -> Result<Value, RpcError> {
         let status = session.status()?;
-        let path_origin = if approved { Origin::Human } else { self.caller.origin };
-        let new_job = self.prepare_new_job(session, &status, params, path_origin)?;
+        let new_job = self.prepare_new_job(session, &status, params)?;
         let job = jobs::enqueue(&self.dir, new_job)?;
         let _ = append_render_event(
             &self.dir,
@@ -2493,10 +2191,9 @@ impl Host {
         session: &Session,
         status: &crate::session::SessionStatus,
         params: &Value,
-        path_origin: Origin,
     ) -> Result<jobs::NewJob, RpcError> {
         let method = "render.start";
-        let planned = self.normalise_render_params(session, status, method, params, path_origin)?;
+        let planned = self.normalise_render_params(session, status, method, params)?;
         let out_path = planned.out_path.clone();
         let format = planned.format;
         let preset_id = planned.preset_id.clone();
@@ -2540,11 +2237,6 @@ impl Host {
         // right now. The queued job renders this immutable snapshot with these
         // pinned values, so edits (including timeline and profile changes)
         // made before the worker picks the job up never leak into the export.
-        //
-        // Approval-gated `render.enqueue` requests reach this function only
-        // from `approval_approve` once a human approves, so their snapshot,
-        // plan and profile are pinned at approval time, not when the AI first
-        // asked. Approval semantics are unchanged.
         let (revision, snapshot) = session.create_render_snapshot()?;
         let out_string = out_path.display().to_string();
         let plan = jobs::PinnedRenderPlan {
@@ -2584,7 +2276,6 @@ impl Host {
         session: &Session,
         id: &str,
         params: &Value,
-        approved: bool,
     ) -> Result<Value, RpcError> {
         let existing = jobs::get(&self.dir, id)?;
         if existing.status != "queued" {
@@ -2594,8 +2285,7 @@ impl Host {
             )));
         }
         let status = session.status()?;
-        let path_origin = if approved { Origin::Human } else { self.caller.origin };
-        let new_job = self.prepare_new_job(session, &status, params, path_origin)?;
+        let new_job = self.prepare_new_job(session, &status, params)?;
         let job = jobs::update_queued(&self.dir, id, new_job)?;
         let _ = append_render_event(
             &self.dir,
@@ -2631,47 +2321,7 @@ impl Host {
                 existing.status
             )));
         }
-        let status = session.status()?;
-        let planned = self.normalise_render_params(
-            &session,
-            &status,
-            "render.start",
-            params,
-            self.caller.origin,
-        )?;
-        let out_path = planned.out_path.clone();
-        // Repointing an AI queued job at an existing file needs human approval,
-        // the same as enqueueing over an existing export.
-        if out_path.exists()
-            && self.caller.origin == Origin::Ai
-            && session.mode()? != SessionMode::Autonomous
-        {
-            let mut stored = params.clone();
-            if let Some(object) = stored.as_object_mut() {
-                object.insert("id".into(), Value::String(id.clone()));
-                object.insert("out".into(), Value::String(out_path.display().to_string()));
-            }
-            let state = session.state()?;
-            let base_revision = state.engine.revision();
-            let (approval, _) = control::request_approval(
-                &self.dir,
-                ApprovalAction::Render {
-                    method: "render.update".to_string(),
-                    params: stored,
-                },
-                &self.caller.actor,
-                base_revision,
-                &format!(
-                    "overwriting existing export '{}' needs approval",
-                    out_path.display()
-                ),
-            )?;
-            return Ok(json!({
-                "status": "pending_approval",
-                "approval": approval,
-            }));
-        }
-        self.execute_update(&session, &id, params, false)
+        self.execute_update(&session, &id, params)
     }
 
     /// `render.duplicate`: copy a queued job to the end of the queue with a new
@@ -2873,7 +2523,6 @@ impl Host {
                             &job.method,
                             &job.params,
                             &self.caller.actor,
-                            true,
                             Some(QueuedRender {
                                 job_id: &job.id,
                                 snapshot: &path,
@@ -2975,56 +2624,18 @@ impl Host {
 
     fn render_request(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
         let session = self.session()?;
-        let origin = self.caller.origin;
-        let status = session.status()?;
-        let planned = self.normalise_render_params(&session, &status, method, params, origin)?;
-        let out_path = planned.out_path.clone();
-        // Writing over an existing export needs human approval for AI callers
-        // in suggest_only/co_edit; autonomous mode may overwrite inside the
-        // session directory.
-        if out_path.exists() && origin == Origin::Ai && session.mode()? != SessionMode::Autonomous {
-            let mut stored = params.clone();
-            if let Some(object) = stored.as_object_mut() {
-                object.insert(
-                    "out".into(),
-                    Value::String(out_path.display().to_string()),
-                );
-            }
-            let state = session.state()?;
-            let base_revision = state.engine.revision();
-            let (approval, _) = control::request_approval(
-                &self.dir,
-                ApprovalAction::Render {
-                    method: method.to_string(),
-                    params: stored,
-                },
-                &self.caller.actor,
-                base_revision,
-                &format!(
-                    "overwriting existing export '{}' needs approval",
-                    out_path.display()
-                ),
-            )?;
-            return Ok(json!({
-                "status": "pending_approval",
-                "approval": approval,
-            }));
-        }
-        self.execute_render(&session, method, params, &self.caller.actor, false)
+        self.execute_render(&session, method, params, &self.caller.actor)
     }
 
     /// Validate and normalise every render parameter once for immediate
-    /// renders, approval re-runs and `render.enqueue` (whose normalised result
-    /// becomes the job's pinned plan). Explicit request fields override the
-    /// named preset.
-    #[allow(clippy::too_many_arguments)]
+    /// renders and `render.enqueue` (whose normalised result becomes the job's
+    /// pinned plan). Explicit request fields override the named preset.
     fn normalise_render_params(
         &self,
         _session: &Session,
         status: &crate::session::SessionStatus,
         method: &str,
         params: &Value,
-        path_origin: Origin,
     ) -> Result<PlannedRender, RpcError> {
         let is_draft = method == "render.draft";
         let preset_id = params
@@ -3050,8 +2661,7 @@ impl Host {
         };
         let out_path = match params.get("out").and_then(Value::as_str).map(str::trim) {
             Some(out) if !out.is_empty() => {
-                control::resolve_output_path(&self.dir, out, path_origin)
-                    .map_err(|err| RpcError::forbidden(err.to_string()))?
+                control::resolve_output_path(&self.dir, out)
             }
             Some(_) => return Err(RpcError::invalid_params("'out' must not be empty")),
             None if is_draft => {
@@ -3162,30 +2772,26 @@ impl Host {
         method: &str,
         params: &Value,
         actor: &str,
-        approved: bool,
     ) -> Result<Value, RpcError> {
-        self.execute_render_from(session, method, params, actor, approved, None)
+        self.execute_render_from(session, method, params, actor, None)
     }
 
     /// Render a queued job or an immediate request.
     ///
     /// With `queued: None` the session's current state is materialised to
     /// `working.kdenlive` first and the request is planned against the live
-    /// session (immediate renders and approval re-runs). With
-    /// `Some(QueuedRender { .. })` the immutable queue snapshot is rendered
-    /// with the plan and project profile pinned when the job was enqueued;
-    /// live session status/profile is not consulted at all.
+    /// session. With `Some(QueuedRender { .. })` the immutable queue snapshot
+    /// is rendered with the plan and project profile pinned when the job was
+    /// enqueued; live session status/profile is not consulted at all.
     fn execute_render_from(
         &self,
         session: &Session,
         method: &str,
         params: &Value,
         actor: &str,
-        approved: bool,
         queued: Option<QueuedRender<'_>>,
     ) -> Result<Value, RpcError> {
         let is_draft = method == "render.draft";
-        let path_origin = if approved { Origin::Human } else { self.caller.origin };
         let (planned, source_profile) = match queued {
             Some(queued) => {
                 let planned = planned_from_pinned(queued.plan)?;
@@ -3194,8 +2800,7 @@ impl Host {
             }
             None => {
                 let status = session.status()?;
-                let planned =
-                    self.normalise_render_params(session, &status, method, params, path_origin)?;
+                let planned = self.normalise_render_params(session, &status, method, params)?;
                 let profile = planned.draft_dims.map(|_| status.profile.clone());
                 (planned, profile)
             }
@@ -3456,9 +3061,9 @@ fn resolve_queue_snapshot(session_dir: &Path, reference: &str) -> Result<PathBuf
     Ok(session_dir.join(relative))
 }
 
-/// Validated render request used by `render.start`, `render.draft`,
-/// `render.enqueue` and live approval re-runs. `render.run_next` rebuilds the
-/// same shape from a job's pinned `jobs::PinnedRenderPlan` instead.
+/// Validated render request used by `render.start`, `render.draft` and
+/// `render.enqueue`. `render.run_next` rebuilds the same shape from a job's
+/// pinned `jobs::PinnedRenderPlan` instead.
 #[derive(Debug, Clone)]
 struct PlannedRender {
     out_path: PathBuf,
@@ -3545,14 +3150,13 @@ fn append_render_event(
 
 /// Methods and the scopes they require. `None` means the method is unknown (the
 /// dispatcher returns method-not-found).
-fn required_scopes(method: &str, params: &Value) -> Option<Vec<Scope>> {
+fn required_scopes(method: &str) -> Option<Vec<Scope>> {
     let scopes = match method {
         "session.context" | "session.status" | "session.lock" | "project.inspect"
-        | "timeline.inspect" | "snap.query" | "history.list" | "provenance.list"
-        | "events.list" | "events.subscribe" | "approval.list" | "session.recovery"
-        | "snapshot.list" | "render.presets" | "render.queue" | "render.status"
-        | "media.proxies"
-        | "project.templates" | "project.template.capture" => {
+        | "timeline.inspect" | "snap.query" | "history.list" | "events.list"
+        | "events.subscribe" | "session.recovery" | "snapshot.list" | "render.presets"
+        | "render.queue" | "render.status" | "media.proxies" | "project.templates"
+        | "project.template.capture" => {
             vec![Scope::Observe]
         }
         "session.recover"
@@ -3563,25 +3167,7 @@ fn required_scopes(method: &str, params: &Value) -> Option<Vec<Scope>> {
         | "project.restore" => {
             vec![Scope::Edit]
         }
-        "session.mode" => {
-            if params.get("mode").is_some() {
-                vec![Scope::Admin]
-            } else {
-                vec![Scope::Observe]
-            }
-        }
-        "session.policy" => {
-            if params
-                .get("prompt_logging")
-                .is_some_and(|value| !value.is_null())
-            {
-                vec![Scope::Admin]
-            } else {
-                vec![Scope::Observe]
-            }
-        }
-        "token.create" | "token.list" | "token.revoke" | "approval.approve"
-        | "approval.reject" => vec![Scope::Admin],
+        "token.create" | "token.list" | "token.revoke" => vec![Scope::Admin],
         "edit.propose" => vec![Scope::Observe],
         "edit.apply" | "edit.undo" | "edit.redo" => vec![Scope::Edit],
         "media.probe" | "media.peaks" | "media.analyze" | "media.scopes"
@@ -3603,10 +3189,10 @@ fn required_scopes(method: &str, params: &Value) -> Option<Vec<Scope>> {
     Some(scopes)
 }
 
-/// Methods that write session files, control state, tokens or outputs.
-fn method_locks_session(method: &str, params: &Value) -> bool {
+/// Methods that write session files, tokens or outputs.
+fn method_locks_session(method: &str) -> bool {
     match method {
-        "edit.apply" | "edit.undo" | "edit.redo" | "approval.approve" | "approval.reject"
+        "edit.apply" | "edit.undo" | "edit.redo"
         | "style.apply" | "style.recut" | "captions.export" | "captions.import" | "edl.export" | "edl.import" | "fcpxml.export" | "fcpxml.import" | "aaf.export" | "aaf.import"
         | "session.save"
         | "session.recover"
@@ -3619,10 +3205,6 @@ fn method_locks_session(method: &str, params: &Value) -> bool {
         // `render.cancel` is deliberately lock-free: cancelling a queued job
         // and cancelling a running job (marker file only) must not wait for a
         // `render.run_next` that holds the session lock while melt encodes.
-        "session.mode" => params.get("mode").is_some(),
-        "session.policy" => params
-            .get("prompt_logging")
-            .is_some_and(|value| !value.is_null()),
         _ => false,
     }
 }
@@ -3882,6 +3464,16 @@ fn to_value<T: Serialize>(value: T) -> Result<Value, RpcError> {
     serde_json::to_value(value).map_err(|err| RpcError::application(err.to_string()))
 }
 
+/// Serialise a committed edit with the `status: "committed"` marker used by
+/// edit, import and style responses.
+fn apply_value(commit: CommitResult) -> Result<Value, RpcError> {
+    let mut value = to_value(commit)?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert("status".into(), json!("committed"));
+    }
+    Ok(value)
+}
+
 /// Handle one JSON-RPC 2.0 request object. Returns `None` for notifications
 /// (messages without an `id`).
 pub fn handle_json_rpc(host: &Host, request: &Value) -> Option<Value> {
@@ -3936,10 +3528,9 @@ mod tests {
         dir
     }
 
-    fn ai_caller() -> Caller {
+    fn scoped_caller() -> Caller {
         Caller {
-            actor: "agent:test".into(),
-            origin: Origin::Ai,
+            actor: "tester".into(),
             scopes: vec![
                 Scope::Observe,
                 Scope::Edit,
@@ -4000,12 +3591,10 @@ mod tests {
         assert_eq!(status["tracks"].as_array().unwrap().len(), 4);
         assert_eq!(status["sources"][0]["id"], "s2");
         assert_eq!(status["sources"][0]["service"], "blipflash");
-        assert_eq!(status["mode"], "co_edit");
-        assert_eq!(status["pending_approvals"], 0);
 
         let tx = json!({
             "label": "split at 100",
-            "actor": "agent",
+            "actor": "tester",
             "base_revision": 0,
             "operations": [
                 { "op": "split_clip", "track_id": "v1", "clip_id": "c2-2", "at": 100, "new_clip_id": "right" }
@@ -4022,9 +3611,7 @@ mod tests {
         assert_eq!(commit["entry"]["seq"], 1);
         assert_eq!(commit["entry"]["applied_revision"], 1);
         assert_eq!(commit["undo_depth"], 1);
-        assert_eq!(commit["entry"]["actor"], "agent");
-        // In-process owner is human, so provenance records origin human.
-        assert_eq!(commit["entry"]["origin"], "human");
+        assert_eq!(commit["entry"]["actor"], "tester");
         assert_eq!(commit["entry"]["transaction_id"], "tx-000001");
 
         // Stale base_revision is an application error.
@@ -4036,7 +3623,7 @@ mod tests {
         let bad = host.call(
             "edit.apply",
             json!({ "transaction": {
-                "label": "bad", "actor": "agent", "base_revision": 1,
+                "label": "bad", "actor": "tester", "base_revision": 1,
                 "operations": [{ "op": "remove_clip", "track_id": "v1", "clip_id": "missing" }]
             }}),
         );
@@ -4174,7 +3761,7 @@ mod tests {
                 "edit.apply",
                 json!({ "transaction": {
                     "label": "split v1",
-                    "actor": "agent",
+                    "actor": "tester",
                     "base_revision": 0,
                     "operations": [{ "op": "split_clip", "track_id": "v1", "clip_id": "c2-2", "at": 100, "new_clip_id": "right" }]
                 }}),
@@ -4187,231 +3774,12 @@ mod tests {
     }
 
     #[test]
-    fn ai_mode_approvals_and_provenance() {
-        let dir = init_session("approval");
-        let owner = Host::new(&dir).unwrap();
-        let agent = Host::with_caller(&dir, ai_caller()).unwrap();
-
-        let split = json!({
-            "label": "split at 100",
-            "actor": "agent:test",
-            "base_revision": 0,
-            "operations": [
-                { "op": "split_clip", "track_id": "v1", "clip_id": "c2-2", "at": 100, "new_clip_id": "right" }
-            ]
-        });
-        let remove = |base: u64| {
-            json!({
-                "label": "remove right half",
-                "actor": "agent:test",
-                "base_revision": base,
-                "idempotency_key": "agent-remove-1",
-                "operations": [
-                    { "op": "remove_clip", "track_id": "v1", "clip_id": "right" }
-                ]
-            })
-        };
-
-        // co_edit (default): non-destructive AI edit commits immediately and is
-        // attributed to the AI origin.
-        let committed = agent.call("edit.apply", json!({ "transaction": split })).unwrap();
-        assert_eq!(committed["status"], "committed");
-        assert_eq!(committed["entry"]["origin"], "ai");
-        assert_eq!(committed["entry"]["transaction_id"], "tx-000001");
-        assert!(committed["entry"].get("approval_id").is_none());
-
-        // AI must pass base_revision.
-        let no_base = agent
-            .call("edit.apply", json!({ "transaction": {
-                "label": "no base", "actor": "agent:test",
-                "operations": [{ "op": "set_zone", "zone": null }]
-            }}))
-            .unwrap_err();
-        assert!(no_base.message.contains("base_revision"), "{}", no_base.message);
-
-        // Destructive AI edit in co_edit is queued, not committed.
-        let pending = agent.call("edit.apply", json!({ "transaction": remove(1) })).unwrap();
-        assert_eq!(pending["status"], "pending_approval");
-        let approval_id = pending["approval"]["id"].as_str().unwrap().to_string();
-        assert_eq!(approval_id, "apr-0001");
-        assert_eq!(pending["approval"]["status"], "pending");
-        assert!(pending["approval"]["reason"].as_str().unwrap().contains("destructive"));
-        assert_eq!(agent.call("history.list", json!({})).unwrap().as_array().unwrap().len(), 1);
-        assert_eq!(agent.call("project.inspect", json!({})).unwrap()["pending_approvals"], 1);
-
-        // Retrying the same pending edit (same idempotency key and payload) dedupes.
-        let again = agent.call("edit.apply", json!({ "transaction": remove(1) })).unwrap();
-        assert_eq!(again["approval"]["id"], approval_id);
-
-        // AI callers cannot approve their own requests, even with an edit token.
-        let self_approve = agent
-            .call("approval.approve", json!({ "id": approval_id }))
-            .unwrap_err();
-        assert_eq!(self_approve.code, -32003);
-
-        // Owner approves: the transaction commits with AI origin and approval provenance.
-        let approved = owner
-            .call("approval.approve", json!({ "id": approval_id, "note": "fine" }))
-            .unwrap();
-        assert_eq!(approved["approval"]["status"], "committed");
-        assert_eq!(approved["approval"]["decided_by"], "owner");
-        assert_eq!(approved["approval"]["note"], "fine");
-        assert_eq!(approved["commit"]["entry"]["seq"], 2);
-        assert_eq!(approved["commit"]["entry"]["origin"], "ai");
-        assert_eq!(approved["commit"]["entry"]["approval_id"], approval_id);
-        assert_eq!(approved["commit"]["entry"]["approved_by"], "owner");
-        assert_eq!(approved["approval"]["journal_seq"], 2);
-        assert_eq!(approved["commit"]["entry"]["applied_revision"], 2);
-        assert_eq!(agent.call("project.inspect", json!({})).unwrap()["pending_approvals"], 0);
-
-        // Approving again fails cleanly.
-        assert!(owner.call("approval.approve", json!({ "id": approval_id })).is_err());
-
-        // A retry of the approved, keyed transaction replays the recorded commit.
-        let replay = agent.call("edit.apply", json!({ "transaction": remove(1) })).unwrap();
-        assert_eq!(replay["status"], "committed");
-        assert_eq!(replay["idempotent_replay"], true);
-        assert_eq!(replay["entry"]["seq"], 2);
-
-        // Stale AI transactions are rejected before an approval is created.
-        let stale = agent
-            .call("edit.apply", json!({ "transaction": {
-                "label": "stale remove", "actor": "agent:test", "base_revision": 1,
-                "operations": [{ "op": "remove_clip", "track_id": "v1", "clip_id": "right" }]
-            }}))
-            .unwrap_err();
-        assert!(stale.message.contains("revision conflict"), "{}", stale.message);
-        assert_eq!(agent.call("approval.list", json!({ "status": "pending" })).unwrap()["pending"], 0);
-
-        // Switching to suggest_only queues even non-destructive edits and blocks AI undo.
-        let mode = owner
-            .call("session.mode", json!({ "mode": "suggest_only" }))
-            .unwrap();
-        assert_eq!(mode["previous"], "co_edit");
-        assert_eq!(mode["mode"], "suggest_only");
-        let suggestion = agent
-            .call("edit.apply", json!({ "transaction": {
-                "label": "zone suggestion", "actor": "agent:test", "base_revision": 2,
-                "operations": [{ "op": "set_zone", "zone": { "start": 0, "duration": 10 } }]
-            }}))
-            .unwrap();
-        assert_eq!(suggestion["status"], "pending_approval");
-        assert!(suggestion["approval"]["reason"].as_str().unwrap().contains("suggest-only"));
-        let blocked_undo = agent.call("edit.undo", json!({})).unwrap_err();
-        assert!(blocked_undo.message.contains("suggest-only"), "{}", blocked_undo.message);
-        // Owner rejects it; nothing changed.
-        let rejected = owner
-            .call("approval.reject", json!({ "id": suggestion["approval"]["id"], "note": "not now" }))
-            .unwrap();
-        assert_eq!(rejected["approval"]["status"], "rejected");
-
-        // Autonomous mode lets a destructive AI edit commit directly.
-        let autonomous = owner
-            .call("session.mode", json!({ "mode": "autonomous" }))
-            .unwrap();
-        assert_eq!(autonomous["mode"], "autonomous");
-        let direct = agent.call("edit.apply", json!({ "transaction": {
-            "label": "remove left half (autonomous)", "actor": "agent:test", "base_revision": 2,
-            "operations": [{ "op": "remove_clip", "track_id": "v1", "clip_id": "c2-2" }]
-        }}))
-        .unwrap();
-        assert_eq!(direct["status"], "committed");
-        assert_eq!(direct["entry"]["origin"], "ai");
-
-        // Provenance queries filter the journal by origin/actor/approval.
-        let ai_entries = owner.call("provenance.list", json!({ "origin": "ai" })).unwrap();
-        let ai_entries = ai_entries.as_array().unwrap();
-        assert_eq!(ai_entries.len(), 3);
-        assert!(ai_entries.iter().all(|entry| entry["origin"] == "ai"));
-        let approved_entries = owner
-            .call("provenance.list", json!({ "approval_id": approval_id }))
-            .unwrap();
-        assert_eq!(approved_entries.as_array().unwrap().len(), 1);
-        assert_eq!(approved_entries[0]["approved_by"], "owner");
-
-        // The event log recorded mode changes, approvals and project changes.
-        let events = owner.call("events.list", json!({})).unwrap();
-        let kinds: Vec<&str> = events["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|event| event["kind"].as_str().unwrap())
-            .collect();
-        assert!(kinds.contains(&"project.changed"));
-        assert!(kinds.contains(&"approval.requested"));
-        assert!(kinds.contains(&"approval.approved"));
-        assert!(kinds.contains(&"approval.rejected"));
-        assert!(kinds.contains(&"session.mode_changed"));
-        let project_events = owner
-            .call("events.list", json!({ "kinds": ["project.changed"], "since": 0, "limit": 2 }))
-            .unwrap();
-        assert_eq!(project_events["events"].as_array().unwrap().len(), 2);
-        assert!(project_events["next_since"].as_u64().unwrap() <= project_events["latest_seq"].as_u64().unwrap());
-
-        let context = agent.call("session.context", json!({})).unwrap();
-        assert_eq!(context["actor"], "agent:test");
-        assert_eq!(context["origin"], "ai");
-        assert_eq!(context["project_lock"]["enforced"], true);
-        assert_eq!(context["project_lock"]["held"], false);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn prompt_metadata_is_opt_in() {
-        let dir = init_session("prompt");
-        let owner = Host::new(&dir).unwrap();
-        let agent = Host::with_caller(&dir, ai_caller()).unwrap();
-
-        let tx = |base: u64| {
-            json!({
-                "transaction": {
-                    "label": "trim with prompt", "actor": "agent:test", "base_revision": base,
-                    "metadata": { "prompt_hash": "sha256:deadbeef", "model": "test" },
-                    "operations": [{ "op": "set_zone", "zone": { "start": 0, "duration": 10 } }]
-                }
-            })
-        };
-        // Disabled by default: prompt keys are rejected without side effects.
-        let blocked = agent.call("edit.apply", tx(0)).unwrap_err();
-        assert!(blocked.message.contains("prompt metadata"), "{}", blocked.message);
-        assert!(blocked.message.contains("session.policy"), "{}", blocked.message);
-        assert_eq!(owner.call("history.list", json!({})).unwrap().as_array().unwrap().len(), 0);
-
-        // Default policy is visible.
-        assert_eq!(owner.call("session.policy", json!({})).unwrap()["prompt_logging"], false);
-        // Enabling requires admin.
-        let admin_err = agent.call("session.policy", json!({ "prompt_logging": true })).unwrap_err();
-        assert_eq!(admin_err.code, -32003);
-
-        let enabled = owner.call("session.policy", json!({ "prompt_logging": true })).unwrap();
-        assert_eq!(enabled["prompt_logging"], true);
-        assert_eq!(enabled["changed"], true);
-        assert_eq!(agent.call("session.context", json!({})).unwrap()["prompt_logging"], true);
-
-        // Now the metadata is stored in the journal and visible in provenance.
-        let committed = agent.call("edit.apply", tx(0)).unwrap();
-        assert_eq!(committed["status"], "committed");
-        assert_eq!(committed["entry"]["metadata"]["prompt_hash"], "sha256:deadbeef");
-        assert_eq!(committed["entry"]["metadata"]["model"], "test");
-        let provenance = owner
-            .call("provenance.list", json!({ "transaction_id": "tx-000001" }))
-            .unwrap();
-        assert_eq!(provenance[0]["metadata"]["prompt_hash"], "sha256:deadbeef");
-
-        // Events recorded the policy change.
-        let events = owner.call("events.list", json!({ "kinds": ["session.policy_changed"] })).unwrap();
-        assert_eq!(events["events"].as_array().unwrap().len(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn scopes_are_enforced_per_caller_and_tokens_roundtrip() {
         let dir = init_session("scopes");
         let owner = Host::new(&dir).unwrap();
 
         let created = owner
-            .call("token.create", json!({ "actor": "observer", "scopes": ["observe"], "origin": "human" }))
+            .call("token.create", json!({ "actor": "observer", "scopes": ["observe"] }))
             .unwrap();
         assert_eq!(created["id"], "tok-0001");
         let secret = created["token"].as_str().unwrap().to_string();
@@ -4438,18 +3806,6 @@ mod tests {
         let revoked = owner.call("token.revoke", json!({ "id": "tok-0001" })).unwrap();
         assert_eq!(revoked["revoked"]["id"], "tok-0001");
         assert!(control::caller_for_token(&dir, &secret).unwrap().is_none());
-
-        // AI callers cannot write outside the session directory.
-        let agent = Host::with_caller(&dir, ai_caller()).unwrap();
-        let escape = agent
-            .call("session.save", json!({ "out": "../escape.kdenlive" }))
-            .unwrap_err();
-        assert_eq!(escape.code, -32003);
-        assert!(escape.message.contains("access denied"), "{}", escape.message);
-        let inside = agent
-            .call("session.save", json!({ "out": "exports/inside.kdenlive" }))
-            .unwrap();
-        assert_eq!(inside["revision"], 0);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4528,49 +3884,6 @@ mod tests {
         let events = owner.call("events.list", json!({ "kinds": ["render.started", "render.finished"] })).unwrap();
         assert!(events["events"].as_array().unwrap().len() >= 4);
         assert_eq!(owner.call("project.inspect", json!({})).unwrap()["revision"], 0);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn overwriting_an_ai_export_needs_approval_and_executes_on_approve() {
-        if !melt_available() {
-            eprintln!("skipping overwrite-approval test: no melt binary found");
-            return;
-        }
-        let dir = init_session("overwrite");
-        let owner = Host::new(&dir).unwrap();
-        let agent = Host::with_caller(&dir, ai_caller()).unwrap();
-
-        // First render to a fresh path inside the session commits directly.
-        let first = agent
-            .call("render.draft", json!({ "out": "drafts/out.mp4", "frames": 2, "width": 160 }))
-            .unwrap();
-        assert_eq!(first["status"], "completed");
-
-        // Second render to the same path is queued for approval.
-        let pending = agent
-            .call("render.draft", json!({ "out": "drafts/out.mp4", "frames": 2, "width": 160 }))
-            .unwrap();
-        assert_eq!(pending["status"], "pending_approval");
-        let approval_id = pending["approval"]["id"].as_str().unwrap().to_string();
-        assert_eq!(pending["approval"]["action"]["kind"], "render");
-        assert!(pending["approval"]["reason"].as_str().unwrap().contains("overwriting"));
-
-        // A second identical request dedupes onto the same pending approval.
-        let again = agent
-            .call("render.draft", json!({ "out": "drafts/out.mp4", "frames": 2, "width": 160 }))
-            .unwrap();
-        assert_eq!(again["approval"]["id"], approval_id);
-
-        // Owner approves: the overwrite executes and the approval is committed.
-        let approved = owner
-            .call("approval.approve", json!({ "id": approval_id }))
-            .unwrap();
-        assert_eq!(approved["approval"]["status"], "committed");
-        assert_eq!(approved["render"]["status"], "completed");
-        assert_eq!(approved["render"]["frames"], 2);
-        assert!(Path::new(approved["render"]["output"].as_str().unwrap()).exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4771,17 +4084,8 @@ mod tests {
         host.call("session.save", json!({ "out": "out.kdenlive" })).unwrap();
         assert!(fs::read_to_string(dir.join("out.kdenlive")).unwrap().contains("synth.mp4"));
 
-        // AI callers may read media inside the session dir (or the original
-        // project dir) but not arbitrary files; scopes gate analysis as Observe.
-        let agent = Host::with_caller(&dir, ai_caller()).unwrap();
-        let agent_probe = agent.call("media.probe", json!({ "source_id": "s-synth" })).unwrap();
-        assert_eq!(agent_probe["length_frames"], 75);
-        let outside = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        let denied = agent
-            .call("media.probe", json!({ "path": outside.display().to_string() }))
-            .unwrap_err();
-        assert_eq!(denied.code, -32003, "{}", denied.message);
-        let mut no_observe = ai_caller();
+        // Scopes gate analysis as Observe.
+        let mut no_observe = scoped_caller();
         no_observe.scopes.retain(|s| *s != Scope::Observe);
         let blind = Host::with_caller(&dir, no_observe).unwrap();
         assert_eq!(
@@ -4825,7 +4129,7 @@ mod tests {
         assert_eq!(clean["recovered"], false, "{clean}");
 
         // Autosave/recover need Edit scope; lock status only needs Observe.
-        let mut observe_only = ai_caller();
+        let mut observe_only = scoped_caller();
         observe_only.scopes = vec![Scope::Observe];
         let observer = Host::with_caller(&dir, observe_only).unwrap();
         assert_eq!(
@@ -4970,7 +4274,7 @@ mod tests {
         assert_eq!(recovery["snapshots"].as_array().unwrap().len(), 1, "{recovery}");
 
         // Scopes: snapshots are edits; listing and recovery are observations.
-        let mut observe_only = ai_caller();
+        let mut observe_only = scoped_caller();
         observe_only.scopes = vec![Scope::Observe];
         let observer = Host::with_caller(&dir, observe_only).unwrap();
         assert_eq!(
@@ -5053,7 +4357,7 @@ mod tests {
         assert!(Path::new(&archived).exists() && Path::new(&archived2).exists());
 
         // Restoring a backup needs Edit scope; listing stays Observe.
-        let mut observe_only = ai_caller();
+        let mut observe_only = scoped_caller();
         observe_only.scopes = vec![Scope::Observe];
         let observer = Host::with_caller(&dir, observe_only).unwrap();
         assert_eq!(
@@ -5070,7 +4374,7 @@ mod tests {
     }
 
     #[test]
-    fn project_archive_roundtrip_scopes_and_ai_containment() {
+    fn project_archive_roundtrip_and_scopes() {
         let dir = init_session("archive");
         let host = Host::new(&dir).unwrap();
         let work = dir.with_file_name(format!(
@@ -5206,7 +4510,7 @@ mod tests {
         );
 
         // Scopes: archiving needs Export, restoring needs Edit.
-        let mut observe_only = ai_caller();
+        let mut observe_only = scoped_caller();
         observe_only.scopes = vec![Scope::Observe];
         let observer = Host::with_caller(&dir, observe_only).unwrap();
         assert_eq!(
@@ -5226,50 +4530,6 @@ mod tests {
                 .code,
             -32003
         );
-
-        // AI callers may only read archives inside the session and write
-        // archives/sessions inside the session directory.
-        let ai_host = Host::with_caller(&dir, ai_caller()).unwrap();
-        let err = ai_host
-            .call(
-                "project.restore",
-                json!({ "path": archive.display().to_string(), "out": "restored-ai" }),
-            )
-            .unwrap_err();
-        assert!(err.message.contains("access denied"), "{err:?}");
-        let inside = dir.join("inside.widearchive");
-        fs::copy(&archive, &inside).unwrap();
-        let ai_restored = ai_host
-            .call(
-                "project.restore",
-                json!({ "path": "inside.widearchive", "out": "restored-ai" }),
-            )
-            .unwrap();
-        assert_eq!(ai_restored["status"]["revision"], 1, "{ai_restored}");
-        assert!(dir.join("restored-ai").is_dir());
-        let err = ai_host
-            .call(
-                "project.archive",
-                json!({ "out": work.join("outside.widearchive").display().to_string() }),
-            )
-            .unwrap_err();
-        assert!(err.message.contains("access denied"), "{err:?}");
-        let ai_archive = ai_host
-            .call("project.archive", json!({ "out": "inside-out.widearchive" }))
-            .unwrap();
-        // The original media was deleted above, so the AI archive still
-        // succeeds and reports the missing source instead of bundling it.
-        assert_eq!(ai_archive["media"], 0, "{ai_archive}");
-        assert_eq!(
-            ai_archive["missing_media"].as_array().unwrap().len(),
-            1,
-            "{ai_archive}"
-        );
-        assert!(ai_archive["missing_media"][0]
-            .as_str()
-            .unwrap()
-            .ends_with("blue.mp4"));
-        assert!(dir.join("inside-out.widearchive").is_file());
 
         let _ = fs::remove_dir_all(&work);
         let _ = fs::remove_dir_all(&dir);
@@ -5523,7 +4783,7 @@ mod tests {
         }
 
         // Scopes: proxy state is observable; building proxies needs Render.
-        let mut observe_only = ai_caller();
+        let mut observe_only = scoped_caller();
         observe_only.scopes = vec![Scope::Observe];
         let observer = Host::with_caller(&dir, observe_only).unwrap();
         assert!(observer.call("media.proxies", json!({})).is_ok());
@@ -5749,7 +5009,7 @@ mod tests {
         assert!(owner.call("render.status", json!({ "id": "job-404" })).is_err());
 
         // Scopes: queue state is observable; enqueue/run/cancel need scopes.
-        let mut observe_only = ai_caller();
+        let mut observe_only = scoped_caller();
         observe_only.scopes = vec![Scope::Observe];
         let observer = Host::with_caller(&dir, observe_only).unwrap();
         assert!(observer.call("render.presets", json!({})).is_ok());
@@ -5917,7 +5177,7 @@ mod tests {
         assert_eq!(ids, vec!["job-1", "job-2", "job-3"]);
 
         // Observers cannot duplicate, reorder or edit the queue.
-        let mut observe_only = ai_caller();
+        let mut observe_only = scoped_caller();
         observe_only.scopes = vec![Scope::Observe];
         let observer = Host::with_caller(&dir, observe_only).unwrap();
         assert_eq!(
@@ -6005,7 +5265,7 @@ mod tests {
         assert_eq!(queue["jobs"][0]["cancel_requested"], true);
 
         // Scope: observing render.status needs only Observe, cancelling needs Render.
-        let mut observe_only = ai_caller();
+        let mut observe_only = scoped_caller();
         observe_only.scopes = vec![Scope::Observe];
         let observer = Host::with_caller(&dir, observe_only).unwrap();
         assert_eq!(
@@ -6132,19 +5392,8 @@ mod tests {
         invalid(json!({ "frame": 0, "width": "wide" }));
         invalid(json!({ "frame": 0, "proxies": "yes" }));
 
-        // Parameter validation (including the AI write containment for `out`)
-        // happens before any render, so these hold without melt installed.
-        let mut ai = ai_caller();
-        ai.scopes = vec![Scope::Render];
-        let ai_host = Host::with_caller(&dir, ai).unwrap();
-        let err = ai_host
-            .call(
-                "preview.frame",
-                json!({ "frame": 0, "out": "../outside.png" }),
-            )
-            .unwrap_err();
-        assert_eq!(err.code, -32003, "{}", err.message);
-
+        // Parameter validation happens before any render, so these hold
+        // without melt installed.
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6555,57 +5804,6 @@ mod tests {
         let after = owner.call("render.queue", json!({})).unwrap();
         assert_eq!(after["counts"]["queued"], 0, "{after}");
         assert_eq!(after["counts"]["failed"], 1, "{after}");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn approval_gated_enqueue_pins_plan_profile_and_snapshot_at_approval_time() {
-        let dir = init_session("queue-approval-pin");
-        let owner = Host::new(&dir).unwrap();
-        let agent = Host::with_caller(&dir, ai_caller()).unwrap();
-        // An existing export target puts an AI enqueue behind approval.
-        fs::create_dir_all(dir.join("out")).unwrap();
-        fs::write(dir.join("out").join("existing.png"), b"already here").unwrap();
-        let pending = agent
-            .call(
-                "render.enqueue",
-                json!({
-                    "out": "out/existing.png",
-                    "format": "png_sequence",
-                    "start": 0,
-                    "frames": 2,
-                    "label": "needs approval"
-                }),
-            )
-            .unwrap();
-        assert_eq!(pending["status"], "pending_approval", "{pending}");
-        let approval_id = pending["approval"]["id"].as_str().unwrap().to_string();
-        // Nothing is queued or pinned until the human approves.
-        let listed = owner.call("render.queue", json!({})).unwrap();
-        assert_eq!(listed["jobs"].as_array().unwrap().len(), 0, "{listed}");
-
-        // Edit the profile after the request but before approval: approval-time
-        // pinning captures the project as it is when approved.
-        let approval_rev = apply_profile_edit(&owner, 640, 360);
-        let approved = owner
-            .call("approval.approve", json!({ "id": approval_id }))
-            .unwrap();
-        assert_eq!(approved["approval"]["status"], "committed", "{approved}");
-        assert_eq!(approved["render"]["status"], "queued", "{approved}");
-        let job = &approved["render"]["job"];
-        assert_eq!(job["revision"], approval_rev, "{approved}");
-        assert_eq!(job["plan"]["format"], "png_sequence", "{approved}");
-        assert_eq!(job["plan"]["start"], 0, "{approved}");
-        assert_eq!(job["plan"]["frames"], 2, "{approved}");
-        assert_eq!(job["plan"]["no_audio"], true, "{approved}");
-        assert_eq!(job["profile"]["width"], 640, "{approved}");
-        assert_eq!(job["profile"]["height"], 360, "{approved}");
-        let snapshot_text = fs::read_to_string(dir.join(job["snapshot"].as_str().unwrap())).unwrap();
-        assert!(
-            snapshot_text.contains("width=\"640\""),
-            "approval-time snapshot should carry the profile at approval, not request time"
-        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -7246,16 +6444,9 @@ mod tests {
     }
 
     #[test]
-    fn edl_export_writes_cmx3600_cut_list_and_contains_ai_outputs() {
+    fn edl_export_writes_cmx3600_cut_list() {
         let dir = init_session("edl");
         let owner = Host::new(&dir).unwrap();
-        let agent = Host::with_caller(&dir, ai_caller()).unwrap();
-
-        // AI callers may not write outside the session directory.
-        let err = agent
-            .call("edl.export", json!({ "out": "../outside.edl" }))
-            .unwrap_err();
-        assert!(err.message.to_lowercase().contains("inside"), "{}", err.message);
 
         // Default output path and the av fixture's two clips (a2/c2 and v1/c2-2).
         let exported = owner.call("edl.export", Value::Null).unwrap();
@@ -7305,8 +6496,7 @@ mod tests {
         // Unscoped callers cannot reach the Export method without the Render
         // scope (the owner has every scope).
         let observe_only = Caller {
-            actor: "agent:observe".into(),
-            origin: Origin::Ai,
+            actor: "observer".into(),
             scopes: vec![Scope::Observe],
         };
         let err = Host::with_caller(&dir, observe_only)
@@ -7319,21 +6509,10 @@ mod tests {
     }
 
     #[test]
-    fn edl_import_adds_sources_tracks_and_contains_ai_inputs() {
+    fn edl_import_adds_sources_tracks() {
         let dir = init_session("edl-import");
         let owner = Host::new(&dir).unwrap();
-        let agent = Host::with_caller(&dir, ai_caller()).unwrap();
-
-        // AI callers may not read EDL files outside the session directory.
-        let outside = std::env::temp_dir().join(format!(
-            "widevideo-outside-import-{}.edl",
-            std::process::id()
-        ));
-        fs::write(&outside, "FCM: NON-DROP FRAME\n").unwrap();
-        let err = agent
-            .call("edl.import", json!({ "path": outside.display().to_string() }))
-            .unwrap_err();
-        assert!(err.message.to_lowercase().contains("inside"), "{}", err.message);
+        let scoped = Host::with_caller(&dir, scoped_caller()).unwrap();
 
         // A real media file next to the EDL, referenced by a relative
         // SOURCE FILE comment, on a video channel the project does not have.
@@ -7361,8 +6540,7 @@ mod tests {
             .unwrap_err();
         assert!(err.message.contains("cannot read"), "{}", err.message);
         let observe_only = Caller {
-            actor: "agent:observe".into(),
-            origin: Origin::Ai,
+            actor: "observer".into(),
             scopes: vec![Scope::Observe],
         };
         let err = Host::with_caller(&dir, observe_only)
@@ -7375,9 +6553,9 @@ mod tests {
             0
         );
 
-        // AI callers import through the edit path (base_revision is filled in
-        // automatically) and relative paths resolve inside the session.
-        let imported = agent
+        // Imports go through the edit path and relative paths resolve inside
+        // the session.
+        let imported = scoped
             .call(
                 "edl.import",
                 json!({ "path": "cut.edl", "label": "import cut" }),
@@ -7439,26 +6617,14 @@ mod tests {
             1
         );
 
-        let _ = fs::remove_file(&outside);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn fcpxml_import_reads_spine_lanes_and_contains_ai_inputs() {
+    fn fcpxml_import_reads_spine_lanes() {
         let dir = init_session("fcpxml-import");
         let owner = Host::new(&dir).unwrap();
-        let agent = Host::with_caller(&dir, ai_caller()).unwrap();
-
-        // AI callers may not read FCPXML files outside the session directory.
-        let outside = std::env::temp_dir().join(format!(
-            "widevideo-outside-import-{}.fcpxml",
-            std::process::id()
-        ));
-        fs::write(&outside, "<fcpxml version=\"1.10\"/>").unwrap();
-        let err = agent
-            .call("fcpxml.import", json!({ "path": outside.display().to_string() }))
-            .unwrap_err();
-        assert!(err.message.to_lowercase().contains("inside"), "{}", err.message);
+        let scoped = Host::with_caller(&dir, scoped_caller()).unwrap();
 
         // A real media file next to the FCPXML, referenced by a relative
         // file URL, on video and audio lanes the project does not have yet.
@@ -7510,8 +6676,7 @@ mod tests {
             .unwrap_err();
         assert!(err.message.contains("cannot read"), "{}", err.message);
         let observe_only = Caller {
-            actor: "agent:observe".into(),
-            origin: Origin::Ai,
+            actor: "observer".into(),
             scopes: vec![Scope::Observe],
         };
         let err = Host::with_caller(&dir, observe_only)
@@ -7524,9 +6689,9 @@ mod tests {
             0
         );
 
-        // AI callers import through the edit path (base_revision is filled in
-        // automatically) and relative paths resolve inside the session.
-        let imported = agent
+        // Imports go through the edit path and relative paths resolve inside
+        // the session.
+        let imported = scoped
             .call(
                 "fcpxml.import",
                 json!({ "path": "edit.fcpxml", "label": "import fcpxml" }),
@@ -7618,20 +6783,12 @@ mod tests {
             1
         );
 
-        let _ = fs::remove_file(&outside);
         let _ = fs::remove_dir_all(&dir);
     }
     #[test]
-    fn fcpxml_export_writes_spine_document_and_contains_ai_outputs() {
+    fn fcpxml_export_writes_spine_document() {
         let dir = init_session("fcpxml");
         let owner = Host::new(&dir).unwrap();
-        let agent = Host::with_caller(&dir, ai_caller()).unwrap();
-
-        // AI callers may not write outside the session directory.
-        let err = agent
-            .call("fcpxml.export", json!({ "out": "../outside.fcpxml" }))
-            .unwrap_err();
-        assert!(err.message.to_lowercase().contains("inside"), "{}", err.message);
 
         // Default output path. The av fixture's clips are blipflash
         // generators (no media file), so they are skipped with warnings and
@@ -7719,8 +6876,7 @@ mod tests {
 
         // Unscoped callers cannot reach the Render method.
         let observe_only = Caller {
-            actor: "agent:observe".into(),
-            origin: Origin::Ai,
+            actor: "observer".into(),
             scopes: vec![Scope::Observe],
         };
         let err = Host::with_caller(&dir, observe_only)
@@ -7765,16 +6921,9 @@ mod tests {
     }
 
     #[test]
-    fn aaf_export_writes_compound_file_and_contains_ai_outputs() {
+    fn aaf_export_writes_compound_file() {
         let dir = fixture_session("aaf", "missing-proxy.kdenlive");
         let owner = Host::new(&dir).unwrap();
-        let agent = Host::with_caller(&dir, ai_caller()).unwrap();
-
-        // AI callers may not write outside the session directory.
-        let err = agent
-            .call("aaf.export", json!({ "out": "../outside.aaf" }))
-            .unwrap_err();
-        assert!(err.message.to_lowercase().contains("inside"), "{}", err.message);
 
         // Default output path: a real compound file with the timeline.
         let exported = owner.call("aaf.export", Value::Null).unwrap();
@@ -7806,8 +6955,7 @@ mod tests {
 
         // Unscoped callers cannot reach the Render method.
         let observe_only = Caller {
-            actor: "agent:observe".into(),
-            origin: Origin::Ai,
+            actor: "observer".into(),
             scopes: vec![Scope::Observe],
         };
         let err = Host::with_caller(&dir, observe_only)
@@ -7820,7 +6968,7 @@ mod tests {
     }
 
     #[test]
-    fn aaf_import_reads_composition_and_contains_ai_inputs() {
+    fn aaf_import_reads_composition() {
         // Source session: a single real media clip on a video track, exported
         // to an AAF file whose locator points at the media file on disk.
         let source_dir = init_session("aaf-source");
@@ -7903,18 +7051,7 @@ mod tests {
         let cleared_revision = owner.call("project.inspect", Value::Null).unwrap()["revision"].clone();
         let aaf_path = dir.join("cut.aaf");
         fs::write(&aaf_path, &aaf_bytes).unwrap();
-        let agent = Host::with_caller(&dir, ai_caller()).unwrap();
-
-        // AI callers may not read AAF files outside the session directory.
-        let outside = std::env::temp_dir().join(format!(
-            "widevideo-outside-import-{}.aaf",
-            std::process::id()
-        ));
-        fs::write(&outside, &aaf_bytes).unwrap();
-        let err = agent
-            .call("aaf.import", json!({ "path": outside.display().to_string() }))
-            .unwrap_err();
-        assert!(err.message.to_lowercase().contains("inside"), "{}", err.message);
+        let scoped = Host::with_caller(&dir, scoped_caller()).unwrap();
 
         // Missing and malformed files are refused without touching the project.
         let err = owner
@@ -7927,8 +7064,7 @@ mod tests {
             .unwrap_err();
         assert!(err.message.contains("not a valid AAF file"), "{}", err.message);
         let observe_only = Caller {
-            actor: "agent:observe".into(),
-            origin: Origin::Ai,
+            actor: "observer".into(),
             scopes: vec![Scope::Observe],
         };
         let err = Host::with_caller(&dir, observe_only)
@@ -7941,9 +7077,9 @@ mod tests {
             cleared_revision
         );
 
-        // AI callers import through the edit path; the media file exists at
+        // Imports go through the edit path; the media file exists at
         // its absolute locator path, so it is added to the bin.
-        let imported = agent
+        let imported = scoped
             .call(
                 "aaf.import",
                 json!({ "path": "cut.aaf", "label": "import aaf" }),
@@ -7998,7 +7134,6 @@ mod tests {
             revision_after
         );
 
-        let _ = fs::remove_file(&outside);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&source_dir);
     }
@@ -8007,7 +7142,6 @@ mod tests {
     fn style_analyze_measures_the_session_and_a_reference_project() {
         let dir = init_session("style");
         let owner = Host::new(&dir).unwrap();
-        let agent = Host::with_caller(&dir, ai_caller()).unwrap();
 
         // The untouched av fixture: one 500-frame video shot at 25 fps (20 s),
         // no cuts, slow rhythm, nothing graded.
@@ -8123,16 +7257,6 @@ mod tests {
         assert_eq!(plain["graded_clips"], 0, "{plain}");
         assert_eq!(plain["tags"], json!(["slow-cut"]));
 
-        // AI callers may not read reference projects outside the session dir,
-        // but may read one saved inside it; Analyse needs only Observe scope.
-        let err = agent
-            .call("style.analyze", json!({ "reference": "../../outside.kdenlive" }))
-            .unwrap_err();
-        assert!(err.message.to_lowercase().contains("inside"), "{}", err.message);
-        let inside = agent
-            .call("style.analyze", json!({ "reference": "ref.kdenlive" }))
-            .unwrap();
-        assert_eq!(inside["graded_clips"], 1, "{inside}");
         // Missing references and bad paths fail cleanly.
         let err = owner
             .call("style.analyze", json!({ "reference": "missing.kdenlive" }))
@@ -8148,8 +7272,7 @@ mod tests {
             err.message
         );
         let observe_only = Caller {
-            actor: "agent:observe".into(),
-            origin: Origin::Ai,
+            actor: "observer".into(),
             scopes: vec![Scope::Observe],
         };
         assert!(Host::with_caller(&dir, observe_only)
@@ -8250,7 +7373,6 @@ mod tests {
     fn style_recut_lays_bin_footage_at_reference_and_template_pacing() {
         let dir = init_session("recut");
         let owner = Host::new(&dir).unwrap();
-        let agent = Host::with_caller(&dir, ai_caller()).unwrap();
         let setup = owner
             .call(
                 "edit.apply",
@@ -8415,7 +7537,7 @@ mod tests {
         assert_eq!(v10["clips"][1]["duration"], 30);
 
         // Refusals: both/neither source, unknown template, missing reference,
-        // unknown track, Observe-only scope and AI references outside the session.
+        // unknown track and Observe-only scope.
         for params in [
             json!({ "template": "clean", "reference": "base.kdenlive" }),
             json!({}),
@@ -8427,8 +7549,7 @@ mod tests {
             assert!(!err.message.is_empty());
         }
         let observe_only = Caller {
-            actor: "agent:observe".into(),
-            origin: Origin::Ai,
+            actor: "observer".into(),
             scopes: vec![Scope::Observe],
         };
         let err = Host::with_caller(&dir, observe_only)
@@ -8436,34 +7557,17 @@ mod tests {
             .call("style.recut", json!({ "template": "clean", "track_id": "v10" }))
             .unwrap_err();
         assert!(err.message.contains("scope"), "{}", err.message);
-        let outside = std::env::temp_dir().join(format!(
-            "widevideo-outside-recut-{}.kdenlive",
-            std::process::id()
-        ));
-        fs::write(&outside, "<mlt/>").unwrap();
-        let err = agent
-            .call(
-                "style.recut",
-                json!({ "reference": outside.display().to_string() }),
-            )
-            .unwrap_err();
-        assert!(
-            err.message.to_lowercase().contains("inside") || err.message.to_lowercase().contains("access"),
-            "{}",
-            err.message
-        );
         assert_eq!(
             owner.call("project.inspect", Value::Null).unwrap()["revision"],
             3
         );
-        let _ = fs::remove_file(&outside);
         let _ = fs::remove_dir_all(&dir);
     }
     #[test]
     fn style_templates_list_and_style_apply_writes_grade_and_motion() {
         let dir = init_session("styleapply");
         let owner = Host::new(&dir).unwrap();
-        let agent = Host::with_caller(&dir, ai_caller()).unwrap();
+        let scoped = Host::with_caller(&dir, scoped_caller()).unwrap();
         // Motion read back from the 3-decimal `rect` string drifts by < 1e-4.
         let approx = |value: &Value, expected: f64| {
             (value.as_f64().unwrap_or(f64::NAN) - expected).abs() < 1e-3
@@ -8629,19 +7733,9 @@ mod tests {
         assert!(approx(&profile["dominant_grade"]["gain"][0], 1.08), "{profile}");
         assert!(approx(&profile["dominant_motion"]["center_x"], 0.42), "{profile}");
 
-        // AI callers need Edit scope and may only read references inside the
-        // session directory; a non-destructive style apply commits with
-        // base_revision filled in.
-        let err = agent
-            .call(
-                "style.apply",
-                json!({ "reference": "../../outside.kdenlive" }),
-            )
-            .unwrap_err();
-        assert!(err.message.to_lowercase().contains("inside"), "{}", err.message);
+        // Style apply needs Edit scope.
         let observe_only = Caller {
-            actor: "agent:observe".into(),
-            origin: Origin::Ai,
+            actor: "observer".into(),
             scopes: vec![Scope::Observe],
         };
         let err = Host::with_caller(&dir, observe_only)
@@ -8650,15 +7744,11 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, -32003, "{}", err.message);
         owner.call("edit.undo", json!({ "actor": "human" })).unwrap();
-        let from_agent = agent
+        let from_scoped = scoped
             .call("style.apply", json!({ "template": "cinematic-slow" }))
             .unwrap();
-        assert_eq!(from_agent["applied"], true, "{from_agent}");
-        assert_eq!(from_agent["outcome"]["status"], "committed", "{from_agent}");
-        assert_eq!(
-            from_agent["outcome"]["entry"]["origin"], "ai",
-            "{from_agent}"
-        );
+        assert_eq!(from_scoped["applied"], true, "{from_scoped}");
+        assert_eq!(from_scoped["outcome"]["status"], "committed", "{from_scoped}");
         let profile = owner.call("style.analyze", Value::Null).unwrap();
         assert_eq!(profile["graded_clips"], 1, "{profile}");
         assert_eq!(profile["motion_clips"], 0, "{profile}");
@@ -8668,10 +7758,9 @@ mod tests {
     }
 
     #[test]
-    fn srt_captions_import_export_render_and_ai_containment() {
+    fn srt_captions_import_export_and_render() {
         let dir = init_session("captions");
         let owner = Host::new(&dir).unwrap();
-        let agent = Host::with_caller(&dir, ai_caller()).unwrap();
 
         // An SRT file inside the session directory.
         let srt_in = "1\n00:00:00,000 --> 00:00:01,000\nCAPTION ONE\n\n2\n00:00:02,000 --> 00:00:03,000\nSecond <i>cue</i>\n";
@@ -8778,37 +7867,6 @@ mod tests {
             let inside2 = still(55, "caption-cue2");
             assert!(yellow(&inside2), "caption cue 2 did not render in {}", inside2.display());
         }
-
-        // AI callers cannot read caption files outside the session directory.
-        let outside = std::env::temp_dir().join(format!("widevideo-outside-{}.srt", std::process::id()));
-        fs::write(&outside, srt_in).unwrap();
-        let denied = agent
-            .call("captions.import", json!({ "path": outside.display().to_string() }))
-            .unwrap_err();
-        assert!(denied.message.contains("access denied"), "{}", denied.message);
-        let _ = fs::remove_file(&outside);
-        // Inside the session directory an AI import is a normal controlled edit
-        // (committed in co_edit because adding captions is not destructive).
-        fs::write(dir.join("ai-captions.srt"), "00:00:04,000 --> 00:00:05,000\nAI cue\n").unwrap();
-        let ai_import = agent
-            .call(
-                "captions.import",
-                json!({ "path": "ai-captions.srt", "actor": "agent:test" }),
-            )
-            .unwrap();
-        assert_eq!(ai_import["status"], "committed", "{ai_import}");
-        let after = owner.call("timeline.inspect", json!({})).unwrap();
-        assert!(after["sources"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s["title"]["text"] == "AI cue"));
-
-        // Exporting outside the session dir is likewise denied for AI callers.
-        let denied_export = agent
-            .call("captions.export", json!({ "out": "../escape.srt" }))
-            .unwrap_err();
-        assert!(denied_export.message.contains("access denied"), "{}", denied_export.message);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -8971,7 +8029,7 @@ mod tests {
     fn project_templates_list_and_capture_the_session_layout() {
         let dir = init_session("project-templates");
         let owner = Host::new(&dir).unwrap();
-        let agent = Host::with_caller(&dir, ai_caller()).unwrap();
+        let scoped = Host::with_caller(&dir, scoped_caller()).unwrap();
 
         let listed = owner.call("project.templates", Value::Null).unwrap();
         let templates = listed["templates"].as_array().unwrap();
@@ -9009,15 +8067,15 @@ mod tests {
         assert_eq!(tracks[2]["kind"], "video");
         assert_eq!(tracks[2]["name"], "Video 1");
 
-        // Read-only: revision and journal are untouched; an AI caller with
+        // Read-only: revision and journal are untouched; a caller with
         // Observe scope can list and capture too.
         assert_eq!(owner.call("project.inspect", Value::Null).unwrap()["revision"], 0);
-        let observed = agent.call("project.templates", json!({})).unwrap();
+        let observed = scoped.call("project.templates", json!({})).unwrap();
         assert!(observed["templates"].as_array().unwrap().len() >= 5);
-        let captured_again = agent
-            .call("project.template.capture", json!({ "id": "agent-copy" }))
+        let captured_again = scoped
+            .call("project.template.capture", json!({ "id": "scoped-copy" }))
             .unwrap();
-        assert_eq!(captured_again["template"]["name"], "agent-copy");
+        assert_eq!(captured_again["template"]["name"], "scoped-copy");
         assert_eq!(owner.call("project.inspect", Value::Null).unwrap()["revision"], 0);
 
         // Refusals: missing or malformed id.

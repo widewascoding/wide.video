@@ -354,7 +354,7 @@ mod tests {
         let engine = Engine::new(project).unwrap();
         let tx = Transaction::new(
             "split a",
-            "agent",
+            "tester",
             vec![Operation::SplitClip {
                 track_id: "v1".into(),
                 clip_id: "a".into(),

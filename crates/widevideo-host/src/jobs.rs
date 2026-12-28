@@ -2,7 +2,7 @@
 //!
 //! The queue is a small JSON file (`<session>/render-queue.json`) so it
 //! survives crashes and can be driven by the desktop shell, the CLI
-//! (`widevideo queue <session>`) or an AI client over RPC. Jobs are executed
+//! (`widevideo queue <session>`) or an RPC client. Jobs are executed
 //! one at a time by `render.run_next`; each run renders through `melt` with
 //! the same code path as an immediate `render.start`.
 //!

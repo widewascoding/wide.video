@@ -160,8 +160,8 @@ fn handle_client(mut stream: TcpStream, dir: &Path, token: &str) -> std::io::Res
     let mut reader = BufReader::new(stream.try_clone()?);
 
     // Handshake: first line must be {"token": "..."}. The server's discovery
-    // token grants owner (human, all scopes) access; tokens created through
-    // `token.create` grant only their registered actor, origin and scopes.
+    // token grants owner (all scopes) access; tokens created through
+    // `token.create` grant only their registered actor and scopes.
     let mut line = String::new();
     if reader.read_line(&mut line)? == 0 {
         return Ok(());
@@ -348,11 +348,10 @@ mod tests {
         drop(reader);
 
         // Scoped token: observe-only caller can read but not edit; the token's
-        // actor/origin appear in session.context.
+        // actor appears in session.context.
         let (info, scoped) = crate::control::create_token(
             &dir,
-            "agent:observer",
-            crate::control::Origin::Ai,
+            "observer",
             &[crate::control::Scope::Observe],
         )
         .unwrap();
@@ -367,8 +366,7 @@ mod tests {
 
             send(&mut writer, json!({ "jsonrpc": "2.0", "id": 10, "method": "session.context" }));
             let context = read_line(&mut reader);
-            assert_eq!(context["result"]["actor"], "agent:observer");
-            assert_eq!(context["result"]["origin"], "ai");
+            assert_eq!(context["result"]["actor"], "observer");
             assert_eq!(context["result"]["scopes"], json!(["observe"]));
 
             send(&mut writer, json!({ "jsonrpc": "2.0", "id": 11, "method": "project.inspect" }));
@@ -425,17 +423,16 @@ mod tests {
 
         // Writes handled by this process while the server holds authority are
         // re-entrant (as an IPC request thread would be).
-        let agent_caller = crate::control::Caller {
-            actor: "agent:ipc".into(),
-            origin: crate::control::Origin::Ai,
+        let ipc_caller = crate::control::Caller {
+            actor: "ipc".into(),
             scopes: crate::control::Scope::ALL.to_vec(),
         };
-        let agent = Host::with_caller(&dir, agent_caller).unwrap();
-        let committed = agent
+        let scoped = Host::with_caller(&dir, ipc_caller).unwrap();
+        let committed = scoped
             .call(
                 "edit.apply",
                 json!({ "transaction": {
-                    "label": "zone", "actor": "agent:ipc", "base_revision": 0,
+                    "label": "zone", "actor": "ipc", "base_revision": 0,
                     "operations": [{ "op": "set_zone", "zone": { "start": 0, "duration": 10 } }]
                 }}),
             )

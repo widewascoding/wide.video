@@ -1,4 +1,4 @@
-//! Read-only inspection of Kdenlive project files (M0 oracle / AI inspect).
+//! Read-only inspection of Kdenlive project files (M0 oracle / project inspect).
 
 use crate::error::ProjectError;
 use crate::xml::{XmlDocument, XmlElement};

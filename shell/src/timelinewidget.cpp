@@ -511,34 +511,6 @@ void TimelineWidget::selectClipRange(const QString &trackId, const QString &clip
     applySelection(next, trackId, m_selectedClip, true);
 }
 
-void TimelineWidget::setApprovalHighlight(const QVector<ClipRef> &clips,
-                                          const QStringList &tracks, int firstFrame) {
-    m_approvalClips.clear();
-    m_approvalTracks.clear();
-    for (const ClipRef &ref : clips) {
-        if (!ref.first.isEmpty() && !ref.second.isEmpty()) {
-            m_approvalClips.insert(clipKey(ref.first, ref.second));
-        }
-    }
-    for (const QString &track : tracks) {
-        if (!track.isEmpty()) {
-            m_approvalTracks.insert(track);
-        }
-    }
-    m_approvalFrame = firstFrame;
-    update();
-}
-
-void TimelineWidget::clearApprovalHighlight() {
-    if (m_approvalClips.isEmpty() && m_approvalTracks.isEmpty() && m_approvalFrame < 0) {
-        return;
-    }
-    m_approvalClips.clear();
-    m_approvalTracks.clear();
-    m_approvalFrame = -1;
-    update();
-}
-
 QJsonObject TimelineWidget::selectedClipObject() const {
     for (const Track &track : m_tracks) {
         if (track.id != m_selectedTrack) {
@@ -1047,14 +1019,6 @@ void TimelineWidget::paintEvent(QPaintEvent *event) {
             marker.addRoundedRect(QRectF(2.0, header.top() + 7.0, 3.0, header.height() - 14.0), 1.5, 1.5);
             painter.fillPath(marker, c.accent);
         }
-        if (m_approvalTracks.contains(track.id)) {
-            QColor tint = c.purple;
-            tint.setAlpha(64);
-            painter.fillRect(header, tint);
-            painter.setPen(QPen(c.purple, 2));
-            painter.setBrush(Qt::NoBrush);
-            painter.drawRoundedRect(QRectF(header).adjusted(2.5, 3.5, -2.5, -3.5), 6, 6);
-        }
         const bool dropTarget = m_dragMode == DragMode::TrackHeader && m_dragMoved
             && m_trackDropRow >= 0 && m_trackDropRow != m_trackOrigRow && row == m_trackDropRow;
         if (dropTarget) {
@@ -1142,7 +1106,6 @@ void TimelineWidget::paintEvent(QPaintEvent *event) {
                 ? (track.id == m_dragTrackId && clipId == m_dragClipId)
                 : (movingClips && isMovedClip(track.id, clipId));
             const bool selected = m_selected.contains(clipKey(track.id, clipId));
-            const bool approvalClip = m_approvalClips.contains(clipKey(track.id, clipId));
             QColor base = trackBaseColor(row);
             // Titles get the purple lane colour from the reference timeline.
             const QString clipService = clip.value(QStringLiteral("service")).toString();
@@ -1245,23 +1208,6 @@ void TimelineWidget::paintEvent(QPaintEvent *event) {
                         painter.restore();
                     }
                 }
-            }
-            if (approvalClip) {
-                QColor glow = c.purple;
-                glow.setAlpha(90);
-                painter.setPen(QPen(glow, 5.0));
-                painter.setBrush(Qt::NoBrush);
-                painter.drawRoundedRect(body.adjusted(-2.0, -2.0, 2.0, 2.0),
-                                        radius + 2.0, radius + 2.0);
-                QColor tint = c.purple;
-                tint.setAlpha(46);
-                painter.setPen(Qt::NoPen);
-                painter.setBrush(tint);
-                painter.drawRoundedRect(body.adjusted(1.0, 1.0, -1.0, -1.0),
-                                        radius - 1.0, radius - 1.0);
-                painter.setPen(QPen(c.purple, 2.0));
-                painter.setBrush(Qt::NoBrush);
-                painter.drawRoundedRect(body.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
             }
             if (selected) {
                 const bool primary = track.id == m_selectedTrack && clipId == m_selectedClip;

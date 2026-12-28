@@ -816,7 +816,7 @@ MainWindow::MainWindow(QWidget *parent)
     addDockWidget(Qt::LeftDockWidgetArea, binDock);
 
     // Inspector dock (right): one calm panel with tabs for the effect stack,
-    // history, AI approvals and named snapshots/backups.
+    // history and named snapshots/backups.
     auto *inspectorDock = new QDockWidget(QStringLiteral("Inspector"), this);
     inspectorDock->setObjectName(QStringLiteral("inspectorDock"));
     m_inspectorTabs = new QTabWidget(inspectorDock);
@@ -1566,25 +1566,6 @@ MainWindow::MainWindow(QWidget *parent)
     historyLayout->addWidget(m_historyList, 1);
     addInspectorTab(historyHost, QStringLiteral("History"));
 
-    // Approvals tab (AI changes waiting for a human decision).
-    auto *approvalsHost = new QWidget(m_inspectorTabs);
-    auto *approvalsLayout = new QVBoxLayout(approvalsHost);
-    stylePanelLayout(approvalsLayout);
-    approvalsLayout->setSpacing(8);
-    m_approvalsList = new QListWidget(approvalsHost);
-    approvalsLayout->addWidget(m_approvalsList, 1);
-    auto *approvalButtons = new QHBoxLayout();
-    approvalButtons->setSpacing(6);
-    QPushButton *btnApprove = new QPushButton(QStringLiteral("Approve"), approvalsHost);
-    btnApprove->setObjectName(QStringLiteral("primaryButton"));
-    Icons::setButtonIcon(btnApprove, QStringLiteral("check"), 14, true, Theme::onAccentColor());
-    QPushButton *btnReject = new QPushButton(QStringLiteral("Reject"), approvalsHost);
-    Icons::setButtonIcon(btnReject, QStringLiteral("x"), 14);
-    approvalButtons->addWidget(btnApprove);
-    approvalButtons->addWidget(btnReject);
-    approvalsLayout->addLayout(approvalButtons);
-    addInspectorTab(approvalsHost, QStringLiteral("Approvals"));
-
     // Snapshots tab: named versions + archived backups/autosaves.
     auto *snapshotsHost = new QWidget(m_inspectorTabs);
     auto *snapLayout = new QVBoxLayout(snapshotsHost);
@@ -2157,26 +2138,24 @@ MainWindow::MainWindow(QWidget *parent)
     m_lblRevision = new QLabel(this);
     m_lblHistory = new QLabel(this);
     m_lblDuration = new QLabel(this);
-    m_lblMode = new QLabel(this);
     m_lblSelection = new QLabel(this);
     m_lblSaveState = new QLabel(this);
     m_lblSaveState->setObjectName(QStringLiteral("saveStateLabel"));
     statusBar()->addWidget(m_lblRevision);
     statusBar()->addWidget(m_lblHistory);
     statusBar()->addWidget(m_lblDuration);
-    statusBar()->addWidget(m_lblMode);
     statusBar()->addPermanentWidget(m_lblSaveState);
     statusBar()->addPermanentWidget(m_lblSelection);
 
     // Bottom tool strip (FCP-style): transport, timecode entry, snapping,
-    // AI mode, theme and render, sitting right under the timeline.
+    // theme and render, sitting right under the timeline.
     auto *strip = new QWidget(timelineHost);
     strip->setObjectName(QStringLiteral("toolStrip"));
     auto *stripLayout = new QHBoxLayout(strip);
     stripLayout->setContentsMargins(12, 5, 12, 5);
     stripLayout->setSpacing(4);
-    // Thin vertical rule that groups the transport, timecode, meter, AI mode
-    // and output controls without adding another box.
+    // Thin vertical rule that groups the transport, timecode, meter and
+    // output controls without adding another box.
     auto addStripSeparator = [&]() {
         auto *rule = new QFrame(strip);
         rule->setObjectName(QStringLiteral("stripSeparator"));
@@ -2274,12 +2253,6 @@ MainWindow::MainWindow(QWidget *parent)
         statusBar()->showMessage(QStringLiteral("Preview volume %1%").arg(value), 1500);
     });
     stripLayout->addStretch(1);
-    auto *aiLabel = new QLabel(QStringLiteral("AI"), strip);
-    aiLabel->setObjectName(QStringLiteral("sectionLabel"));
-    stripLayout->addWidget(aiLabel);
-    m_modeCombo = new QComboBox(strip);
-    m_modeCombo->setToolTip(QStringLiteral("How edits from AI clients are treated: suggest only, co-edit, or autonomous"));
-    stripLayout->addWidget(m_modeCombo);
     timelineLayout->addWidget(strip);
 
     // Timeline toolbar row above the ruler, as in the reference: clip tools on
@@ -2619,13 +2592,9 @@ MainWindow::MainWindow(QWidget *parent)
     connect(btnOverwrite, &QPushButton::clicked, this, &MainWindow::overwriteFromBin);
     connect(btnImport, &QPushButton::clicked, this, &MainWindow::chooseMedia);
     connect(actImportMedia, &QAction::triggered, this, &MainWindow::chooseMedia);
-    connect(btnApprove, &QPushButton::clicked, this, &MainWindow::approveSelected);
-    connect(btnReject, &QPushButton::clicked, this, &MainWindow::rejectSelected);
-    connect(m_modeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onModeChanged);
     connect(m_binFilter, &QLineEdit::textChanged, this, [this](const QString &) { applyBinFilter(); });
     connect(m_effectsList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *) { editEffect(); });
     connect(m_effectsList, &QListWidget::currentRowChanged, this, [this](int) { updateActions(); });
-    connect(m_approvalsList, &QListWidget::currentRowChanged, this, [this](int) { onApprovalSelectionChanged(); });
     connect(m_timeline, &TimelineWidget::playheadChanged, this, [this](int frame) {
         // A manual scrub or wheel seek takes over from playback.
         if (isPlaying()) {
@@ -4562,29 +4531,7 @@ void MainWindow::refreshAll(bool reloadPreview) {
     refreshTransitions();
     refreshMixer();
     refreshHistory();
-    refreshApprovals();
     refreshQueue();
-
-    // Sync the AI-mode selector (and discover the modes the host accepts).
-    RpcReply ctxReply = m_session.rpc().call(QStringLiteral("session.context"));
-    if (ctxReply.ok) {
-        const QJsonObject ctx = ctxReply.result.toObject();
-        const QSignalBlocker blocker(m_modeCombo);
-        const QJsonArray modes = ctx.value(QStringLiteral("modes")).toArray();
-        if (modes.size() > 0) {
-            m_modeCombo->clear();
-            for (const QJsonValue &mode : modes) {
-                m_modeCombo->addItem(mode.toString());
-            }
-        } else if (m_modeCombo->count() == 0) {
-            m_modeCombo->addItems({QStringLiteral("suggest_only"), QStringLiteral("co_edit"),
-                                   QStringLiteral("autonomous")});
-        }
-        const int index = m_modeCombo->findText(ctx.value(QStringLiteral("mode")).toString());
-        if (index >= 0) {
-            m_modeCombo->setCurrentIndex(index);
-        }
-    }
 
     updateActions();
     updateStatusBar();
@@ -6228,16 +6175,11 @@ void MainWindow::refreshHistory() {
     const QJsonArray entries = reply.result.toArray();
     for (const QJsonValue &value : entries) {
         const QJsonObject entry = value.toObject();
-        QString line = QStringLiteral("#%1 %2  %3  [%4]")
+        QString line = QStringLiteral("#%1 %2  %3")
                            .arg(entry.value(QStringLiteral("seq")).toInt())
                            .arg(entry.value(QStringLiteral("kind")).toString(),
-                                entry.value(QStringLiteral("label")).toString(),
-                                entry.value(QStringLiteral("origin")).toString());
+                                entry.value(QStringLiteral("label")).toString());
         line += QStringLiteral("  by %1").arg(entry.value(QStringLiteral("actor")).toString());
-        const QString approvalId = entry.value(QStringLiteral("approval_id")).toString();
-        if (!approvalId.isEmpty()) {
-            line += QStringLiteral("  approval %1").arg(approvalId);
-        }
         auto *item = new QListWidgetItem(line, m_historyList);
         item->setToolTip(QStringLiteral("rev %1 → %2   transaction %3")
                              .arg(entry.value(QStringLiteral("base_revision")).toInt())
@@ -6247,176 +6189,6 @@ void MainWindow::refreshHistory() {
     if (m_historyList->count() > 0) {
         m_historyList->scrollToBottom();
     }
-}
-
-void MainWindow::refreshApprovals() {
-    const QSignalBlocker blocker(m_approvalsList);
-    m_approvalsList->clear();
-    m_pendingApprovals = QJsonArray();
-    const RpcReply reply = m_session.rpc().call(
-        QStringLiteral("approval.list"), QJsonObject{{QStringLiteral("status"), QStringLiteral("pending")}});
-    if (!reply.ok) {
-        onApprovalSelectionChanged();
-        return;
-    }
-    m_pendingApprovals = reply.result.toObject().value(QStringLiteral("approvals")).toArray();
-    for (const QJsonValue &value : m_pendingApprovals) {
-        const QJsonObject approval = value.toObject();
-        const QJsonObject action = approval.value(QStringLiteral("action")).toObject();
-        const QString kind = action.value(QStringLiteral("kind")).toString();
-        QString detail;
-        if (kind == QStringLiteral("transaction")) {
-            const QJsonObject tx = action.value(QStringLiteral("transaction")).toObject();
-            detail = tx.value(QStringLiteral("label")).toString();
-        } else {
-            detail = QStringLiteral("%1 %2").arg(action.value(QStringLiteral("method")).toString(),
-                                               action.value(QStringLiteral("params")).toObject()
-                                                   .value(QStringLiteral("out")).toString());
-        }
-        auto *item = new QListWidgetItem(
-            QStringLiteral("%1  %2  [%3]  %4")
-                .arg(approval.value(QStringLiteral("id")).toString(),
-                     approval.value(QStringLiteral("requested_by")).toString(), kind, detail),
-            m_approvalsList);
-        item->setData(Qt::UserRole, approval.value(QStringLiteral("id")).toString());
-        item->setToolTip(approval.value(QStringLiteral("reason")).toString());
-    }
-    if (m_approvalsList->count() > 0) {
-        m_approvalsList->setCurrentRow(0);
-    }
-    onApprovalSelectionChanged();
-}
-
-void MainWindow::onApprovalSelectionChanged() {
-    if (m_approvalsList && m_timeline) {
-        const QListWidgetItem *item = m_approvalsList->currentItem();
-        const QString id = item ? item->data(Qt::UserRole).toString() : QString();
-        QJsonObject selected;
-        if (!id.isEmpty()) {
-            for (const QJsonValue &value : m_pendingApprovals) {
-                const QJsonObject approval = value.toObject();
-                if (approval.value(QStringLiteral("id")).toString() == id) {
-                    selected = approval;
-                    break;
-                }
-            }
-        }
-        const QJsonObject action = selected.value(QStringLiteral("action")).toObject();
-        const QJsonObject transaction = action.value(QStringLiteral("transaction")).toObject();
-        const QJsonArray operations =
-            action.value(QStringLiteral("kind")).toString() == QStringLiteral("transaction")
-                ? transaction.value(QStringLiteral("operations")).toArray()
-                : QJsonArray();
-        if (operations.isEmpty()) {
-            m_timeline->clearApprovalHighlight();
-            m_approvalPreviewId.clear();
-        } else {
-            QStringList tracks;
-            QVector<TimelineWidget::ClipRef> allClips;
-            QVector<TimelineWidget::ClipRef> clips;
-            int firstFrame = -1;
-            auto addTrack = [&tracks](const QString &trackId) {
-                if (!trackId.isEmpty() && !tracks.contains(trackId)) {
-                    tracks << trackId;
-                }
-            };
-            auto addClip = [&addTrack, &allClips](const QString &trackId, const QString &clipId) {
-                if (trackId.isEmpty() || clipId.isEmpty()) {
-                    return;
-                }
-                addTrack(trackId);
-                const TimelineWidget::ClipRef ref = qMakePair(trackId, clipId);
-                if (!allClips.contains(ref)) {
-                    allClips << ref;
-                }
-            };
-            auto addFrame = [&firstFrame](const QJsonValue &value) {
-                if (!value.isDouble()) {
-                    return;
-                }
-                const int frame = value.toInt();
-                if (frame >= 0 && (firstFrame < 0 || frame < firstFrame)) {
-                    firstFrame = frame;
-                }
-            };
-            for (const QJsonValue &opValue : operations) {
-                const QJsonObject op = opValue.toObject();
-                const QString type = op.value(QStringLiteral("op")).toString();
-                const QString trackId = op.value(QStringLiteral("track_id")).toString();
-                addTrack(trackId);
-                addClip(trackId, op.value(QStringLiteral("clip_id")).toString());
-                addClip(trackId, op.value(QStringLiteral("outgoing_clip_id")).toString());
-                addClip(trackId, op.value(QStringLiteral("incoming_clip_id")).toString());
-                if (type == QLatin1String("move_clip")) {
-                    const QString clipId = op.value(QStringLiteral("clip_id")).toString();
-                    addClip(op.value(QStringLiteral("from_track")).toString(), clipId);
-                    addClip(op.value(QStringLiteral("to_track")).toString(), clipId);
-                } else if (type == QLatin1String("move_clips")) {
-                    for (const QJsonValue &moveValue : op.value(QStringLiteral("moves")).toArray()) {
-                        const QJsonObject move = moveValue.toObject();
-                        const QString clipId = move.value(QStringLiteral("clip_id")).toString();
-                        addClip(move.value(QStringLiteral("from_track")).toString(), clipId);
-                        addClip(move.value(QStringLiteral("to_track")).toString(), clipId);
-                        addFrame(move.value(QStringLiteral("start")));
-                    }
-                } else if (type == QLatin1String("add_clip")
-                           || type == QLatin1String("insert_clip")
-                           || type == QLatin1String("overwrite_clip")
-                           || type == QLatin1String("replace_clip")) {
-                    const QJsonObject clip = op.value(QStringLiteral("clip")).toObject();
-                    addClip(trackId, clip.value(QStringLiteral("id")).toString());
-                    addFrame(clip.value(QStringLiteral("start")));
-                } else if (type == QLatin1String("split_clip")) {
-                    addClip(trackId, op.value(QStringLiteral("new_clip_id")).toString());
-                } else if (type == QLatin1String("duplicate_clip")) {
-                    addClip(op.value(QStringLiteral("to_track")).toString(),
-                            op.value(QStringLiteral("new_clip_id")).toString());
-                } else if (type == QLatin1String("add_transition")
-                           || type == QLatin1String("update_transition")
-                           || type == QLatin1String("restore_transition")) {
-                    const QJsonObject transition = op.value(QStringLiteral("transition")).toObject();
-                    addTrack(transition.value(QStringLiteral("from_track")).toString());
-                    addTrack(transition.value(QStringLiteral("to_track")).toString());
-                } else if (type == QLatin1String("add_track")
-                           || type == QLatin1String("restore_track")) {
-                    addTrack(op.value(QStringLiteral("track")).toObject()
-                                 .value(QStringLiteral("id")).toString());
-                }
-                addFrame(op.value(QStringLiteral("start")));
-                addFrame(op.value(QStringLiteral("at")));
-                addFrame(op.value(QStringLiteral("frame")));
-                const QJsonObject marker = op.value(QStringLiteral("marker")).toObject();
-                addFrame(marker.value(QStringLiteral("frame")));
-                const QJsonValue zone = op.value(QStringLiteral("zone"));
-                if (zone.isObject()) {
-                    addFrame(zone.toObject().value(QStringLiteral("start")));
-                }
-            }
-            for (const TimelineWidget::ClipRef &ref : allClips) {
-                if (!findClipObject(m_status, ref.first, ref.second).isEmpty()) {
-                    clips << ref;
-                }
-            }
-            if (firstFrame < 0) {
-                for (const TimelineWidget::ClipRef &ref : clips) {
-                    const int start = findClipObject(m_status, ref.first, ref.second)
-                                          .value(QStringLiteral("start")).toInt(-1);
-                    if (start >= 0 && (firstFrame < 0 || start < firstFrame)) {
-                        firstFrame = start;
-                    }
-                }
-            }
-            m_timeline->setApprovalHighlight(clips, tracks, firstFrame);
-            if (id != m_approvalPreviewId && firstFrame >= 0) {
-                const int duration = qMax(0, m_status.value(QStringLiteral("duration_frames")).toInt());
-                const int target = qBound(0, firstFrame, duration);
-                m_timeline->setPlayhead(target);
-                onPlayheadChanged(target);
-            }
-            m_approvalPreviewId = id;
-        }
-    }
-    updateActions();
 }
 
 void MainWindow::stopPlayback() {
@@ -6668,13 +6440,7 @@ bool MainWindow::commitOperations(const QString &label, const QJsonArray &operat
         refreshAll(false);
         return false;
     }
-    const QJsonObject outcome = reply.result.toObject();
     refreshAll(false);
-    if (outcome.value(QStringLiteral("status")).toString() == QStringLiteral("pending_approval")) {
-        const QString approvalId = outcome.value(QStringLiteral("approval")).toObject()
-                                       .value(QStringLiteral("id")).toString();
-        statusBar()->showMessage(QStringLiteral("Queued for approval %1: %2").arg(approvalId, label), 6000);
-    }
     return true;
 }
 
@@ -10316,17 +10082,9 @@ bool MainWindow::applyStyleParams(const QJsonObject &params) {
     const int grades = result.value(QStringLiteral("grades")).toInt();
     const int motions = result.value(QStringLiteral("motions")).toInt();
     refreshAll(false);
-    const QJsonObject outcome = result.value(QStringLiteral("outcome")).toObject();
-    if (outcome.value(QStringLiteral("status")).toString() == QStringLiteral("pending_approval")) {
-        const QString approvalId = outcome.value(QStringLiteral("approval")).toObject()
-                                       .value(QStringLiteral("id")).toString();
-        statusBar()->showMessage(
-            QStringLiteral("Queued for approval %1: style template %2").arg(approvalId, label), 6000);
-    } else {
-        statusBar()->showMessage(
-            QStringLiteral("Applied style %1: %2 grade(s), %3 motion(s)").arg(label).arg(grades).arg(motions),
-            6000);
-    }
+    statusBar()->showMessage(
+        QStringLiteral("Applied style %1: %2 grade(s), %3 motion(s)").arg(label).arg(grades).arg(motions),
+        6000);
     return true;
 }
 
@@ -10379,21 +10137,11 @@ bool MainWindow::applyRecutParams(const QJsonObject &params) {
     const int motions = result.value(QStringLiteral("motions")).toInt();
     const int sources = result.value(QStringLiteral("sources_used")).toInt();
     refreshAll(false);
-    const QJsonObject outcome = result.value(QStringLiteral("outcome")).toObject();
-    if (outcome.value(QStringLiteral("status")).toString() == QStringLiteral("pending_approval")) {
-        const QString approvalId = outcome.value(QStringLiteral("approval")).toObject()
-                                       .value(QStringLiteral("id")).toString();
-        statusBar()->showMessage(
-            QStringLiteral("Queued for approval %1: auto re-cut %2 shot(s) on %3")
-                .arg(approvalId).arg(shots).arg(track),
-            6000);
-    } else {
-        statusBar()->showMessage(
-            QStringLiteral("Re-cut %1 shot(s) on %2%3: %4 source(s), %5 grade(s), %6 motion(s)")
-                .arg(shots).arg(track, newTrack ? QStringLiteral(" (new)") : QString())
-                .arg(sources).arg(grades).arg(motions),
-            6000);
-    }
+    statusBar()->showMessage(
+        QStringLiteral("Re-cut %1 shot(s) on %2%3: %4 source(s), %5 grade(s), %6 motion(s)")
+            .arg(shots).arg(track, newTrack ? QStringLiteral(" (new)") : QString())
+            .arg(sources).arg(grades).arg(motions),
+        6000);
     return true;
 }
 
@@ -10503,12 +10251,6 @@ QJsonObject MainWindow::renderWith(const QString &method, const QJsonObject &par
         return QJsonObject();
     }
     const QJsonObject result = reply.result.toObject();
-    if (result.value(QStringLiteral("status")).toString() == QStringLiteral("pending_approval")) {
-        const QString id = result.value(QStringLiteral("approval")).toObject().value(QStringLiteral("id")).toString();
-        refreshAll(false);
-        statusBar()->showMessage(QStringLiteral("Render queued for approval %1").arg(id), 8000);
-        return result;
-    }
     if (result.value(QStringLiteral("status")).toString() == QStringLiteral("queued")) {
         refreshQueue();
         showInspectorTab(QStringLiteral("Render Queue"));
@@ -10532,75 +10274,6 @@ QJsonObject MainWindow::renderWith(const QString &method, const QJsonObject &par
                                  .arg(result.value(QStringLiteral("output_bytes")).toInteger()),
                              8000);
     return result;
-}
-
-void MainWindow::onModeChanged(int index) {
-    if (m_session.sessionDir().isEmpty() || index < 0) {
-        return;
-    }
-    const QString mode = m_modeCombo->itemText(index);
-    if (mode == m_status.value(QStringLiteral("mode")).toString()) {
-        return;
-    }
-    setSessionMode(mode);
-}
-
-void MainWindow::setSessionMode(const QString &mode) {
-    if (m_session.sessionDir().isEmpty()) {
-        return;
-    }
-    const RpcReply reply = m_session.rpc().call(
-        QStringLiteral("session.mode"), QJsonObject{{QStringLiteral("mode"), mode}});
-    if (!reply.ok) {
-        statusBar()->showMessage(QStringLiteral("Mode change failed: %1").arg(reply.error), 6000);
-        refreshAll(false);
-        return;
-    }
-    const QJsonObject result = reply.result.toObject();
-    refreshAll(false);
-    statusBar()->showMessage(QStringLiteral("AI mode: %1 (was %2)")
-                                 .arg(result.value(QStringLiteral("mode")).toString(),
-                                      result.value(QStringLiteral("previous")).toString()),
-                             4000);
-}
-
-void MainWindow::approveSelected() {
-    const QListWidgetItem *item = m_approvalsList->currentItem();
-    if (!item) {
-        statusBar()->showMessage(QStringLiteral("Select a pending approval first"), 4000);
-        return;
-    }
-    const QString id = item->data(Qt::UserRole).toString();
-    const RpcReply reply = m_session.rpc().call(
-        QStringLiteral("approval.approve"),
-        QJsonObject{{QStringLiteral("id"), id}, {QStringLiteral("actor"), QStringLiteral("shell")}});
-    if (!reply.ok) {
-        statusBar()->showMessage(QStringLiteral("Approve failed: %1").arg(reply.error), 8000);
-        refreshAll(false);
-        return;
-    }
-    refreshAll(false);
-    statusBar()->showMessage(QStringLiteral("Approved %1").arg(id), 4000);
-    m_previewTimer.start();
-}
-
-void MainWindow::rejectSelected() {
-    const QListWidgetItem *item = m_approvalsList->currentItem();
-    if (!item) {
-        statusBar()->showMessage(QStringLiteral("Select a pending approval first"), 4000);
-        return;
-    }
-    const QString id = item->data(Qt::UserRole).toString();
-    const RpcReply reply = m_session.rpc().call(
-        QStringLiteral("approval.reject"),
-        QJsonObject{{QStringLiteral("id"), id}, {QStringLiteral("actor"), QStringLiteral("shell")}});
-    if (!reply.ok) {
-        statusBar()->showMessage(QStringLiteral("Reject failed: %1").arg(reply.error), 8000);
-        refreshAll(false);
-        return;
-    }
-    refreshAll(false);
-    statusBar()->showMessage(QStringLiteral("Rejected %1").arg(id), 4000);
 }
 
 void MainWindow::zoomIn() {
@@ -12447,7 +12120,6 @@ void MainWindow::updateStatusBar() {
         m_lblRevision->setText(QStringLiteral("No session"));
         m_lblHistory->clear();
         m_lblDuration->clear();
-        m_lblMode->clear();
         m_lblSelection->clear();
         if (m_lblSaveState) {
             m_lblSaveState->clear();
@@ -12470,10 +12142,6 @@ void MainWindow::updateStatusBar() {
                             .arg(qRound(m_timeline->viewStart() + m_timeline->viewFrames()));
     }
     m_lblDuration->setText(durationText);
-    // The AI mode already shows in the strip combo; the status bar only adds
-    // the pending approval count.
-    m_lblMode->setText(QStringLiteral("pending approvals %1")
-                           .arg(m_pendingApprovals.size()));
     if (m_selectedClip.isEmpty()) {
         m_lblSelection->setText(QStringLiteral("no clip selected"));
     } else if (m_selectedClips.size() > 1) {
@@ -12534,55 +12202,6 @@ void MainWindow::runSmoke(const QString &screenshotPath) {
         && m_lblSaveState->toolTip().contains(QStringLiteral("Autosave file: "))
         && m_lblSaveState->toolTip().contains(QStringLiteral("autosave.kdenlive"))
         && m_lblSaveState->toolTip().contains(QStringLiteral("(every "));
-
-    // QoL: a pending AI approval highlights the clips and tracks it touches and
-    // moves the playhead to its first change once, not on every refresh.
-    refreshApprovals();
-    const bool approvalHighlightOk = m_timeline->approvalHighlightClipCount() > 0
-        && m_timeline->approvalHighlightTrackCount() > 0;
-    m_playhead = 100;
-    m_timeline->setPlayhead(100);
-    refreshApprovals();
-    const bool approvalJumpOnceOk = m_timeline->playhead() == 100 && m_playhead == 100;
-    m_approvalPreviewId.clear();
-    refreshApprovals();
-    const bool approvalJumpOk = m_playhead == 250 && m_timeline->playhead() == 250
-        && m_timeline->approvalHighlightFrame() == 250 && !m_approvalPreviewId.isEmpty();
-    m_playhead = 100;
-    m_timeline->setPlayhead(100);
-
-    // Approvals: smoke.ps1 seeds one pending AI edit (a split queued in
-    // suggest_only mode). Approve it here, verify it landed in the project and
-    // the journal, then unwind it.
-    const int pendingBeforeApprove = m_pendingApprovals.size();
-    const QString approvalId = m_approvalsList->count() > 0
-        ? m_approvalsList->item(0)->data(Qt::UserRole).toString()
-        : QString();
-    approveSelected();
-    const int pendingAfterApprove = m_pendingApprovals.size();
-    auto v1ClipCount = [this]() {
-        return findTrackObject(m_status, QStringLiteral("v1")).value(QStringLiteral("clips")).toArray().size();
-    };
-    auto v1HasClip = [this](const QString &clipId) {
-        const QJsonArray clips = findTrackObject(m_status, QStringLiteral("v1")).value(QStringLiteral("clips")).toArray();
-        for (const QJsonValue &value : clips) {
-            if (value.toObject().value(QStringLiteral("id")).toString() == clipId) {
-                return true;
-            }
-        }
-        return false;
-    };
-    const int v1ClipsAfterApprove = v1ClipCount();
-    const bool aiClipPresent = v1HasClip(QStringLiteral("ai-right"));
-    undo();
-    const int v1ClipsAfterApproveUndo = v1ClipCount();
-
-    // AI mode selector: switch to co_edit and back to suggest_only.
-    const QString modeInitial = m_status.value(QStringLiteral("mode")).toString();
-    setSessionMode(QStringLiteral("co_edit"));
-    const QString modeCoEdit = m_status.value(QStringLiteral("mode")).toString();
-    setSessionMode(QStringLiteral("suggest_only"));
-    const QString modeSuggest = m_status.value(QStringLiteral("mode")).toString();
 
     // ---- Shell 2.0: open-time recovery, recovery dialog, theme, timecode,
     // command palette, shortcuts and project settings ----------------------
@@ -17378,15 +16997,6 @@ void MainWindow::runSmoke(const QString &screenshotPath) {
         << " marker_color=" << markerColor
         << " after_marker_remove_rev=" << afterMarkerRemoveRev
         << " markers_after_remove=" << markersAfterRemove
-        << " pending_before_approve=" << pendingBeforeApprove
-        << " approval_id=" << approvalId
-        << " pending_after_approve=" << pendingAfterApprove
-        << " approved_v1_clips=" << v1ClipsAfterApprove
-        << " ai_clip_present=" << (aiClipPresent ? 1 : 0)
-        << " v1_clips_after_approve_undo=" << v1ClipsAfterApproveUndo
-        << " mode_initial=" << modeInitial
-        << " mode_co_edit=" << modeCoEdit
-        << " mode_suggest=" << modeSuggest
         << " snap_points=" << snapPoints
         << " zoom_ok=" << (zoomed && fit ? 1 : 0)
         << " snap_start=" << snapStart
@@ -17716,9 +17326,6 @@ void MainWindow::runSmoke(const QString &screenshotPath) {
         << " clip_section_collapse_ok=" << (clipSectionCollapseOk ? 1 : 0)
         << " inspector_reopen_ok=" << (inspectorReopenOk ? 1 : 0)
         << " save_tooltip_ok=" << (saveTooltipOk ? 1 : 0)
-        << " approval_highlight_ok=" << (approvalHighlightOk ? 1 : 0)
-        << " approval_jump_ok=" << (approvalJumpOk ? 1 : 0)
-        << " approval_jump_once_ok=" << (approvalJumpOnceOk ? 1 : 0)
         << " queue_toast_ok=" << (queueToastOk ? 1 : 0)
         << " title_render_ok=" << (titleRenderOk ? 1 : 0)
         << " queue_dup_ok=" << (queueDupOk ? 1 : 0)

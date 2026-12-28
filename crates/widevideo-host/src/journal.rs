@@ -2,10 +2,9 @@
 //!
 //! The journal is the durable record of every committed change (apply, undo,
 //! redo). Entries are only ever appended, one JSON object per line, so the
-//! history can be audited, replayed, or handed to an AI reviewer. The materialised
+//! history can be audited, replayed, or inspected. The materialised
 //! `.kdenlive` file is always derived from `base.kdenlive` + this journal.
 
-use crate::control::Origin;
 use crate::error::HostError;
 use widevideo_core::{Applied, Operation};
 use serde::{Deserialize, Serialize};
@@ -42,18 +41,10 @@ pub struct JournalEntry {
     /// undo/redo steps and for applies made without a key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
-    /// Stable provenance id for this journal entry (`tx-000001`). Empty on
-    /// journals written before provenance was recorded.
+    /// Stable transaction id for this journal entry (`tx-000001`). Empty on
+    /// journals written before transaction ids were recorded.
     #[serde(default)]
     pub transaction_id: String,
-    /// Whether the step was made by a human or an AI actor.
-    #[serde(default)]
-    pub origin: Origin,
-    /// Approval that authorised an AI transaction, when one was required.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approved_by: Option<String>,
 }
 
 impl JournalEntry {
@@ -77,9 +68,6 @@ impl JournalEntry {
             metadata,
             idempotency_key: None,
             transaction_id: format!("tx-{seq:06}"),
-            origin: Origin::Human,
-            approval_id: None,
-            approved_by: None,
         }
     }
 }
@@ -247,9 +235,6 @@ mod tests {
             metadata: BTreeMap::new(),
             idempotency_key: None,
             transaction_id: format!("tx-{seq:06}"),
-            origin: Origin::Human,
-            approval_id: None,
-            approved_by: None,
         };
         append_entry(&path, &make(1)).unwrap();
         let after_first = fs::read(&path).unwrap();

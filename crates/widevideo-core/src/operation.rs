@@ -1,4 +1,4 @@
-//! Typed edit operations shared by the GUI, CLI, and AI control plane.
+//! Typed edit operations shared by the GUI, CLI, and control plane.
 
 use crate::color::ColorGrade;
 use crate::model::{Clip, Effect, Marker, Profile, Source, Title, Track, Transition};
@@ -345,7 +345,7 @@ pub enum Operation {
 pub struct Transaction {
     pub label: String,
     pub actor: String,
-    /// Revision the caller based this transaction on. Required for AI/external
+    /// Revision the caller based this transaction on. Required for external
     /// clients; the in-process GUI may omit it and is checked against current.
     #[serde(default)]
     pub base_revision: Option<u64>,

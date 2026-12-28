@@ -1,6 +1,6 @@
-//! Slice 3 end-to-end test: drives the real `widevideo` binary through the
-//! control plane — AI actor classification, suggest-only approvals, provenance,
-//! events, scoped tokens, draft renders and contact sheets.
+//! End-to-end test: drives the real `widevideo` binary through the control
+//! plane — journaled edits, the event log, scoped tokens, draft renders and
+//! contact sheets.
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -69,67 +69,31 @@ fn melt_available(exe: &Path) -> bool {
 }
 
 #[test]
-fn cli_ai_edits_follow_mode_and_provenance() {
+fn cli_edits_events_and_tokens() {
     let (exe, session) = fresh_session("mode");
     let dir = session.to_str().unwrap();
 
-    // No mode flag -> status output (human-readable) is not JSON; use rpc for JSON.
     let status = run_json(&exe, &["rpc", dir, "session.context"]);
-    assert_eq!(status["result"]["mode"], "co_edit");
-    assert_eq!(status["result"]["origin"], "human");
+    assert_eq!(status["result"]["actor"], "owner");
     assert_eq!(status["result"]["project_lock"]["enforced"], true);
     assert_eq!(status["result"]["project_lock"]["held"], false);
 
-    // co_edit: a non-destructive AI edit commits immediately with AI origin.
-    let committed = run_json(&exe, &["edit", dir, "--actor", "agent:cli", "--json", "split", "--track", "v1", "--clip", "c2-2", "--at", "100", "--new-id", "right"]);
-    assert_eq!(committed["entry"]["origin"], "ai");
+    // Edits commit directly and are journaled with a transaction id.
+    let committed = run_json(&exe, &["edit", dir, "--actor", "cli-user", "--json", "split", "--track", "v1", "--clip", "c2-2", "--at", "100", "--new-id", "right"]);
     assert_eq!(committed["entry"]["transaction_id"], "tx-000001");
     assert_eq!(committed["entry"]["applied_revision"], 1);
 
-    // Switch to suggest_only (as the owner).
-    let mode = run_json(&exe, &["session", "mode", dir, "--set", "suggest-only", "--json"]);
-    assert_eq!(mode["mode"], "suggest_only");
-    assert_eq!(mode["previous"], "co_edit");
+    let removed = run_json(&exe, &["edit", dir, "--actor", "cli-user", "--json", "remove-clip", "--track", "v1", "--clip", "right", "--label", "drop right half"]);
+    assert_eq!(removed["entry"]["transaction_id"], "tx-000002");
+    assert_eq!(removed["entry"]["applied_revision"], 2);
 
-    // Now an AI edit is queued, not committed.
-    let pending = run_json(&exe, &["edit", dir, "--actor", "agent:reviewer", "--json", "remove-clip", "--track", "v1", "--clip", "right", "--label", "drop right half"]);
-    assert_eq!(pending["status"], "pending");
-    assert_eq!(pending["id"], "apr-0001");
-    assert!(pending["reason"].as_str().unwrap().contains("suggest-only"));
-    assert_eq!(pending["requested_by"], "agent:reviewer");
-
-    let pending_list = run_json(&exe, &["session", "approvals", dir, "--status", "pending", "--json"]);
-    assert_eq!(pending_list["pending"], 1);
-    assert_eq!(pending_list["approvals"][0]["id"], "apr-0001");
-
-    // The journal is unchanged until a human approves.
     let history = run_json(&exe, &["session", "history", dir, "--json"]);
-    assert_eq!(history.as_array().unwrap().len(), 1);
+    assert_eq!(history.as_array().unwrap().len(), 2);
 
-    let approved = run_json(&exe, &["session", "approve", dir, "apr-0001", "--actor", "owner", "--note", "ok", "--json"]);
-    assert_eq!(approved["approval"]["status"], "committed");
-    assert_eq!(approved["approval"]["decided_by"], "owner");
-    assert_eq!(approved["approval"]["note"], "ok");
-    assert_eq!(approved["commit"]["entry"]["origin"], "ai");
-    assert_eq!(approved["commit"]["entry"]["approval_id"], "apr-0001");
-    assert_eq!(approved["commit"]["entry"]["approved_by"], "owner");
-    assert_eq!(approved["commit"]["entry"]["applied_revision"], 2);
-
-    // Provenance filters by origin and approval.
-    let provenance = run_json(&exe, &["session", "provenance", dir, "--origin", "ai", "--json"]);
-    let entries = provenance.as_array().unwrap();
-    assert_eq!(entries.len(), 2);
-    assert!(entries.iter().all(|entry| entry["origin"] == "ai"));
-    let by_approval = run_json(&exe, &["session", "provenance", dir, "--approval", "apr-0001", "--json"]);
-    assert_eq!(by_approval.as_array().unwrap().len(), 1);
-    assert_eq!(by_approval[0]["transaction_id"], "tx-000002");
-
-    // Events cover the whole story and support cursor polling.
+    // Events support cursor polling and kind filtering.
     let all = run_json(&exe, &["session", "events", dir, "--json"]);
     let kinds: Vec<&str> = all["events"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
-    for expected in ["project.changed", "session.mode_changed", "approval.requested", "approval.approved"] {
-        assert!(kinds.contains(&expected), "missing {expected}: {kinds:?}");
-    }
+    assert!(kinds.contains(&"project.changed"), "missing project.changed: {kinds:?}");
     let first_two = run_json(&exe, &["session", "events", dir, "--since", "0", "--limit", "2", "--json"]);
     assert_eq!(first_two["events"].as_array().unwrap().len(), 2);
     let cursor = first_two["next_since"].as_u64().unwrap();
@@ -140,9 +104,8 @@ fn cli_ai_edits_follow_mode_and_provenance() {
     assert_eq!(only_changes["events"].as_array().unwrap().len(), 2);
 
     // Scoped tokens: created, listed without secrets, revoked.
-    let token = run_json(&exe, &["session", "token-create", dir, "--actor", "agent:viewer", "--scopes", "observe,edit", "--json"]);
+    let token = run_json(&exe, &["session", "token-create", dir, "--actor", "viewer", "--scopes", "observe,edit", "--json"]);
     assert_eq!(token["id"], "tok-0001");
-    assert_eq!(token["origin"], "ai");
     assert_eq!(token["scopes"], json!(["observe", "edit"]));
     assert_eq!(token["token"].as_str().unwrap().len(), 64);
     let tokens = run_json(&exe, &["session", "tokens", dir, "--json"]);
@@ -150,13 +113,6 @@ fn cli_ai_edits_follow_mode_and_provenance() {
     assert!(tokens["tokens"][0].get("token").is_none());
     let revoked = run_json(&exe, &["session", "token-revoke", dir, "tok-0001", "--json"]);
     assert_eq!(revoked["revoked"]["id"], "tok-0001");
-
-    // Autonomous mode lets a destructive AI edit commit directly.
-    let autonomous = run_json(&exe, &["session", "mode", dir, "--set", "autonomous", "--json"]);
-    assert_eq!(autonomous["mode"], "autonomous");
-    let direct = run_json(&exe, &["edit", dir, "--actor", "agent:cli", "--json", "remove-clip", "--track", "v1", "--clip", "c2-2"]);
-    assert_eq!(direct["entry"]["origin"], "ai");
-    assert_eq!(direct["entry"]["applied_revision"], 3);
 
     let _ = std::fs::remove_dir_all(session.parent().unwrap());
 }
@@ -168,7 +124,7 @@ fn cli_propose_returns_diff_and_rpc_renders_draft_and_contact_sheet() {
 
     let proposal = run_json(&exe, &["rpc", dir, "edit.propose", "--params", &json!({
         "transaction": {
-            "label": "split at 100", "actor": "agent:cli", "base_revision": 0,
+            "label": "split at 100", "actor": "cli-test", "base_revision": 0,
             "operations": [{ "op": "split_clip", "track_id": "v1", "clip_id": "c2-2", "at": 100, "new_clip_id": "right" }]
         }
     }).to_string()]);

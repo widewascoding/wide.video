@@ -1,7 +1,6 @@
-//! Local host services: edit sessions, the append-only history journal, the
-//! hybrid control plane (modes, approvals, scoped tokens, events), render
-//! orchestration, proxies, the render queue and the JSON-RPC surface shared by
-//! the CLI, GUI and MCP.
+//! Local host services: edit sessions, the append-only history journal, scoped
+//! tokens and events, render orchestration, proxies, the render queue and the
+//! JSON-RPC surface shared by the CLI and GUI.
 
 pub mod aaf;
 pub mod archive;
@@ -24,7 +23,6 @@ pub mod ipc;
 pub mod jobs;
 pub mod journal;
 pub mod lock;
-pub mod mcp;
 pub mod media;
 mod mlt_native;
 pub mod project_templates;
@@ -36,9 +34,7 @@ pub mod session;
 pub mod recut;
 pub mod style;
 
-pub use control::{
-    ApprovalAction, ApprovalRequest, ApprovalStatus, Caller, Origin, Scope, SessionMode, TokenInfo,
-};
+pub use control::{Caller, Scope, TokenInfo};
 pub use error::HostError;
 pub use events::EventRecord;
 pub use fcpxml::{export_fcpxml, FcpxmlResult, FCPXML_VERSION};
@@ -59,7 +55,8 @@ pub use project_templates::{
     lookup_project_template, project_from_template, project_template_from_project,
     template_project_xml, validate_project_template, ProjectTemplate, ProjectTemplateTrack,
 };
-pub use proxies::ProxyRecord;pub use rpc::{handle_json_rpc, Host, RpcError};
+pub use proxies::ProxyRecord;
+pub use rpc::{handle_json_rpc, Host, RpcError};
 pub use recut::{
     recut_operations_from_profile, recut_operations_from_template, RecutPlan, RECUT_CLIP_PREFIX,
 };
@@ -67,7 +64,4 @@ pub use style::{
     analyze_style, builtin_templates, lookup_template, template_from_profile, template_operations,
     StyleCount, StyleProfile, StyleTemplate,
 };
-pub use session::{
-    ApplyOutcome, ApprovalOutcome, CommitResult, SaveResult, Session, SessionStatus,
-    SESSION_FORMAT,
-};
+pub use session::{CommitResult, SaveResult, Session, SessionStatus, SESSION_FORMAT};

@@ -116,7 +116,7 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         port: u16,
     },
-    /// Call one JSON-RPC method in-process against a session (same dispatcher as IPC/MCP).
+    /// Call one JSON-RPC method in-process against a session (same dispatcher as IPC).
     Rpc {
         session: PathBuf,
         /// Method name, e.g. project.inspect, timeline.inspect, edit.propose, edit.apply, edit.undo, edit.redo, history.list, render.start.
@@ -134,8 +134,6 @@ enum Commands {
         #[arg(long, default_value_t = 600)]
         timeout_secs: u64,
     },
-    /// Run the MCP (Model Context Protocol) stdio adapter for a session.
-    Mcp { session: PathBuf },
     /// Measure host latency on a session: status, timeline inspect, edit commit/undo,
     /// preview still (melt) and a playback chunk. Read-only unless the edit probe commits
     /// one 1-frame trim and immediately undoes it.
@@ -390,7 +388,7 @@ enum CaptionsCommands {
         /// Caption colour as #rrggbb.
         #[arg(long, default_value = "#ffffff")]
         color: String,
-        /// Base revision for optimistic concurrency (AI callers require one).
+        /// Base revision for optimistic concurrency (external callers require one).
         #[arg(long)]
         base_revision: Option<u64>,
     },
@@ -648,54 +646,6 @@ enum SessionCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Show or set the permission mode for AI clients (suggest_only, co_edit, autonomous).
-    Mode {
-        dir: PathBuf,
-        /// New mode; omit to show the current mode.
-        #[arg(long)]
-        set: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show or set session policy (prompt metadata logging; off by default).
-    Policy {
-        dir: PathBuf,
-        /// "on" or "off"; omit to show the current policy.
-        #[arg(long)]
-        prompt_logging: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// List approval requests (pending by default when --status is given).
-    Approvals {
-        dir: PathBuf,
-        #[arg(long)]
-        status: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Approve a pending request and execute it (transaction or render overwrite).
-    Approve {
-        dir: PathBuf,
-        id: String,
-        #[arg(long, default_value = "owner")]
-        actor: String,
-        #[arg(long)]
-        note: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Reject a pending approval request.
-    Reject {
-        dir: PathBuf,
-        id: String,
-        #[arg(long, default_value = "owner")]
-        actor: String,
-        #[arg(long)]
-        note: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
     /// Read the durable session event log from a sequence cursor.
     Events {
         dir: PathBuf,
@@ -709,20 +659,6 @@ enum SessionCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Query journal provenance (actor, origin, approval or transaction id).
-    Provenance {
-        dir: PathBuf,
-        #[arg(long)]
-        actor: Option<String>,
-        #[arg(long)]
-        origin: Option<String>,
-        #[arg(long)]
-        approval: Option<String>,
-        #[arg(long)]
-        transaction: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
     /// Create a scoped token for an IPC client (observe, edit, render, export, admin).
     TokenCreate {
         dir: PathBuf,
@@ -731,9 +667,6 @@ enum SessionCommands {
         /// Comma-separated scopes, e.g. observe,edit.
         #[arg(long, value_delimiter = ',')]
         scopes: Vec<String>,
-        /// "ai" or "human"; default inferred from the actor name.
-        #[arg(long)]
-        origin: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1460,90 +1393,6 @@ fn run(cli: Cli) -> Result<(), String> {
                     )
                 })
             }
-            SessionCommands::Mode { dir, set, json } => {
-                let mut params = json!({});
-                if let Some(mode) = set {
-                    params["mode"] = json!(mode);
-                }
-                cmd_session_control(&dir, "session.mode", params, json, |value| {
-                    format!(
-                        "mode: {} (pending approvals: {})",
-                        value["mode"].as_str().unwrap_or("?"),
-                        value["pending_approvals"]
-                    )
-                })
-            }
-            SessionCommands::Policy { dir, prompt_logging, json } => {
-                let mut params = json!({});
-                if let Some(flag) = prompt_logging {
-                    let enabled = match flag.trim().to_ascii_lowercase().as_str() {
-                        "on" | "true" | "1" | "yes" => true,
-                        "off" | "false" | "0" | "no" => false,
-                        other => return Err(format!("invalid --prompt-logging value '{other}' (use on or off)")),
-                    };
-                    params["prompt_logging"] = json!(enabled);
-                }
-                cmd_session_control(&dir, "session.policy", params, json, |value| {
-                    format!(
-                        "prompt_logging: {}",
-                        value["prompt_logging"].as_bool().unwrap_or(false)
-                    )
-                })
-            }
-            SessionCommands::Approvals { dir, status, json } => {
-                let mut params = json!({});
-                if let Some(status) = status {
-                    params["status"] = json!(status);
-                }
-                cmd_session_control(&dir, "approval.list", params, json, |value| {
-                    let list = value["approvals"].as_array().cloned().unwrap_or_default();
-                    if list.is_empty() {
-                        return "no approval requests".to_string();
-                    }
-                    list.iter()
-                        .map(|item| {
-                            format!(
-                                "{}  {}  by {}  base rev {}  {}\n    {}",
-                                item["id"].as_str().unwrap_or("?"),
-                                item["status"].as_str().unwrap_or("?"),
-                                item["requested_by"].as_str().unwrap_or("?"),
-                                item["base_revision"],
-                                item["reason"].as_str().unwrap_or(""),
-                                item["action"]["kind"].as_str().unwrap_or("?")
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-            }
-            SessionCommands::Approve { dir, id, actor, note, json } => {
-                let mut params = json!({ "id": id, "actor": actor });
-                if let Some(note) = note {
-                    params["note"] = json!(note);
-                }
-                cmd_session_control(&dir, "approval.approve", params, json, |value| {
-                    format!(
-                        "approval {}: {} (decided by {})",
-                        value["approval"]["id"].as_str().unwrap_or("?"),
-                        value["approval"]["status"].as_str().unwrap_or("?"),
-                        value["approval"]["decided_by"].as_str().unwrap_or("?")
-                    )
-                })
-            }
-            SessionCommands::Reject { dir, id, actor, note, json } => {
-                let mut params = json!({ "id": id, "actor": actor });
-                if let Some(note) = note {
-                    params["note"] = json!(note);
-                }
-                cmd_session_control(&dir, "approval.reject", params, json, |value| {
-                    format!(
-                        "approval {}: {} (decided by {})",
-                        value["approval"]["id"].as_str().unwrap_or("?"),
-                        value["approval"]["status"].as_str().unwrap_or("?"),
-                        value["approval"]["decided_by"].as_str().unwrap_or("?")
-                    )
-                })
-            }
             SessionCommands::Events { dir, since, limit, kinds, json } => {
                 let mut params = json!({ "since": since, "limit": limit });
                 if !kinds.is_empty() {
@@ -1576,61 +1425,13 @@ fn run(cli: Cli) -> Result<(), String> {
                     lines.join("\n")
                 })
             }
-            SessionCommands::Provenance { dir, actor, origin, approval, transaction, json } => {
-                let mut params = json!({});
-                if let Some(actor) = actor {
-                    params["actor"] = json!(actor);
-                }
-                if let Some(origin) = origin {
-                    params["origin"] = json!(origin);
-                }
-                if let Some(approval) = approval {
-                    params["approval_id"] = json!(approval);
-                }
-                if let Some(transaction) = transaction {
-                    params["transaction_id"] = json!(transaction);
-                }
-                cmd_session_control(&dir, "provenance.list", params, json, |value| {
-                    let entries = value.as_array().cloned().unwrap_or_default();
-                    if entries.is_empty() {
-                        return "no matching journal entries".to_string();
-                    }
-                    entries
-                        .iter()
-                        .map(|entry| {
-                            format!(
-                                "#{} {} rev {} {} [{}] origin={} tx={}{}",
-                                entry["seq"],
-                                entry["kind"].as_str().unwrap_or("?"),
-                                entry["applied_revision"],
-                                entry["label"].as_str().unwrap_or(""),
-                                entry["actor"].as_str().unwrap_or("?"),
-                                entry["origin"].as_str().unwrap_or("?"),
-                                entry["transaction_id"].as_str().unwrap_or(""),
-                                entry["approval_id"]
-                                    .as_str()
-                                    .map(|a| format!(
-                                        " approval={a} approved_by={}",
-                                        entry["approved_by"].as_str().unwrap_or("?")
-                                    ))
-                                    .unwrap_or_default()
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-            }
-            SessionCommands::TokenCreate { dir, actor, scopes, origin, json } => {
-                let mut params = json!({ "actor": actor, "scopes": scopes });
-                if let Some(origin) = origin {
-                    params["origin"] = json!(origin);
-                }
+            SessionCommands::TokenCreate { dir, actor, scopes, json } => {
+                let params = json!({ "actor": actor, "scopes": scopes });
                 cmd_session_control(&dir, "token.create", params, json, |value| {
                     format!(
-                        "token {} for {} ({}) scopes: {}\n{}",
+                        "token {} for {} scopes: {}\n{}",
                         value["id"].as_str().unwrap_or("?"),
                         value["actor"].as_str().unwrap_or("?"),
-                        value["origin"].as_str().unwrap_or("?"),
                         value["scopes"]
                             .as_array()
                             .map(|list| list
@@ -1653,10 +1454,9 @@ fn run(cli: Cli) -> Result<(), String> {
                         .iter()
                         .map(|token| {
                             format!(
-                                "{}  {} ({})  scopes: {}",
+                                "{}  {} scopes: {}",
                                 token["id"].as_str().unwrap_or("?"),
                                 token["actor"].as_str().unwrap_or("?"),
-                                token["origin"].as_str().unwrap_or("?"),
                                 token["scopes"]
                                     .as_array()
                                     .map(|list| list
@@ -1698,8 +1498,6 @@ fn run(cli: Cli) -> Result<(), String> {
             params,
             timeout_secs,
         } => cmd_ipc_call(&session, &method, params.as_deref(), timeout_secs),
-        Commands::Mcp { session } => widevideo_host::mcp::serve_stdio(&session)
-            .map_err(|e| format!("mcp server failed: {e}")),
         Commands::Perf {
             session,
             frame,
@@ -1894,7 +1692,7 @@ fn cmd_template_apply(
                     );
                 }
             }
-        } else if value["applied"].as_bool().unwrap_or(false) {
+        } else {
             println!(
                 "applied style template '{}' ({}): {} operation(s) ({} grade(s), {} motion(s))",
                 name,
@@ -1902,12 +1700,6 @@ fn cmd_template_apply(
                 value["operation_count"].as_u64().unwrap_or(0),
                 value["grades"].as_u64().unwrap_or(0),
                 value["motions"].as_u64().unwrap_or(0)
-            );
-        } else {
-            println!(
-                "style template '{}' is pending approval ({})",
-                name,
-                value["outcome"]["approval"]["id"].as_str().unwrap_or("?")
             );
         }
     }
@@ -1986,14 +1778,9 @@ fn cmd_recut(
                     }
                 }
             }
-        } else if value["applied"].as_bool().unwrap_or(false) {
-            println!(
-                "auto re-cut {shots} shot(s) on track {track_id}{new_track}: {frames} frame(s) from {sources} source(s) ({grades} grade(s), {motions} motion(s), {transitions} transition(s)) from {source}"
-            );
         } else {
             println!(
-                "auto re-cut is pending approval ({})",
-                value["outcome"]["approval"]["id"].as_str().unwrap_or("?")
+                "auto re-cut {shots} shot(s) on track {track_id}{new_track}: {frames} frame(s) from {sources} source(s) ({grades} grade(s), {motions} motion(s), {transitions} transition(s)) from {source}"
             );
         }
         if let Some(warnings) = value["warnings"].as_array() {
@@ -2145,12 +1932,7 @@ fn cmd_fcpxml_import(
     if json_out {
         print_json(&value)?;
     } else {
-        match value["status"].as_str() {
-            Some("pending_approval") => println!(
-                "pending approval: {}",
-                value["approval"]["id"].as_str().unwrap_or("?")
-            ),
-            _ => println!(
+        println!(
                 "imported {} FCPXML clip(s) at {} fps ({} skipped, {} track(s), {} source(s) added) from {}",
                 value["clips"].as_u64().unwrap_or(0),
                 value["fps"].as_u64().unwrap_or(0),
@@ -2158,8 +1940,7 @@ fn cmd_fcpxml_import(
                 value["tracks_created"].as_u64().unwrap_or(0),
                 value["sources_created"].as_u64().unwrap_or(0),
                 value["fcpxml"].as_str().unwrap_or("?")
-            ),
-        }
+        );
         if let Some(warnings) = value["warnings"].as_array() {
             for warning in warnings {
                 if let Some(text) = warning.as_str() {
@@ -2237,12 +2018,7 @@ fn cmd_aaf_import(
     if json_out {
         print_json(&value)?;
     } else {
-        match value["status"].as_str() {
-            Some("pending_approval") => println!(
-                "pending approval: {}",
-                value["approval"]["id"].as_str().unwrap_or("?")
-            ),
-            _ => println!(
+        println!(
                 "imported {} AAF clip(s) at {} fps ({} skipped, {} track(s), {} source(s) added) from {}",
                 value["clips"].as_u64().unwrap_or(0),
                 value["fps"].as_u64().unwrap_or(0),
@@ -2250,8 +2026,7 @@ fn cmd_aaf_import(
                 value["tracks_created"].as_u64().unwrap_or(0),
                 value["sources_created"].as_u64().unwrap_or(0),
                 value["aaf"].as_str().unwrap_or("?")
-            ),
-        }
+        );
         if let Some(warnings) = value["warnings"].as_array() {
             for warning in warnings {
                 if let Some(text) = warning.as_str() {
@@ -2330,12 +2105,7 @@ fn cmd_edl_import(
     if json_out {
         print_json(&value)?;
     } else {
-        match value["status"].as_str() {
-            Some("pending_approval") => println!(
-                "pending approval: {}",
-                value["approval"]["id"].as_str().unwrap_or("?")
-            ),
-            _ => println!(
+        println!(
                 "imported {} EDL event(s) at {} fps ({} skipped, {} track(s), {} source(s) added) from {}",
                 value["events"].as_u64().unwrap_or(0),
                 value["fps"].as_u64().unwrap_or(0),
@@ -2343,8 +2113,7 @@ fn cmd_edl_import(
                 value["tracks_created"].as_u64().unwrap_or(0),
                 value["sources_created"].as_u64().unwrap_or(0),
                 value["edl"].as_str().unwrap_or("?")
-            ),
-        }
+        );
         if let Some(warnings) = value["warnings"].as_array() {
             for warning in warnings {
                 if let Some(text) = warning.as_str() {
@@ -2483,17 +2252,11 @@ fn cmd_captions(session_dir: &Path, json_out: bool, command: CaptionsCommands) -
             if json_out {
                 print_json(&value)?;
             } else {
-                match value["status"].as_str() {
-                    Some("pending_approval") => println!(
-                        "pending approval: {}",
-                        value["approval"]["id"].as_str().unwrap_or("?")
-                    ),
-                    _ => println!(
-                        "imported {} caption cue(s) onto track {}",
-                        value["cues"].as_u64().unwrap_or(0),
-                        value["track_id"].as_str().unwrap_or("?")
-                    ),
-                }
+                println!(
+                    "imported {} caption cue(s) onto track {}",
+                    value["cues"].as_u64().unwrap_or(0),
+                    value["track_id"].as_str().unwrap_or("?")
+                );
             }
             Ok(())
         }
@@ -2613,11 +2376,6 @@ fn cmd_queue(session_dir: &Path, command: QueueCommands) -> Result<(), String> {
             let value = call("render.enqueue", params)?;
             if json {
                 print_json(&value)?;
-            } else if value["status"] == "pending_approval" {
-                println!(
-                    "pending approval: {}",
-                    value["approval"]["id"].as_str().unwrap_or("?")
-                );
             } else {
                 let revision = value["job"]["revision"]
                     .as_u64()
@@ -3837,11 +3595,6 @@ fn print_session_status(status: &SessionStatus) {
             String::new()
         }
     );
-    println!(
-        "  mode: {}   pending approvals: {}",
-        status.mode.as_str(),
-        status.pending_approvals
-    );
     for source in &status.sources {
         println!(
             "    source {}  {} \"{}\"{}",
@@ -3999,50 +3752,20 @@ fn cmd_edit(session_dir: &Path, actor: Option<&str>, json: bool, command: EditCo
     let session = open_session(session_dir)?;
     let actor_or_default = || actor.unwrap_or("cli").to_string();
     let map_err = |e: widevideo_host::HostError| format!("{}: {e}", session_dir.display());
-    // Route edits through the shared control plane: human-looking actors commit
-    // directly; AI-looking actors (agentâ€¦, mcpâ€¦, botâ€¦) follow the session mode
-    // and may be queued for approval.
+    // Route edits through the shared control plane so every CLI change goes
+    // through the same journal, event log and scope checks as IPC and the shell.
     let commit_tx = |tx: Transaction| -> Result<(), String> {
-        let origin = widevideo_host::Origin::classify_actor(&tx.actor);
         let caller = widevideo_host::Caller {
             actor: tx.actor.clone(),
-            origin,
             scopes: widevideo_host::Scope::ALL.to_vec(),
         };
         let host = Host::with_caller(session_dir, caller).map_err(map_err)?;
-        let mut tx = tx;
-        if origin == widevideo_host::Origin::Ai && tx.base_revision.is_none() {
-            // Single CLI invocation: resolve the current revision so the
-            // optimistic-concurrency check in the control plane still applies.
-            let inspect = host
-                .call("project.inspect", json!({}))
-                .map_err(|e| format!("{}: {}", session_dir.display(), e.message))?;
-            tx.base_revision = inspect["revision"].as_u64();
-        }
         let value = host
             .call("edit.apply", json!({ "transaction": tx }))
             .map_err(|e| format!("{}: {}", session_dir.display(), e.message))?;
-        let outcome: widevideo_host::ApplyOutcome =
+        let commit: CommitResult =
             serde_json::from_value(value).map_err(|e| format!("unexpected apply response: {e}"))?;
-        match outcome {
-            widevideo_host::ApplyOutcome::Committed { commit } => finish_commit(commit, json),
-            widevideo_host::ApplyOutcome::PendingApproval { approval } => {
-                if json {
-                    print_json(&approval)
-                } else {
-                    println!(
-                        "pending approval {}: {} [requested by {}] rev {}",
-                        approval.id, approval.reason, approval.requested_by, approval.base_revision
-                    );
-                    println!(
-                        "  apply with: widevideo session approve {} {}",
-                        session_dir.display(),
-                        approval.id
-                    );
-                    Ok(())
-                }
-            }
-        }
+        finish_commit(commit, json)
     };
     let clip_lookup = |track: &str, clip: &str| -> Result<Clip, String> {
         let state = session.state().map_err(map_err)?;

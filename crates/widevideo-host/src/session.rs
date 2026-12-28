@@ -13,7 +13,7 @@
 //! Replaying is what keeps the journal authoritative: the materialised XML can
 //! always be rebuilt, and undo/redo work across separate CLI invocations.
 
-use crate::control::{self, ApprovalAction, ApprovalRequest, Origin, SessionMode};
+use crate::control;
 use crate::error::HostError;
 use crate::events::{self, EventFields};
 use crate::journal::{
@@ -104,9 +104,6 @@ pub struct SessionStatus {
     /// Timeline markers (Kdenlive stores these in `sequenceproperties.guides`).
     pub markers: Vec<widevideo_core::Marker>,
     pub marker_categories: Vec<widevideo_core::MarkerCategory>,
-    /// Control-plane permission mode for AI callers.
-    pub mode: SessionMode,
-    pub pending_approvals: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,41 +201,6 @@ pub struct RecoverResult {
     pub autosave_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autosave_archived: Option<String>,
-}
-
-/// Result of `apply_controlled`: either the transaction committed or it was
-/// queued for a human approval.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum ApplyOutcome {
-    Committed {
-        #[serde(flatten)]
-        commit: CommitResult,
-    },
-    PendingApproval {
-        approval: ApprovalRequest,
-    },
-}
-
-impl ApplyOutcome {
-    pub fn commit(&self) -> Option<&CommitResult> {
-        match self {
-            ApplyOutcome::Committed { commit } => Some(commit),
-            ApplyOutcome::PendingApproval { .. } => None,
-        }
-    }
-}
-
-/// Result of approving a pending request: the updated approval plus whatever
-/// executing its action produced (a commit for edits, a render result for
-/// overwrite approvals).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApprovalOutcome {
-    pub approval: ApprovalRequest,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub commit: Option<CommitResult>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub render: Option<serde_json::Value>,
 }
 
 impl Session {
@@ -469,14 +431,7 @@ impl Session {
             track_mix: project.track_mix.clone(),
             markers: project.markers.clone(),
             marker_categories: project.marker_categories.clone(),
-            mode: control::read_mode(&self.dir)?,
-            pending_approvals: control::pending_approval_count(&self.dir),
         })
-    }
-
-    /// Current control-plane mode.
-    pub fn mode(&self) -> Result<SessionMode, HostError> {
-        control::read_mode(&self.dir)
     }
 
     pub fn history(&self) -> Result<Vec<JournalEntry>, HostError> {
@@ -502,118 +457,17 @@ impl Session {
         materialize(&state.base_doc, engine.project())
     }
 
-    /// Apply a transaction atomically: all operations or none (trusted
-    /// in-process/human path, recorded with `origin: human`).
+    /// Apply a transaction atomically: all operations or none.
     ///
     /// If the transaction carries an `idempotency_key` that was already
     /// committed by an earlier `apply`, the recorded entry is returned with
     /// `idempotent_replay: true` and nothing is appended or rewritten. Reusing
     /// a key for a different payload is rejected.
     pub fn apply(&self, tx: Transaction) -> Result<CommitResult, HostError> {
-        self.apply_impl(tx, Origin::Human, None, None)
+        self.apply_impl(tx)
     }
 
-    /// Apply a transaction through the hybrid control plane.
-    ///
-    /// Human origins commit directly. AI origins must pass `base_revision`,
-    /// and depending on the session mode the edit either commits (recorded
-    /// with `origin: ai`) or is queued as a pending approval:
-    ///
-    /// - `suggest_only`: every AI edit is queued.
-    /// - `co_edit`: destructive edits are queued; everything else commits.
-    /// - `autonomous`: every valid AI edit commits and is attributable in the
-    ///   journal and event log.
-    pub fn apply_controlled(
-        &self,
-        tx: Transaction,
-        origin: Origin,
-    ) -> Result<ApplyOutcome, HostError> {
-        if origin == Origin::Human {
-            return Ok(ApplyOutcome::Committed {
-                commit: self.apply_impl(tx, Origin::Human, None, None)?,
-            });
-        }
-        if tx.base_revision.is_none() {
-            return Err(HostError::Session(
-                "AI edits must include base_revision".into(),
-            ));
-        }
-        if tx.actor.trim().is_empty() || tx.label.trim().is_empty() {
-            return Err(HostError::Session(
-                "transaction actor and label must not be empty".into(),
-            ));
-        }
-        let state = self.state()?;
-        // A retry of an already-committed transaction returns the recorded
-        // commit before policy is re-evaluated.
-        if let Some(replay) = replay_idempotent(&state, &tx)? {
-            return Ok(ApplyOutcome::Committed { commit: replay });
-        }
-        let proposal = state.engine.propose(&tx);
-        if !proposal.valid {
-            return Err(HostError::Session(format!(
-                "invalid transaction: {}",
-                proposal
-                    .error
-                    .unwrap_or_else(|| "transaction was rejected".into())
-            )));
-        }
-        let current = state.engine.revision();
-        let mode = control::read_mode(&self.dir)?;
-        let reason = match mode {
-            SessionMode::SuggestOnly => {
-                Some("suggest-only mode: every AI edit needs human approval".to_string())
-            }
-            SessionMode::CoEdit => control::destructive_reason(&tx.operations)
-                .map(|reason| format!("destructive edit needs approval: {reason}")),
-            SessionMode::Autonomous => None,
-        };
-        if let Some(reason) = reason {
-            let requested_by = tx.actor.clone();
-            let (approval, _created) = control::request_approval(
-                &self.dir,
-                ApprovalAction::Transaction { transaction: tx },
-                &requested_by,
-                current,
-                &reason,
-            )?;
-            return Ok(ApplyOutcome::PendingApproval { approval });
-        }
-        Ok(ApplyOutcome::Committed {
-            commit: self.apply_impl(tx, Origin::Ai, None, None)?,
-        })
-    }
-
-    /// Commit an AI transaction that a human approved. The journal entry keeps
-    /// `origin: ai` and records the approval id and approver.
-    pub fn apply_approved(
-        &self,
-        tx: Transaction,
-        approval_id: &str,
-        approved_by: &str,
-    ) -> Result<CommitResult, HostError> {
-        self.apply_impl(
-            tx,
-            Origin::Ai,
-            Some(approval_id.to_string()),
-            Some(approved_by.to_string()),
-        )
-    }
-
-    fn apply_impl(
-        &self,
-        tx: Transaction,
-        origin: Origin,
-        approval_id: Option<String>,
-        approved_by: Option<String>,
-    ) -> Result<CommitResult, HostError> {
-        let prompt_keys = control::prompt_metadata_keys(&tx.metadata);
-        if !prompt_keys.is_empty() && !control::read_prompt_logging(&self.dir)? {
-            return Err(HostError::Session(format!(
-                "prompt metadata ({}) is disabled for this session; enable it with session.policy {{\"prompt_logging\": true}}",
-                prompt_keys.join(", ")
-            )));
-        }
+    fn apply_impl(&self, tx: Transaction) -> Result<CommitResult, HostError> {
         let _lock = lock::lock_operation(&self.dir)?;
         let state = self.state()?;
         if let Some(replay) = replay_idempotent(&state, &tx)? {
@@ -631,9 +485,6 @@ impl Session {
             .map(str::trim)
             .map(str::to_string);
         entry.transaction_id = format!("tx-{seq:06}");
-        entry.origin = origin;
-        entry.approval_id = approval_id;
-        entry.approved_by = approved_by;
         let xml = materialize(&state.base_doc, engine.project())?;
         // Journal first: if we crash before the working file is rewritten, the
         // next open replays the journal and regenerates it.
@@ -651,42 +502,15 @@ impl Session {
 
     /// Undo the most recent undoable step, appending an `undo` entry.
     pub fn undo(&self, actor: &str) -> Result<CommitResult, HostError> {
-        self.step(EntryKind::Undo, actor, Origin::Human)
+        self.step(EntryKind::Undo, actor)
     }
 
     /// Redo the most recently undone step, appending a `redo` entry.
     pub fn redo(&self, actor: &str) -> Result<CommitResult, HostError> {
-        self.step(EntryKind::Redo, actor, Origin::Human)
+        self.step(EntryKind::Redo, actor)
     }
 
-    /// Undo through the control plane. AI callers cannot undo in `suggest_only`
-    /// mode; in the other modes undo/redo are attributed to the AI origin.
-    pub fn undo_controlled(&self, actor: &str, origin: Origin) -> Result<CommitResult, HostError> {
-        self.guard_ai_history(origin)?;
-        self.step(EntryKind::Undo, actor, origin)
-    }
-
-    pub fn redo_controlled(&self, actor: &str, origin: Origin) -> Result<CommitResult, HostError> {
-        self.guard_ai_history(origin)?;
-        self.step(EntryKind::Redo, actor, origin)
-    }
-
-    fn guard_ai_history(&self, origin: Origin) -> Result<(), HostError> {
-        if origin == Origin::Ai && control::read_mode(&self.dir)? == SessionMode::SuggestOnly {
-            return Err(HostError::Session(
-                "suggest-only mode: AI clients cannot undo/redo; propose edits for approval instead"
-                    .into(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn step(
-        &self,
-        kind: EntryKind,
-        actor: &str,
-        origin: Origin,
-    ) -> Result<CommitResult, HostError> {
+    fn step(&self, kind: EntryKind, actor: &str) -> Result<CommitResult, HostError> {
         let _lock = lock::lock_operation(&self.dir)?;
         let state = self.state()?;
         let mut engine = state.engine;
@@ -699,7 +523,6 @@ impl Session {
         };
         let mut entry = JournalEntry::from_applied(seq, kind, before, &applied, BTreeMap::new());
         entry.transaction_id = format!("tx-{seq:06}");
-        entry.origin = origin;
         let xml = materialize(&state.base_doc, engine.project())?;
         append_entry(&self.journal_path(), &entry)?;
         atomic_write(&self.working_path(), xml.as_bytes())?;
@@ -718,24 +541,6 @@ impl Session {
             redo_depth: engine.redo_stack().len(),
             duration_frames: project_duration(engine.project()).get(),
             idempotent_replay: false,
-        })
-    }
-
-    /// Save a rendered approval's commit metadata and mark it committed.
-    #[allow(clippy::too_many_arguments)]
-    pub fn complete_render_approval(
-        &self,
-        approval_id: &str,
-        approved_by: &str,
-        note: Option<&str>,
-        render: serde_json::Value,
-    ) -> Result<ApprovalOutcome, HostError> {
-        let approval =
-            control::complete_approval(&self.dir, approval_id, approved_by, note, None, None)?;
-        Ok(ApprovalOutcome {
-            approval,
-            commit: None,
-            render: Some(render),
         })
     }
 
@@ -855,7 +660,6 @@ impl Session {
                 actor: Some("autosave".into()),
                 label: Some("autosave".into()),
                 transaction_id: None,
-                approval_id: None,
                 data: json!({ "journal_entries": entries }),
             },
         );
@@ -1052,7 +856,6 @@ impl Session {
                     actor: Some("recovery".into()),
                     label: Some("recover".into()),
                     transaction_id: None,
-                    approval_id: None,
                     data: json!({
                         "torn_journal_bytes": torn_journal_bytes,
                         "working_rewritten": working_rewritten,
@@ -1158,7 +961,6 @@ impl Session {
                 actor: Some("snapshot".into()),
                 label: Some(format!("snapshot {name}")),
                 transaction_id: None,
-                approval_id: None,
                 data: json!({ "snapshot_id": id, "bytes": xml.len() as u64 }),
             },
         );
@@ -1412,14 +1214,11 @@ fn record_project_event(dir: &Path, entry: &JournalEntry, action: &str) {
         actor: Some(entry.actor.clone()),
         label: Some(entry.label.clone()),
         transaction_id: Some(entry.transaction_id.clone()),
-        approval_id: entry.approval_id.clone(),
         data: json!({
             "action": action,
             "kind": entry.kind,
             "seq": entry.seq,
             "base_revision": entry.base_revision,
-            "origin": entry.origin,
-            "approved_by": entry.approved_by,
         }),
     };
     if let Err(err) = events::append_event(dir, "project.changed", fields) {
@@ -1985,7 +1784,7 @@ mod tests {
         let (dir, session) = init_av("idem");
         let tx = Transaction::new(
             "split video at 100",
-            "agent",
+            "tester",
             vec![Operation::SplitClip {
                 track_id: "v1".into(),
                 clip_id: "c2-2".into(),
@@ -2028,7 +1827,7 @@ mod tests {
         // Blank keys are rejected rather than silently ignored.
         let blank = Transaction::new(
             "split video at 200",
-            "agent",
+            "tester",
             vec![Operation::SplitClip {
                 track_id: "v1".into(),
                 clip_id: "c2-2".into(),
@@ -2058,7 +1857,7 @@ mod tests {
         // keys (unique, apply-only).
         let second = Transaction::new(
             "split video at 200",
-            "agent",
+            "tester",
             vec![Operation::SplitClip {
                 track_id: "v1".into(),
                 clip_id: "c2-2".into(),

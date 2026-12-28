@@ -10,7 +10,7 @@ waits until Main is complete.
   crashes or lost work, with an interface that responds well enough to edit
   with. No Linux release, installer/auto-update, CI/soak/parity gates,
   bundling or optional enhancements.
-- **Future — everything else.** Editing depth and polish, style-copy/AI
+- **Future — everything else.** Editing depth and polish, style-copy
   enhancements, export/delivery extras, quality gates and release hardening,
   deferred product surface and still-image reverse-engineering work. Not
   worked on until Main is done.
@@ -35,7 +35,7 @@ before moving on.
   playback/audio latency; fix what is unusable and document the rest. (The
   formal 500-clip benchmark stays in Future.) (Done: `widevideo perf` CLI probe, async shell preview stills, playback chunks with prefetch, source viewer frames and visible-row library thumbnails with pending overlays and latest-wins cancellation. Measured on a private local test session; results and limits are summarized in `docs/STATUS.md`.)
 - [x] **M4 — Box select / multi-select and batch clip operations.** Editing
-  50+ clips one at a time is impractical. (Done: core `move_clips`, CLI/MCP,
+  50+ clips one at a time is impractical. (Done: core `move_clips`, CLI,
   shell multi-select/marquee/group drag and batch lift/extract/duplicate,
   smoke coverage.)
 - [x] **M5 — Track header drag-reorder.** Basic timeline control; tracks can
@@ -100,7 +100,6 @@ distributable or release-hardened, but are not required for it to be usable.
 - [ ] Keyframe editing on the timeline (the Inspector KeyframeGraph already
   exists)
 - [ ] Multiple animated parameters per effect
-- [ ] Approvals dock history filter
 - [ ] Non-blocking render dialog with progress from `events.list`
 - [ ] Intuitive user manual / in-app help
 - [ ] Thumbnail cache between requests
@@ -110,13 +109,12 @@ distributable or release-hardened, but are not required for it to be usable.
 - [ ] `project.guides` support in `sync_kdenlive`
 - [ ] Audio sample comparison in `compare`
 
-### B. Style-copy / AI enhancements (Slice 11 remainder)
+### B. Style-copy enhancements (Slice 11 remainder)
 
 - [ ] Beat/onset analysis + beat-aligned cutting
 - [ ] Rendered-frame colour palette
 - [ ] Speed-ramp fitting
 - [ ] LUT transfer
-- [ ] AI inspiration workflow + new MCP tools
 
 ### C. Export and delivery (Slice 12 remainder)
 

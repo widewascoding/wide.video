@@ -1,10 +1,8 @@
 # Headless smoke check for the Qt 6 shell.
 #
-# Creates a fresh session from av.kdenlive and seeds one pending AI approval (an
-# agent split queued in suggest_only mode), then runs `widevideo-shell --smoke`
-# with the offscreen platform. The scripted window approves that queued edit
-# and unwinds it, exercises the AI-mode selector, selects a video clip at frame
-# 100, splits it via the Rust host, undoes, drags the clip from V1 to V2 with
+# Creates a fresh session from av.kdenlive, then runs `widevideo-shell --smoke`
+# with the offscreen platform. The scripted window selects a video clip at
+# frame 100, splits it via the Rust host, undoes, drags the clip from V1 to V2 with
 # real mouse events, trims its right edge from 500 to 400 frames, undoes both
 # drags, checks zoom, drag snapping and a track header chip, sets and clears a
 # zone (also checked through the render dialog), inserts/overwrites from the
@@ -72,8 +70,7 @@ if ($LASTEXITCODE -ne 0) { throw "session init failed ($LASTEXITCODE)" }
 # Add a real, file-backed 5-frame clip to the bin so the shell can build an
 # editing proxy for it (the fixture's own source s2 is a generator). The clip
 # is copied into the session because the shell smoke later touches its mtime
-# to exercise proxy staleness. This happens before the approval is seeded so
-# the queued split's base revision stays current.
+# to exercise proxy staleness.
 $blueSource = Join-Path (Split-Path $Fixture -Parent) 'blue.mp4'
 if (-not (Test-Path $blueSource)) { throw "corpus clip missing: $blueSource" }
 # Keep the file name (blue.mp4): the EDL/FCPXML import smoke checks match a
@@ -82,12 +79,6 @@ $blue = Join-Path $session 'blue.mp4'
 Copy-Item -Path $blueSource -Destination $blue -Force
 & $Widevideo edit $session add-source --id s-blue --resource $blue --length 5 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "add-source failed ($LASTEXITCODE)" }
-# Seed one pending approval: in suggest_only mode an AI actor's split is queued
-# instead of committed, so the shell's Approvals dock has something to approve.
-& $Widevideo session mode $session --set suggest_only | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "session mode failed ($LASTEXITCODE)" }
-& $Widevideo edit $session --actor agent:demo split --track v1 --clip c2-2 --at 250 --new-id ai-right | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "seed AI edit failed ($LASTEXITCODE)" }
 
 # Write a 1 s 440 Hz mono 16-bit WAV into the session for the shell's media
 # import + waveform smoke step (8 kHz keeps the file small and decodes fast).
@@ -144,15 +135,6 @@ if ("$line" -notmatch 'marker_frame=100') { throw "marker not at the playhead: $
 if ("$line" -notmatch 'marker_category=Category 1') { throw "marker category not resolved: $line" }
 if ("$line" -notmatch 'markers_after_remove=0') { throw "marker was not removed: $line" }
 $required = @(
-    'pending_before_approve=1',
-    'approval_id=apr-',
-    'pending_after_approve=0',
-    'approved_v1_clips=2',
-    'ai_clip_present=1',
-    'v1_clips_after_approve_undo=1',
-    'mode_initial=suggest_only',
-    'mode_co_edit=co_edit',
-    'mode_suggest=suggest_only',
     'box_split_ok=1',
     'single_click_ok=1',
     'ctrl_add_ok=1',
@@ -456,9 +438,6 @@ $required = @(
     'clip_section_collapse_ok=1',
     'inspector_reopen_ok=1',
     'save_tooltip_ok=1',
-    'approval_highlight_ok=1',
-    'approval_jump_ok=1',
-    'approval_jump_once_ok=1',
     'queue_toast_ok=1',
     'title_render_ok=1',
     'queue_dup_ok=1',

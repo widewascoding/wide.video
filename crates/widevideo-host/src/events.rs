@@ -1,6 +1,6 @@
 //! Durable session event log.
 //!
-//! Every committed change and control-plane decision appends one JSON object
+//! Every committed change and session lifecycle step appends one JSON object
 //! to `<session>/events.jsonl`. Clients can tail it with `events.list` or hold
 //! an IPC subscription (`events.subscribe`) to receive live notifications.
 
@@ -29,8 +29,6 @@ pub struct EventRecord {
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transaction_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval_id: Option<String>,
     #[serde(default)]
     pub data: Value,
 }
@@ -41,7 +39,6 @@ pub struct EventFields {
     pub actor: Option<String>,
     pub label: Option<String>,
     pub transaction_id: Option<String>,
-    pub approval_id: Option<String>,
     pub data: Value,
 }
 
@@ -133,7 +130,6 @@ pub fn append_event(
         actor: fields.actor,
         label: fields.label,
         transaction_id: fields.transaction_id,
-        approval_id: fields.approval_id,
         data: fields.data,
     };
     let mut line = serde_json::to_string(&event)
@@ -208,7 +204,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(first.seq, 1);
-        let second = append_event(&dir, "approval.requested", EventFields::default()).unwrap();
+        let second = append_event(&dir, "session.saved", EventFields::default()).unwrap();
         assert_eq!(second.seq, 2);
         let third = append_event(&dir, "project.changed", EventFields::default()).unwrap();
         assert_eq!(third.seq, 3);
@@ -248,7 +244,6 @@ mod tests {
                 actor: None,
                 label: None,
                 transaction_id: None,
-                approval_id: None,
                 data: json!({}),
             };
             body.push_str(&serde_json::to_string(&event).unwrap());

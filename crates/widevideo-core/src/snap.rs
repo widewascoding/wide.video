@@ -1,6 +1,6 @@
 //! Core-owned snap points for timeline editing.
 //!
-//! The GUI shell, CLI and AI control plane all ask the core for the same
+//! The GUI shell, CLI and control plane all ask the core for the same
 //! candidate frames (clip edges, playhead, markers and zone), so snapping
 //! decisions do not drift between surfaces.
 

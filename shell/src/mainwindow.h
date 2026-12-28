@@ -362,8 +362,6 @@ private slots:
     void retryPlayback();
     void prevMarker();
     void nextMarker();
-    void approveSelected();
-    void rejectSelected();
     void onPlayheadChanged(int frame);
     /// Direct entry point (smoke/inspector flows): selects one clip and makes
     /// it the primary clip for the Inspector.
@@ -386,8 +384,6 @@ private slots:
     /// by committing one `reorder_track` transaction.
     void onTrackReorderRequested(const QString &trackId, int targetDisplayRow);
     void onActiveTrackChanged(const QString &trackId);
-    void onModeChanged(int index);
-    void onApprovalSelectionChanged();
     void onTimecodeEntered();
     void toggleTheme();
     void generateProxiesInteractive();
@@ -455,7 +451,6 @@ private:
     QString importMediaFile(const QString &filePath);
     void refreshEffects();
     void refreshHistory();
-    void refreshApprovals();
     void refreshQueueList();
     void updateQueueButtons();
     void stopPlayback();
@@ -631,7 +626,6 @@ private:
     bool applySetTrackMute(const QString &trackId, bool muted);
     void refreshMixer();
     QJsonObject renderWith(const QString &method, const QJsonObject &params);
-    void setSessionMode(const QString &mode);
     QJsonObject selectedEffect(QString *trackId, QString *clipId, int *index) const;
     QJsonObject findClip(const QString &trackId, const QString &clipId) const;
     QString uniqueClipId(const QString &base) const;
@@ -652,8 +646,6 @@ private:
     QString m_widevideoExe;
     QJsonObject m_status;
     QJsonObject m_recovery;
-    QJsonArray m_pendingApprovals;
-    QString m_approvalPreviewId;
     QJsonArray m_snapshots;
     /// Waveform peaks per source key (id|resource|length); empty = no audio.
     QHash<QString, QVector<double>> m_waveformCache;
@@ -819,7 +811,6 @@ private:
     QVector<QWidget *> m_mixerRowWidgets;
     QStringList m_mixerTrackIds;
     QListWidget *m_historyList = nullptr;
-    QListWidget *m_approvalsList = nullptr;
     QListWidget *m_snapshotsList = nullptr;
     QListWidget *m_backupsList = nullptr;
     QLabel *m_backupNotice = nullptr;
@@ -846,13 +837,11 @@ private:
     int m_proxyReady = 0;
     int m_proxyStale = 0;
     int m_proxyMissing = 0;
-    QComboBox *m_modeCombo = nullptr;
     QLineEdit *m_timecodeEdit = nullptr;
     QScrollBar *m_timelineScroll = nullptr;
     QLabel *m_lblRevision = nullptr;
     QLabel *m_lblHistory = nullptr;
     QLabel *m_lblDuration = nullptr;
-    QLabel *m_lblMode = nullptr;
     QLabel *m_lblSelection = nullptr;
     QLabel *m_lblSaveState = nullptr;
     QString m_lastSaveTime;
