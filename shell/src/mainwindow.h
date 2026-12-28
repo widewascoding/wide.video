@@ -690,7 +690,7 @@ private:
     QToolButton *m_btnViewerSource = nullptr;
     QToolButton *m_btnViewerProject = nullptr;
     QStackedWidget *m_viewerStack = nullptr;
-    QLabel *m_viewerZoomLabel = nullptr;
+    QToolButton *m_viewerZoomLabel = nullptr;
     QAction *m_actZoomFit = nullptr;
     QAction *m_actZoom100 = nullptr;
     QAction *m_actZoom200 = nullptr;

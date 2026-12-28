@@ -478,23 +478,19 @@ MainWindow::MainWindow(QWidget *parent)
     m_viewerProjectDoc->setObjectName(QStringLiteral("viewerDoc"));
     m_viewerProjectDoc->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     headerLayout->addWidget(m_viewerProjectDoc);
-    m_viewerZoomLabel = new QLabel(QStringLiteral("Fit"), headerBar);
+    // Zoom is the viewer's dropdown: its label shows the active viewer's zoom
+    // (Fit N%, 100%, 200%) and opens the view menu when clicked.
+    m_viewerZoomLabel = new QToolButton(headerBar);
     m_viewerZoomLabel->setObjectName(QStringLiteral("viewerZoom"));
-    m_viewerZoomLabel->setToolTip(QStringLiteral("Viewer zoom; change it from the View menu or drag a zoomed picture to pan"));
-    m_viewerZoomLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_viewerZoomLabel->setText(QStringLiteral("Fit"));
+    m_viewerZoomLabel->setToolTip(QStringLiteral("Viewer zoom; click to change zoom or toggle panels, or drag a zoomed picture to pan"));
+    m_viewerZoomLabel->setAccessibleName(QStringLiteral("Viewer zoom"));
+    m_viewerZoomLabel->setAccessibleDescription(
+        QStringLiteral("Change viewer zoom or show and hide the Library, Inspector and Timeline"));
+    m_viewerZoomLabel->setPopupMode(QToolButton::InstantPopup);
+    m_viewerZoomLabel->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    m_viewerZoomLabel->setCursor(Qt::PointingHandCursor);
     headerLayout->addWidget(m_viewerZoomLabel);
-    // The reference viewer header ends with a "View" menu affordance.
-    auto *viewMenuButton = new QToolButton(headerBar);
-    viewMenuButton->setObjectName(QStringLiteral("viewerViewMenu"));
-    viewMenuButton->setText(QStringLiteral("View"));
-    viewMenuButton->setToolTip(QStringLiteral("Show or hide the Library, Inspector and Timeline"));
-    viewMenuButton->setAccessibleName(QStringLiteral("View"));
-    viewMenuButton->setAccessibleDescription(
-        QStringLiteral("Show or hide the Library, Inspector and Timeline"));
-    viewMenuButton->setPopupMode(QToolButton::InstantPopup);
-    viewMenuButton->setToolButtonStyle(Qt::ToolButtonTextOnly);
-    viewMenuButton->setCursor(Qt::PointingHandCursor);
-    headerLayout->addWidget(viewMenuButton);
     panelLayout->addWidget(headerBar);
 
     m_viewerStack = new QStackedWidget(panel);
@@ -1705,13 +1701,9 @@ MainWindow::MainWindow(QWidget *parent)
     inspectorDock->setTitleBarWidget(inspectorTitle);
     inspectorDock->setFeatures(QDockWidget::NoDockWidgetFeatures);
     addDockWidget(Qt::RightDockWidgetArea, inspectorDock);
-    // Viewer header View menu: panel visibility toggles, like the reference.
-    if (auto *viewMenuButton = findChild<QToolButton *>(QStringLiteral("viewerViewMenu"))) {
-        auto *viewMenu = new QMenu(viewMenuButton);
-        viewMenu->addAction(binDock->toggleViewAction());
-        viewMenu->addAction(inspectorDock->toggleViewAction());
-        viewMenu->addAction(timelineDock->toggleViewAction());
-        viewMenu->addSeparator();
+    // Viewer zoom dropdown menu: zoom levels, then panel visibility toggles.
+    if (m_viewerZoomLabel) {
+        auto *viewMenu = new QMenu(m_viewerZoomLabel);
         m_actZoomFit = viewMenu->addAction(QStringLiteral("Zoom to Fit"));
         m_actZoomFit->setCheckable(true);
         m_actZoomFit->setShortcut(QKeySequence(QStringLiteral("Alt+0")));
@@ -1725,13 +1717,17 @@ MainWindow::MainWindow(QWidget *parent)
         m_actZoom200->setShortcut(QKeySequence(QStringLiteral("Alt+2")));
         m_actZoom200->setToolTip(QStringLiteral("Show the frame at double size; drag to pan (Alt+2)"));
         viewMenu->addSeparator();
+        viewMenu->addAction(binDock->toggleViewAction());
+        viewMenu->addAction(inspectorDock->toggleViewAction());
+        viewMenu->addAction(timelineDock->toggleViewAction());
+        viewMenu->addSeparator();
         m_actSafeArea = viewMenu->addAction(QStringLiteral("Safe Areas"));
         m_actSafeArea->setCheckable(true);
         m_actSafeArea->setToolTip(QStringLiteral("Overlay action and title safe area guides on the viewer"));
         m_actCenterCross = viewMenu->addAction(QStringLiteral("Center Cross"));
         m_actCenterCross->setCheckable(true);
         m_actCenterCross->setToolTip(QStringLiteral("Overlay a centre cross on the viewer"));
-        viewMenuButton->setMenu(viewMenu);
+        m_viewerZoomLabel->setMenu(viewMenu);
         connect(m_actZoomFit, &QAction::triggered, this, [this] { setViewerZoom(0); });
         connect(m_actZoom100, &QAction::triggered, this, [this] { setViewerZoom(1); });
         connect(m_actZoom200, &QAction::triggered, this, [this] { setViewerZoom(2); });
@@ -15503,8 +15499,8 @@ void MainWindow::runSmoke(const QString &screenshotPath) {
         && timelineBar != nullptr
         && timelineRightBar != nullptr
         && dedupeOk
-        && findChild<QToolButton *>(QStringLiteral("viewerViewMenu")) != nullptr
-        && findChild<QToolButton *>(QStringLiteral("viewerViewMenu"))->menu() != nullptr
+        && findChild<QToolButton *>(QStringLiteral("viewerZoom")) != nullptr
+        && findChild<QToolButton *>(QStringLiteral("viewerZoom"))->menu() != nullptr
         && timelineDockWidget && timelineDockWidget->titleBarWidget() != nullptr
         && timelineDockWidget->titleBarWidget()->height() == 0
         && findChild<QCheckBox *>(QStringLiteral("launcherSkip")) == nullptr;

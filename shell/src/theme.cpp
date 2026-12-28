@@ -208,11 +208,11 @@ QToolBar#timelineToolbar QToolButton:checked, QToolBar#timelineToolbarRight QToo
 QToolBar#timelineToolbar::separator, QToolBar#timelineToolbarRight::separator {
     width: 1px; background: %LINE%; margin: 5px 4px;
 }
-QToolButton#viewerViewMenu {
-    color: %DIM%; background: transparent; border: none; font-size: 11px;
+QToolButton#viewerZoom {
+    color: %TEXT%; background: transparent; border: none; font-size: 12px;
     padding: 5px 6px 5px 8px; margin-right: 4px;
 }
-QToolButton#viewerViewMenu:hover { color: %TEXT%; background: %HOVER%; border-radius: 5px; }
+QToolButton#viewerZoom:hover { background: %HOVER%; border-radius: 5px; }
 QMenuBar::item { font-size: 11px; }
 
 /* ---- Status bar ---- */
