@@ -1,7 +1,7 @@
 # wide.video — product direction
 
-Recorded 2026-12-19 from the owner's answers in [QUESTIONNAIRE.txt](../QUESTIONNAIRE.txt)
-(commit baseline: slice 6, `6e12c24`).
+Recorded 2026-12-19 from the owner's questionnaire answers (kept private, not
+published; commit baseline: slice 6, `6e12c24`).
 
 Status: **confirmed by the owner 2026-12-19** (all section 9 items resolved).
 This replaces the Kdenlive-parity-first framing in [PLAN.md](PLAN.md) as the
@@ -249,4 +249,4 @@ report, consumer-ready release.
 - README/PLAN/STATUS still describe the Kdenlive-parity-first plan; update them
   after the [CONFIRM] items are settled (a slice-7 kickoff step).
 - Local planning notes and handoff files are not part of the public repository.
-- `QUESTIONNAIRE.txt` stays at the repo root with the raw answers.
+- The raw questionnaire answers are kept private outside the public repository.
