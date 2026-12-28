@@ -252,7 +252,7 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "widevideo-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "serde",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "widevideo-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "widevideo-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "roxmltree",
  "serde",
@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "widevideo-project"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "roxmltree",
  "serde",

@@ -16,7 +16,7 @@ int main(int argc, char *argv[]) {
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("wide.video Shell"));
     QApplication::setOrganizationName(QStringLiteral("wide.video"));
-    QApplication::setApplicationVersion(QStringLiteral("0.1.0"));
+    QApplication::setApplicationVersion(QStringLiteral("0.2.0"));
     QApplication::setWindowIcon(QIcon(QStringLiteral(":/app.png")));
     ModalScrim::install(app);
 

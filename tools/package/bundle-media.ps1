@@ -9,7 +9,7 @@
 #   powershell -ExecutionPolicy Bypass -File tools\package\bundle-media.ps1
 #       -SourceRoot 'C:\Program Files\Kdenlive'
 #       -FfmpegRoot 'artifacts\downloads\ffmpeg-n8.1-win64-gpl-shared'
-#       -Destination 'artifacts\package\widevideo-0.1.0-windows-x64\media'
+#       -Destination 'artifacts\package\widevideo-0.2.0-windows-x64\media'
 
 param(
     [Parameter(Mandatory = $true)][string]$SourceRoot,

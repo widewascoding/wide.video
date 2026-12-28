@@ -1,1 +1,1 @@
-cead62ad200f7062abdc264224e0d677cbced30efb7c74dcf88bc04cca96517f  widevideo-0.1.0-windows-x64.zip
+6b53a5dc4ed7272a01d614bd1e7eb18ed6dc97b26a775cec75d991852ed0a4b5  widevideo-0.2.0-windows-x64.zip

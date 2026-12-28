@@ -1643,3 +1643,25 @@ still 1, and new tokens `new_dialog_custom=1` and `prepare_ntsc=1`; the
 size, rate and 8:5 display aspect. The screenshot was inspected and shows
 the white New Project label and icon on the blue button. The full editor
 smoke (`tools/shell/smoke.ps1`) was not rerun after this final edit.
+
+## Release 0.2.0 (2026-12-28)
+
+Version 0.2.0 bumps the Cargo workspace, CMake project version, Qt shell and
+launcher version labels and the README download links. Changes since v0.1.0:
+white ink on accent-blue buttons and custom resolution/FPS controls in the
+New Project and Settings dialogs, plus removal of all AI integration (AI
+modes, approvals, actor-origin classification, prompt logging, provenance
+filtering, the MCP adapter and the AI mode/Approvals shell UI). Scoped IPC
+tokens, the event log, JSON-RPC/CLI editing, the render queue and
+deterministic style analysis/templates remain.
+
+Verification: `cargo test --workspace` passed 283 tests (56 core, 41 project,
+152 host, 34 CLI integration). `tools/shell/build.ps1` and
+`tools/shell/smoke.ps1` passed (`SMOKE_OK`, `LAUNCHER_OK`).
+`tools/package/package.ps1` built `widevideo-0.2.0-windows-x64.zip` (660
+files, 380,647,830 bytes staged, 153,581,095 bytes zipped, SHA-256
+`6b53a5dc4ed7272a01d614bd1e7eb18ed6dc97b26a775cec75d991852ed0a4b5`) and
+verified the staged `widevideo 0.2.0` / `wide.video Shell 0.2.0` binaries,
+bundled melt/FFmpeg and a melt smoke render. The full packaged smoke passed on
+rerun with `SMOKE_OK`/`LAUNCHER_OK` (the first run hit the known
+timing-sensitive `loop_zone_ok` flake).

@@ -1371,7 +1371,7 @@ void LauncherWindow::buildUi() {
     auto *footer = new QHBoxLayout();
     footer->setContentsMargins(0, 0, 0, 0);
     footer->addStretch(1);
-    auto *version = new QLabel(QStringLiteral("wide.video 0.1.0"), content);
+    auto *version = new QLabel(QStringLiteral("wide.video 0.2.0"), content);
     version->setObjectName(QStringLiteral("launcherMeta"));
     footer->addWidget(version, 0);
     contentLayout->addLayout(footer);
@@ -1912,7 +1912,7 @@ void LauncherWindow::runSmoke(const QString &screenshotPath) {
         }
     }
     const bool launcherCopyOk = metaLabels.size() == 1
-        && metaLabels.first()->text() == QStringLiteral("wide.video 0.1.0")
+        && metaLabels.first()->text() == QStringLiteral("wide.video 0.2.0")
         && !staleLauncherCopy;
 
     const QList<QFrame *> rows = findChildren<QFrame *>(QStringLiteral("launcherRow"));

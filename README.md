@@ -6,7 +6,7 @@ shell. The full plan is in
 
 **Download (Windows x64):** the ready-to-run portable package is attached to the
 [latest GitHub Release](https://github.com/widewascoding/wide.video/releases/latest)
-(`widevideo-0.1.0-windows-x64.zip`, ~154 MB; checksum in `dist/SHA256SUMS.txt`).
+(`widevideo-0.2.0-windows-x64.zip`, ~154 MB; checksum in `dist/SHA256SUMS.txt`).
 
 **Product direction (2026-12-19):** see [docs/DIRECTION.md](docs/DIRECTION.md) —
 an all-in-one, Final Cut Pro-inspired editor (replacing DaVinci Resolve and
@@ -388,7 +388,7 @@ the leftover lock file is reported as `stale` and the next writer takes over.
 
 ### Packaging (Windows, portable)
 
-A prebuilt portable bundle is built to `dist/widevideo-0.1.0-windows-x64.zip`
+A prebuilt portable bundle is built to `dist/widevideo-0.2.0-windows-x64.zip`
 (checksum in `dist/SHA256SUMS.txt`) and published as an asset on the
 [latest GitHub Release](https://github.com/widewascoding/wide.video/releases/latest).
 The archive is roughly 150 MB because it bundles the MLT/FFmpeg media runtime,
