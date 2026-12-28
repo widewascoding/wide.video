@@ -39,23 +39,26 @@ const QColor kZoomColor(0x54, 0xc1, 0x00);
 
 } // namespace
 
-WindowTitleBar::WindowTitleBar(QMenuBar *menuBar, QWidget *parent)
+WindowTitleBar::WindowTitleBar(QMenuBar *menuBar, QWidget *parent, bool fixedWindow)
     : QWidget(parent)
-    , m_menuBar(menuBar) {
+    , m_menuBar(menuBar)
+    , m_fixedWindow(fixedWindow) {
     setObjectName(QStringLiteral("windowTitleBar"));
     setMouseTracking(true);
     setFixedHeight(kTitleBarHeight);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     setAccessibleName(QStringLiteral("Window title bar"));
-    setAccessibleDescription(QStringLiteral(
-        "Traffic-light window controls: close, minimize and zoom. Drag the bar to move the window."));
+    setAccessibleDescription(m_fixedWindow
+        ? QStringLiteral("Fixed window controls: close and minimize. The window always fills the display.")
+        : QStringLiteral("Traffic-light window controls: close, minimize and zoom. Drag the bar to move the window."));
 
+    const int count = lightCount();
     const QString objectNames[3] = {
         QStringLiteral("titleBarClose"),
         QStringLiteral("titleBarMinimize"),
         QStringLiteral("titleBarZoom"),
     };
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < count; ++i) {
         auto *button = new QToolButton(this);
         button->setObjectName(objectNames[i]);
         button->setProperty("titleBarLight", true);
@@ -66,8 +69,12 @@ WindowTitleBar::WindowTitleBar(QMenuBar *menuBar, QWidget *parent)
         connect(button, &QToolButton::clicked, this, [this, i] { activateButton(i); });
         m_lightButtons[i] = button;
     }
-    setTabOrder(m_lightButtons[0], m_lightButtons[1]);
-    setTabOrder(m_lightButtons[1], m_lightButtons[2]);
+    if (count > 1) {
+        setTabOrder(m_lightButtons[0], m_lightButtons[1]);
+    }
+    if (count > 2) {
+        setTabOrder(m_lightButtons[1], m_lightButtons[2]);
+    }
 
     if (m_menuBar) {
         m_menuBar->setParent(this);
@@ -76,11 +83,13 @@ WindowTitleBar::WindowTitleBar(QMenuBar *menuBar, QWidget *parent)
     }
 
     m_layout = new QHBoxLayout(this);
-    m_layout->setContentsMargins(82, 4, 8, 4);
+    // The left margin clears the traffic-light strip: three lights end at
+    // x=74 (margin 82), two lights end at x=54 (margin 62).
+    m_layout->setContentsMargins(count > 2 ? 82 : 62, 4, 8, 4);
     m_layout->setSpacing(6);
     if (m_menuBar) {
         m_layout->addWidget(m_menuBar, 0, Qt::AlignVCenter);
-        setTabOrder(m_lightButtons[2], m_menuBar);
+        setTabOrder(m_lightButtons[count - 1], m_menuBar);
     }
     m_layout->addStretch(1);
     layoutLightButtons();
@@ -147,7 +156,7 @@ QPointF WindowTitleBar::lightCenter(int index) const {
 }
 
 int WindowTitleBar::buttonAt(const QPointF &pos) const {
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < lightCount(); ++i) {
         const QPointF delta = pos - lightCenter(i);
         if (delta.x() * delta.x() + delta.y() * delta.y() <= kLightHitRadius * kLightHitRadius) {
             return i;
@@ -162,7 +171,8 @@ QRectF WindowTitleBar::buttonRect(int index) const {
 }
 
 bool WindowTitleBar::trafficAreaContains(const QPointF &pos) const {
-    return pos.x() >= 2.0 && pos.x() <= 74.0 && pos.y() >= 0.0 && pos.y() <= height();
+    const qreal lastCenter = kLightFirstX + (lightCount() - 1) * kLightSpacing;
+    return pos.x() >= 2.0 && pos.x() <= lastCenter + 16.0 && pos.y() >= 0.0 && pos.y() <= height();
 }
 
 void WindowTitleBar::updateHover(const QPointF &pos) {
@@ -185,7 +195,9 @@ void WindowTitleBar::activateButton(int index) {
         minimizeWindow();
         break;
     case 2:
-        toggleZoom();
+        if (!m_fixedWindow) {
+            toggleZoom();
+        }
         break;
     default:
         break;
@@ -224,6 +236,9 @@ QString WindowTitleBar::tooltipForButton(int index) const {
     case 1:
         return QStringLiteral("Minimize window");
     case 2: {
+        if (m_fixedWindow) {
+            return QString();
+        }
         const QWidget *w = window();
         return (w && (w->isMaximized() || w->isFullScreen()))
             ? QStringLiteral("Restore window")
@@ -241,6 +256,9 @@ QString WindowTitleBar::accessibleDescriptionForButton(int index) const {
     case 1:
         return QStringLiteral("Minimize this window");
     case 2: {
+        if (m_fixedWindow) {
+            return QString();
+        }
         const QWidget *w = window();
         return (w && (w->isMaximized() || w->isFullScreen()))
             ? QStringLiteral("Restore this window to its previous size")
@@ -271,7 +289,7 @@ void WindowTitleBar::syncLightAccessibility() {
         QStringLiteral("Minimize window"),
         zoomed ? QStringLiteral("Restore window") : QStringLiteral("Zoom window"),
     };
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < lightCount(); ++i) {
         QToolButton *button = m_lightButtons[i];
         if (!button) {
             continue;
@@ -325,10 +343,12 @@ void WindowTitleBar::paintEvent(QPaintEvent *event) {
     }
 
     // Traffic lights: close (red), minimize (yellow), zoom/restore (green).
+    // The fixed editor window stops after minimize; dialogs keep the green
+    // zoom/restore light because they stay resizable.
     const QColor fills[3] = {kCloseColor, kMinimizeColor, kZoomColor};
     const QWidget *topLevel = window();
     const bool zoomed = topLevel && (topLevel->isMaximized() || topLevel->isFullScreen());
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < lightCount(); ++i) {
         const QPointF center = lightCenter(i);
         QColor fill = fills[i];
         if (m_pressedButton == i) {
@@ -344,7 +364,7 @@ void WindowTitleBar::paintEvent(QPaintEvent *event) {
         painter.drawEllipse(center, kLightRadius, kLightRadius);
 
         // Keyboard focus ring for the transparent QToolButton layered over
-        // this light. Drawn around the light so all three share one shape.
+        // this light. Drawn around the light so every light shares one shape.
         if (m_lightButtons[i] && m_lightButtons[i]->hasFocus()) {
             painter.setPen(QPen(c.accent, 2.0));
             painter.setBrush(Qt::NoBrush);
@@ -396,6 +416,11 @@ void WindowTitleBar::mousePressEvent(QMouseEvent *event) {
         if (button >= 0) {
             m_pressedButton = button;
             update();
+            event->accept();
+            return;
+        }
+        if (m_fixedWindow) {
+            // The fixed editor window fills the display and never moves.
             event->accept();
             return;
         }
@@ -458,6 +483,10 @@ void WindowTitleBar::mouseReleaseEvent(QMouseEvent *event) {
 }
 
 void WindowTitleBar::mouseDoubleClickEvent(QMouseEvent *event) {
+    if (m_fixedWindow) {
+        QWidget::mouseDoubleClickEvent(event);
+        return;
+    }
     if (event->button() == Qt::LeftButton && buttonAt(event->position()) < 0) {
         m_dragCandidate = false;
         m_manualMoving = false;

@@ -179,13 +179,17 @@ text, size and colour picker); titles show as their own Library kind.
     on `127.0.0.1` with a token handshake and `server.json` discovery;
 - Qt 6 shell (`widevideo-shell`, C++/Widgets in `shell/`): Shell 2.0
   FCP-inspired layout with a neutral graphite dark theme and a light theme
-  (View > Dark Theme / Ctrl+Shift+T), a frameless custom title bar with
-  close/minimize/zoom traffic lights, inline menus and an icon-only tool bar
-  (`shell/src/titlebar.{h,cpp}`), a thumbnail Library with kind
+  (View > Dark Theme / Ctrl+Shift+T), a frameless fixed windowed-fullscreen
+  editor with a custom title bar offering close/minimize traffic lights only
+  (the editor window cannot be resized, restored or moved; dialogs and the
+  launcher keep resizable three-light title bars), inline menus and an
+  icon-only tool bar (`shell/src/titlebar.{h,cpp}`), a thumbnail Library with kind
   filter, search and source viewer, Project viewer, and a tabbed Inspector
   (Effects, History, Snapshots + archived backups). The Library
   supports Import... (probe + bin source), insert/overwrite-at-playhead, and
-  audio waveform peaks on audio clips; viewers show stills rendered through
+  audio waveform peaks on audio clips; importing a video whose resolution or
+  frame rate differs from the project profile offers Switch / Cancel to adopt
+  the clip's profile as an undoable profile change; viewers show stills rendered through
   the host (`preview.frame` -> in-process MLT with a `melt` fallback). The
   zoomable/scrollable custom-painted
   timeline has playhead, clip selection, snapping to core snap points,

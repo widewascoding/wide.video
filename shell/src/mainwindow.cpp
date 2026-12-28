@@ -85,10 +85,6 @@
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
-#ifdef Q_OS_WIN
-#include <qt_windows.h>
-#endif
-
 namespace {
 
 void sendMouse(QWidget *widget, QEvent::Type type, const QPoint &pos,
@@ -274,12 +270,6 @@ bool needsRecoveryDialog(const QJsonObject &recovery) {
     return false;
 }
 
-// Largest size up to `desired` that still fits inside `available`.
-QSize fittedWindowSize(const QSize &desired, const QSize &available) {
-    return QSize(qMin(desired.width(), qMax(1, available.width())),
-                 qMin(desired.height(), qMax(1, available.height())));
-}
-
 // Single-line label for project, clip and profile names. It asks the layout
 // for the width of its full text so the whole value shows when there is room,
 // but its minimum width stays small so a long name never raises the window's
@@ -404,15 +394,19 @@ MainWindow::MainWindow(QWidget *parent)
         });
     }
     setWindowTitle(QStringLiteral("wide.video"));
+    // Initial design size for headless smoke; fitToScreen() locks a live
+    // window to the full display before it is shown.
     resize(1440, 900);
-    // Frameless window with a custom title bar: traffic-light controls plus
-    // the inline menu bar and icon toolbar share one compact top strip.
+    // Frameless, fixed window with a custom title bar: close/minimize lights
+    // plus the inline menu bar and icon toolbar share one compact top strip.
+    // The editor always stays windowed fullscreen and cannot be resized.
     setWindowFlag(Qt::FramelessWindowHint, true);
+    setWindowFlag(Qt::WindowMaximizeButtonHint, false);
     // Dropping a .kdenlive project anywhere on the editor opens it.
     setAcceptDrops(true);
     m_recentCommands = QSettings().value(QStringLiteral("commands/recent")).toStringList();
     m_menuBar = new QMenuBar(this);
-    m_titleBar = new WindowTitleBar(m_menuBar, this);
+    m_titleBar = new WindowTitleBar(m_menuBar, this, true);
     setMenuWidget(m_titleBar);
     m_useProxies = QSettings().value(QStringLiteral("playback/proxies"), true).toBool();
 
@@ -2737,13 +2731,15 @@ MainWindow::MainWindow(QWidget *parent)
 
 void MainWindow::fitToScreen() {
     if (m_smokeMode) {
+        // Headless smoke keeps the 1440x900 design size but locks it the same
+        // way a live window locks to its display.
+        setFixedSize(1440, 900);
         return;
     }
-    // A saved layout wins over the display defaults so the user's window size,
-    // dock arrangement and Inspector tab come back on the next launch.
+    // The saved dock layout and Inspector tab still come back on the next
+    // launch; the window frame itself always fills the display.
     if (restoreWindowLayout()) {
         m_layoutRestored = true;
-        return;
     }
     QScreen *screen = QGuiApplication::screenAt(QCursor::pos());
     if (!screen) {
@@ -2752,24 +2748,23 @@ void MainWindow::fitToScreen() {
     if (!screen) {
         return;
     }
-    const QRect available = screen->availableGeometry();
-    if (!available.isValid()) {
+    applyWindowedFullscreen(screen->geometry());
+    connect(screen, &QScreen::geometryChanged, this, [this](const QRect &geometry) {
+        applyWindowedFullscreen(geometry);
+    });
+}
+
+void MainWindow::applyWindowedFullscreen(const QRect &screenGeometry) {
+    if (m_smokeMode || !screenGeometry.isValid()) {
         return;
     }
-    const QSize desired(1440, 900);
-    const QSize target = fittedWindowSize(desired, available.size());
-    resize(target);
-    if (target == desired) {
-        move(available.topLeft() + QPoint((available.width() - target.width()) / 2,
-                                          (available.height() - target.height()) / 2));
-        return;
+    // Lock the frameless window to the whole display: no resize frame, no
+    // remembered size, and no way back to a smaller or restored window.
+    setFixedSize(screenGeometry.size());
+    move(screenGeometry.topLeft());
+    if (!isMinimized()) {
+        showFullScreen();
     }
-    // The design size does not fit this display (a 1280x720 panel, or a
-    // high-DPI screen whose logical work area is smaller). Fill the available
-    // work area maximized so the window matches the display; the fitted size
-    // stays as the restore geometry.
-    move(available.topLeft());
-    setWindowState(windowState() | Qt::WindowMaximized);
 }
 
 QString MainWindow::sessionDisplayName() const {
@@ -4059,6 +4054,21 @@ bool MainWindow::autosaveNow() {
     return written;
 }
 
+void MainWindow::changeEvent(QEvent *event) {
+    QMainWindow::changeEvent(event);
+    if (event->type() == QEvent::WindowStateChange && !m_smokeMode && !m_closing
+        && isVisible() && !isMinimized() && !isFullScreen()) {
+        // Windowed fullscreen is the only frame state the shell allows; if
+        // the platform tries to restore the window, take the display back.
+        // Deferred so the state change finishes before fullscreen is applied.
+        QTimer::singleShot(0, this, [this] {
+            if (!m_closing && isVisible() && !isMinimized() && !isFullScreen()) {
+                showFullScreen();
+            }
+        });
+    }
+}
+
 void MainWindow::showEvent(QShowEvent *event) {
     QMainWindow::showEvent(event);
     // The title bar and its traffic lights are built before the editor body
@@ -4095,6 +4105,7 @@ void MainWindow::closeEvent(QCloseEvent *event) {
             return;
         }
     }
+    m_closing = true;
     if (isPlaying()) {
         stopPlayback();
     }
@@ -4212,6 +4223,7 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
                         statusBar()->showMessage(message, 6000);
                         announce(message);
                     }
+                    flushClipProfilePrompt();
                 });
                 return true;
             }
@@ -4303,6 +4315,7 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
                         statusBar()->showMessage(message, 6000);
                         announce(message);
                     }
+                    flushClipProfilePrompt();
                 });
                 return true;
             }
@@ -4396,51 +4409,6 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
         }
     }
     return QMainWindow::eventFilter(watched, event);
-}
-
-bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr *result) {
-#ifdef Q_OS_WIN
-    // A frameless Qt window has no native resize frame, so answer
-    // WM_NCHITTEST for the outer few pixels with the matching HT* code. This
-    // keeps edge/corner resizing (and the native resize cursor) on Windows
-    // while the title bar itself stays an ordinary client-area widget.
-    if (eventType == "windows_generic_MSG" || eventType == "windows_dispatcher_MSG") {
-        MSG *msg = static_cast<MSG *>(message);
-        if (msg && msg->message == WM_NCHITTEST && !isMaximized() && !isFullScreen()) {
-            const int x = static_cast<short>(LOWORD(msg->lParam));
-            const int y = static_cast<short>(HIWORD(msg->lParam));
-            const QPoint local = mapFromGlobal(QPoint(x, y));
-            if (local.x() >= 0 && local.y() >= 0 && local.x() < width() && local.y() < height()) {
-                const int border = 6;
-                const bool left = local.x() < border;
-                const bool right = local.x() >= width() - border;
-                const bool top = local.y() < border;
-                const bool bottom = local.y() >= height() - border;
-                if (top || bottom || left || right) {
-                    if (top && left) {
-                        *result = HTTOPLEFT;
-                    } else if (top && right) {
-                        *result = HTTOPRIGHT;
-                    } else if (bottom && left) {
-                        *result = HTBOTTOMLEFT;
-                    } else if (bottom && right) {
-                        *result = HTBOTTOMRIGHT;
-                    } else if (left) {
-                        *result = HTLEFT;
-                    } else if (right) {
-                        *result = HTRIGHT;
-                    } else if (top) {
-                        *result = HTTOP;
-                    } else {
-                        *result = HTBOTTOM;
-                    }
-                    return true;
-                }
-            }
-        }
-    }
-#endif
-    return QMainWindow::nativeEvent(eventType, message, result);
 }
 
 bool MainWindow::openProject(const QString &projectFile, QString *error) {
@@ -5255,6 +5223,182 @@ void MainWindow::chooseMedia() {
         statusBar()->showMessage(message, 5000);
         announce(message);
     }
+    flushClipProfilePrompt();
+}
+
+namespace {
+int profileGcd(int a, int b) {
+    a = qAbs(a);
+    b = qAbs(b);
+    while (b != 0) {
+        const int t = a % b;
+        a = b;
+        b = t;
+    }
+    return a == 0 ? 1 : a;
+}
+
+QString profileFpsText(const QJsonObject &rate) {
+    const int num = rate.value(QStringLiteral("num")).toInt();
+    const int den = qMax(1, rate.value(QStringLiteral("den")).toInt(1));
+    if (num <= 0) {
+        return QStringLiteral("?");
+    }
+    if (num % den == 0) {
+        return QString::number(num / den);
+    }
+    QString text = QString::number(static_cast<double>(num) / static_cast<double>(den), 'f', 2);
+    while (text.endsWith(QLatin1Char('0'))) {
+        text.chop(1);
+    }
+    if (text.endsWith(QLatin1Char('.'))) {
+        text.chop(1);
+    }
+    return text;
+}
+} // namespace
+
+QString MainWindow::profileDisplayLabel(const QJsonObject &profile) {
+    const int width = profile.value(QStringLiteral("width")).toInt();
+    const int height = profile.value(QStringLiteral("height")).toInt();
+    QString base;
+    if (width == 3840 && height == 2160) {
+        base = QStringLiteral("UHD 4K");
+    } else if (width == 1920 && height == 1080) {
+        base = QStringLiteral("HD 1080p");
+    } else if (width == 1280 && height == 720) {
+        base = QStringLiteral("HD 720p");
+    } else if (width == 1080 && height == 1920) {
+        base = QStringLiteral("Vertical 1080p");
+    } else if (width == 854 && height == 480) {
+        base = QStringLiteral("SD 480p");
+    } else if (width == 640 && height == 480) {
+        base = QStringLiteral("SD 480p");
+    } else if (width == 640 && height == 360) {
+        base = QStringLiteral("SD 360p");
+    } else {
+        base = QStringLiteral("%1x%2").arg(width).arg(height);
+    }
+    const QJsonObject rate = profile.value(QStringLiteral("frame_rate")).toObject();
+    return QStringLiteral("%1 %2 fps").arg(base, profileFpsText(rate));
+}
+
+QJsonObject MainWindow::clipProfileFromProbe(const QJsonObject &probe) const {
+    const QJsonObject video = probe.value(QStringLiteral("video")).toObject();
+    const int width = video.value(QStringLiteral("width")).toInt(0);
+    const int height = video.value(QStringLiteral("height")).toInt(0);
+    if (width <= 0 || height <= 0) {
+        return QJsonObject();
+    }
+    const QString rateText = video.value(QStringLiteral("avg_frame_rate")).toString();
+    const QStringList parts = rateText.split(QLatin1Char('/'));
+    int num = 0;
+    int den = 0;
+    if (parts.size() == 2) {
+        num = parts.at(0).trimmed().toInt();
+        den = parts.at(1).trimmed().toInt();
+    }
+    if (num <= 0 || den <= 0) {
+        return QJsonObject();
+    }
+    const int rateGcd = profileGcd(num, den);
+    num /= rateGcd;
+    den /= rateGcd;
+    const int aspectGcd = profileGcd(width, height);
+    QJsonObject profile = m_status.value(QStringLiteral("profile")).toObject();
+    profile.insert(QStringLiteral("width"), width);
+    profile.insert(QStringLiteral("height"), height);
+    profile.insert(QStringLiteral("frame_rate"),
+                   QJsonObject{{QStringLiteral("num"), num}, {QStringLiteral("den"), den}});
+    if (!profile.contains(QStringLiteral("progressive"))) {
+        profile.insert(QStringLiteral("progressive"), true);
+    }
+    profile.insert(QStringLiteral("sample_aspect_num"), 1);
+    profile.insert(QStringLiteral("sample_aspect_den"), 1);
+    profile.insert(QStringLiteral("display_aspect_num"), width / aspectGcd);
+    profile.insert(QStringLiteral("display_aspect_den"), height / aspectGcd);
+    if (!profile.contains(QStringLiteral("colorspace"))) {
+        profile.insert(QStringLiteral("colorspace"), 709);
+    }
+    profile.insert(QStringLiteral("description"),
+                   QStringLiteral("%1x%2 @ %3/%4 fps").arg(width).arg(height).arg(num).arg(den));
+    return profile;
+}
+
+int MainWindow::offerClipProfileSwitch(const QJsonObject &probe, const QString &fileName) {
+    const QJsonObject clipProfile = clipProfileFromProbe(probe);
+    const QJsonObject projectProfile = m_status.value(QStringLiteral("profile")).toObject();
+    if (clipProfile.isEmpty() || projectProfile.isEmpty()) {
+        return 0;
+    }
+    const QJsonObject clipRate = clipProfile.value(QStringLiteral("frame_rate")).toObject();
+    const QJsonObject projectRate = projectProfile.value(QStringLiteral("frame_rate")).toObject();
+    const qint64 clipNum = clipRate.value(QStringLiteral("num")).toInt();
+    const qint64 clipDen = qMax(1, clipRate.value(QStringLiteral("den")).toInt(1));
+    const qint64 projectNum = projectRate.value(QStringLiteral("num")).toInt();
+    const qint64 projectDen = qMax(1, projectRate.value(QStringLiteral("den")).toInt(1));
+    const bool differs =
+        clipProfile.value(QStringLiteral("width")).toInt()
+            != projectProfile.value(QStringLiteral("width")).toInt()
+        || clipProfile.value(QStringLiteral("height")).toInt()
+            != projectProfile.value(QStringLiteral("height")).toInt()
+        || clipNum * projectDen != projectNum * clipDen;
+    if (!differs) {
+        return 0;
+    }
+    if (m_clipProfilePromptPolicy == 2 || (m_smokeMode && m_clipProfilePromptPolicy == 0)) {
+        return 2;
+    }
+    if (m_clipProfilePromptPolicy != 1) {
+        const QString label = profileDisplayLabel(clipProfile);
+        const QString detail = QStringLiteral("%1x%2, %3fps")
+                                   .arg(clipProfile.value(QStringLiteral("width")).toInt())
+                                   .arg(clipProfile.value(QStringLiteral("height")).toInt())
+                                   .arg(profileFpsText(clipRate));
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Question);
+        box.setWindowTitle(QStringLiteral("Project Profile"));
+        box.setText(QStringLiteral("Switch to clip (%1) profile %2 (%3)?")
+                        .arg(fileName, label, detail));
+        QPushButton *switchButton =
+            box.addButton(QStringLiteral("Switch"), QMessageBox::AcceptRole);
+        QPushButton *cancelButton =
+            box.addButton(QStringLiteral("Cancel"), QMessageBox::RejectRole);
+        box.setDefaultButton(switchButton);
+        box.setEscapeButton(cancelButton);
+        box.exec();
+        if (box.clickedButton() != switchButton) {
+            return 2;
+        }
+    }
+    QString error;
+    if (!applyProjectProfile(clipProfile, &error)) {
+        if (!m_smokeMode) {
+            QMessageBox::warning(this, QStringLiteral("Project Profile"), error);
+        }
+        return 2;
+    }
+    const QString message =
+        QStringLiteral("Switched project profile to %1").arg(profileDisplayLabel(clipProfile));
+    statusBar()->showMessage(message, 5000);
+    announce(message);
+    return 1;
+}
+
+void MainWindow::flushClipProfilePrompt() {
+    if (m_pendingClipProfiles.isEmpty()) {
+        return;
+    }
+    const QVector<PendingClipProfile> pending = m_pendingClipProfiles;
+    m_pendingClipProfiles.clear();
+    if (m_readOnly) {
+        return;
+    }
+    for (const PendingClipProfile &item : pending) {
+        if (offerClipProfileSwitch(item.probe, item.fileName) != 0) {
+            break;
+        }
+    }
 }
 
 QString MainWindow::importMediaFile(const QString &filePath) {
@@ -5304,6 +5448,9 @@ QString MainWindow::importMediaFile(const QString &filePath) {
         statusBar()->showMessage(message, 8000);
         announce(message);
         return QString();
+    }
+    if (!clipProfileFromProbe(info).isEmpty()) {
+        m_pendingClipProfiles.append(PendingClipProfile{caption, info});
     }
     return id;
 }
@@ -6043,6 +6190,7 @@ void MainWindow::onTimelineFilesDropped(const QStringList &paths, int frame, con
         statusBar()->showMessage(message, 5000);
         announce(message);
     }
+    flushClipProfilePrompt();
 }
 
 QJsonObject MainWindow::findClip(const QString &trackId, const QString &clipId) const {
@@ -12518,12 +12666,16 @@ void MainWindow::runSmoke(const QString &screenshotPath) {
     // buttons layered over the painted circles, the timeline has an accessible
     // name and state description, and the keyboard clip moves are Edit menu
     // actions with their own shortcuts.
-    const QToolButton *titleLights[3] = {
+    // The editor shell is fixed in windowed fullscreen: only close and
+    // minimize traffic lights exist (no zoom/restore button) and the window
+    // cannot be resized.
+    const QToolButton *titleLights[2] = {
         m_titleBar ? m_titleBar->findChild<QToolButton *>(QStringLiteral("titleBarClose")) : nullptr,
         m_titleBar ? m_titleBar->findChild<QToolButton *>(QStringLiteral("titleBarMinimize")) : nullptr,
-        m_titleBar ? m_titleBar->findChild<QToolButton *>(QStringLiteral("titleBarZoom")) : nullptr,
     };
-    bool titleLightsOk = m_titleBar != nullptr;
+    const QToolButton *titleBarZoom =
+        m_titleBar ? m_titleBar->findChild<QToolButton *>(QStringLiteral("titleBarZoom")) : nullptr;
+    bool titleLightsOk = m_titleBar != nullptr && titleBarZoom == nullptr;
     for (const QToolButton *light : titleLights) {
         titleLightsOk = titleLightsOk && light
             && light->focusPolicy() == Qt::TabFocus
@@ -12532,6 +12684,11 @@ void MainWindow::runSmoke(const QString &screenshotPath) {
             && !light->accessibleName().isEmpty()
             && !light->accessibleDescription().isEmpty();
     }
+    const bool windowLockedOk = m_titleBar && m_titleBar->isFixedWindow()
+        && m_titleBar->lightCount() == 2 && titleBarZoom == nullptr
+        && minimumSize() == maximumSize() && size() == minimumSize()
+        && windowFlags().testFlag(Qt::FramelessWindowHint)
+        && !windowFlags().testFlag(Qt::WindowMaximizeButtonHint);
     const bool timelineA11yOk = m_timeline
         && m_timeline->accessibleName() == QStringLiteral("Timeline")
         && m_timeline->accessibleDescription().contains(QStringLiteral("clips"))
@@ -12625,6 +12782,63 @@ void MainWindow::runSmoke(const QString &screenshotPath) {
             == originalFpsNum
         && revertedProfile.value(QStringLiteral("frame_rate")).toObject().value(QStringLiteral("den")).toInt()
             == originalFpsDen;
+    // Clip-profile mismatch prompt: a 720p30 probe differs from the restored
+    // project profile and offers a switch; Cancel keeps the profile, Switch
+    // applies the clip profile as one undoable edit.
+    const QJsonObject mismatchedProbe{
+        {QStringLiteral("video"), QJsonObject{
+            {QStringLiteral("width"), 1280},
+            {QStringLiteral("height"), 720},
+            {QStringLiteral("avg_frame_rate"), QStringLiteral("30/1")},
+        }},
+    };
+    const QJsonObject matchingProbe{
+        {QStringLiteral("video"), QJsonObject{
+            {QStringLiteral("width"), originalProfile.value(QStringLiteral("width")).toInt()},
+            {QStringLiteral("height"), originalProfile.value(QStringLiteral("height")).toInt()},
+            {QStringLiteral("avg_frame_rate"),
+             QStringLiteral("%1/%2").arg(originalFpsNum).arg(originalFpsDen)},
+        }},
+    };
+    const QString clipProfileLabelText =
+        profileDisplayLabel(clipProfileFromProbe(mismatchedProbe));
+    setClipProfilePromptPolicy(2);
+    const bool clipPromptMatching =
+        offerClipProfileSwitch(matchingProbe, QStringLiteral("match.mp4")) == 0;
+    const bool clipPromptCancelled =
+        offerClipProfileSwitch(mismatchedProbe, QStringLiteral("urban legend 1030.mp4")) == 2
+        && m_status.value(QStringLiteral("profile")).toObject().value(QStringLiteral("width")).toInt()
+            == originalProfile.value(QStringLiteral("width")).toInt()
+        && m_status.value(QStringLiteral("profile")).toObject().value(QStringLiteral("height")).toInt()
+            == originalProfile.value(QStringLiteral("height")).toInt();
+    setClipProfilePromptPolicy(1);
+    const bool clipPromptSwitched =
+        offerClipProfileSwitch(mismatchedProbe, QStringLiteral("urban legend 1030.mp4")) == 1;
+    const QJsonObject clipAppliedProfile = m_status.value(QStringLiteral("profile")).toObject();
+    const bool clipProfileApplied =
+        clipAppliedProfile.value(QStringLiteral("width")).toInt() == 1280
+        && clipAppliedProfile.value(QStringLiteral("height")).toInt() == 720
+        && clipAppliedProfile.value(QStringLiteral("frame_rate")).toObject()
+                .value(QStringLiteral("num")).toInt() == 30
+        && clipAppliedProfile.value(QStringLiteral("frame_rate")).toObject()
+                .value(QStringLiteral("den")).toInt() == 1
+        && clipAppliedProfile.value(QStringLiteral("display_aspect_num")).toInt() == 16
+        && clipAppliedProfile.value(QStringLiteral("display_aspect_den")).toInt() == 9;
+    undo();
+    const QJsonObject clipRestoredProfile = m_status.value(QStringLiteral("profile")).toObject();
+    const bool clipPromptRestored =
+        clipRestoredProfile.value(QStringLiteral("width")).toInt()
+            == originalProfile.value(QStringLiteral("width")).toInt()
+        && clipRestoredProfile.value(QStringLiteral("height")).toInt()
+            == originalProfile.value(QStringLiteral("height")).toInt()
+        && clipRestoredProfile.value(QStringLiteral("frame_rate")).toObject()
+                .value(QStringLiteral("num")).toInt() == originalFpsNum
+        && clipRestoredProfile.value(QStringLiteral("frame_rate")).toObject()
+                .value(QStringLiteral("den")).toInt() == originalFpsDen;
+    setClipProfilePromptPolicy(0);
+    const bool clipProfilePromptOk = clipPromptMatching && clipPromptCancelled
+        && clipPromptSwitched && clipProfileApplied && clipPromptRestored
+        && clipProfileLabelText == QStringLiteral("HD 720p 30 fps");
     m_playhead = 0;
     m_timeline->setPlayhead(0);
     updateStatusBar();
@@ -17157,16 +17371,7 @@ void MainWindow::runSmoke(const QString &screenshotPath) {
         << (QApplication::font().family() == Theme::uiFontFamily()
                 && QApplication::font().pixelSize() == 13 ? 1 : 0)
         << " min_hint=" << minimumSizeHint().width() << "x" << minimumSizeHint().height()
-        << " fit_small=" << fittedWindowSize(QSize(1440, 900), QSize(1280, 672)).width() << "x"
-        << fittedWindowSize(QSize(1440, 900), QSize(1280, 672)).height()
-        << " fit_large=" << fittedWindowSize(QSize(1440, 900), QSize(2560, 1400)).width() << "x"
-        << fittedWindowSize(QSize(1440, 900), QSize(2560, 1400)).height()
-        << " window_fit="
-        << (fittedWindowSize(QSize(1440, 900), QSize(1280, 672)) == QSize(1280, 672)
-                && fittedWindowSize(QSize(1440, 900), QSize(2560, 1400)) == QSize(1440, 900)
-                && fittedWindowSize(QSize(1440, 900), QSize(1024, 600)) == QSize(1024, 600)
-                && minimumSizeHint().width() <= 1280 && minimumSizeHint().height() <= 672
-            ? 1 : 0)
+        << " window_locked=" << (windowLockedOk ? 1 : 0)
         << " tc_valid=" << (tcValid ? 1 : 0)
         << " tc_frame=" << tcFrame
         << " tc_bare=" << (tcBare ? 1 : 0)
@@ -17186,6 +17391,8 @@ void MainWindow::runSmoke(const QString &screenshotPath) {
         << " profile_aspect=" << appliedAspectNum << ":" << appliedAspectDen
         << " profile_rev=" << profileRev
         << " profile_undone=" << (profileUndone ? 1 : 0)
+        << " clip_profile_prompt_ok=" << (clipProfilePromptOk ? 1 : 0)
+        << " clip_profile_label=" << QString(clipProfileLabelText).replace(QLatin1Char(' '), QLatin1Char('_'))
         << " marker_drag_frame=" << markerDragFrame
         << " marker_drag_rev=" << markerDragRevision
         << " marker_drag_undone_frame=" << markerDragUndoneFrame

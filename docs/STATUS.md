@@ -1665,3 +1665,60 @@ verified the staged `widevideo 0.2.0` / `wide.video Shell 0.2.0` binaries,
 bundled melt/FFmpeg and a melt smoke render. The full packaged smoke passed on
 rerun with `SMOKE_OK`/`LAUNCHER_OK` (the first run hit the known
 timing-sensitive `loop_zone_ok` flake).
+
+## Fixed windowed-fullscreen editor window (2026-12-28)
+
+The editor shell no longer has a restore/zoom control and can no longer be
+resized. `WindowTitleBar` gained a fixed-window mode used by `MainWindow`:
+it creates only the close and minimize traffic lights (`titleBarClose`,
+`titleBarMinimize`; no `titleBarZoom`), shrinks the traffic-light strip
+margin to match, and ignores title-bar drag and double-click zoom. Dialogs
+and the launcher keep their three-light, resizable title bars.
+
+`MainWindow::fitToScreen()` now locks the frameless window to the full
+geometry of the display it opens on and enters full-screen state, reapplying
+it on display geometry changes and on any attempt to leave full screen. The
+old `fittedWindowSize` helper (design-size fitting and centred/maximized
+startup) and the `WM_NCHITTEST` resize borders in `MainWindow::nativeEvent`
+are removed, so the window always stays windowed fullscreen. Saved dock
+layout and Inspector tab are still restored; the saved window geometry is
+ignored in favour of the display geometry. The smoke test now checks
+`window_locked=1` (fixed min/max size, two traffic lights, no zoom button,
+frameless without maximize hint) instead of the removed `window_fit`,
+`fit_small` and `fit_large` readouts.
+
+## Clip-profile mismatch prompt (2026-12-28)
+
+Importing a video whose resolution or frame rate differs from the open
+project's profile now offers to switch the project to the clip's profile.
+`MainWindow::clipProfileFromProbe()` builds a core profile from the
+`media.probe` video stream (`width`, `height` and rational
+`avg_frame_rate`, reduced; square pixels, reduced display aspect, the
+project's scan and colourspace; description `WxH @ num/den fps`).
+`offerClipProfileSwitch()` compares it with the project profile (rational
+cross-multiplication for the frame rate) and shows a prompt with the clip
+name, a label such as `HD 720p 30 fps` and a `WxH, Nfps` detail, with
+**Switch** and **Cancel** buttons. Switch commits the same typed and
+undoable `set_profile` edit as Project Settings through
+`applyProjectProfile()`; Cancel keeps the current profile. The prompt can be
+dismissed and nothing changes for matching clips.
+
+Imports queue their probe result when a video stream is present and the
+batch callers (picker import, both Library drop paths and timeline file
+drops) call `flushClipProfilePrompt()` once, so a multi-file drop asks at
+most once and the first mismatched clip wins. In smoke mode the modal dialog
+is skipped: `setClipProfilePromptPolicy()` forces Switch or Cancel, and the
+smoke test checks a matching probe (no prompt), Cancel (profile unchanged)
+and Switch (1280x720 30/1, aspect 16:9, label `HD 720p 30 fps`) followed by
+undo restoring the original profile, printing `clip_profile_prompt_ok=1`
+and `clip_profile_label=HD_720p_30_fps`. The live modal dialog over the
+fixed fullscreen editor was not exercised in a GUI session.
+
+Verification: `tools/shell/build.ps1` exited 0 and relinked
+`widevideo-shell.exe`. With `QT_QPA_PLATFORM=offscreen`,
+`tools/shell/smoke.ps1 -Widevideo target\debug\widevideo.exe` exited 0 with
+`SMOKE_OK` and `LAUNCHER_OK`, including `window_locked=1`,
+`title_lights_ok=1`, `clip_profile_prompt_ok=1`,
+`clip_profile_label=HD_720p_30_fps`, `new_dialog_custom=1` and
+`prepare_ntsc=1`. The workspace Rust tests were not rerun because only shell
+C++/Qt sources and docs changed.

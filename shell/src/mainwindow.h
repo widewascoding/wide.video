@@ -55,10 +55,10 @@ public:
     void setWidevideoPath(const QString &path) { m_widevideoExe = path; }
     /// Headless `--smoke` mode: recovery and other prompts never block.
     void setSmokeMode(bool smoke) { m_smokeMode = smoke; }
-    /// Fit the editor to the display it opens on. Keeps the 1440x900 design
-    /// size when it fits and centres the window; on smaller or scaled displays
-    /// it fills the available work area maximized so the window matches the
-    /// screen instead of overflowing it. No-op in headless smoke mode.
+    /// Lock the editor into windowed fullscreen on the display it opens on:
+    /// the frameless window fills the whole screen, cannot be resized or
+    /// restored, and keeps its saved dock layout and Inspector tab. Headless
+    /// smoke mode keeps the 1440x900 design size with the same fixed frame.
     void fitToScreen();
     bool openSession(const QString &sessionDir, QString *error);
     bool openProject(const QString &projectFile, QString *error);
@@ -93,6 +93,19 @@ public:
     /// session window (empty when recovery archived nothing).
     QString lastRecoveredArchive() const { return m_recoveredArchive; }
     bool applyProjectProfile(const QJsonObject &profile, QString *error);
+    /// Build the core profile described by a `media.probe` result (video
+    /// resolution and average frame rate); empty when there is no usable video.
+    QJsonObject clipProfileFromProbe(const QJsonObject &probe) const;
+    /// Display label for a profile, e.g. "HD 720p 30 fps".
+    static QString profileDisplayLabel(const QJsonObject &profile);
+    /// Compare `probe` with the open project's profile and, when the video's
+    /// resolution or frame rate differs, ask whether to switch the project to
+    /// the clip's profile. Returns 1 when switched, 2 when cancelled, 0 when
+    /// no switch was offered. Smoke mode skips the dialog and uses the policy.
+    int offerClipProfileSwitch(const QJsonObject &probe, const QString &fileName);
+    /// How a mismatch prompt is answered without a dialog: 0 = ask,
+    /// 1 = switch, 2 = cancel.
+    void setClipProfilePromptPolicy(int policy) { m_clipProfilePromptPolicy = policy; }
 
     // Slice 8 host-facing helpers (also driven by the headless smoke test).
     /// Build (or reuse) an editing proxy for one bin source; returns the
@@ -227,6 +240,8 @@ public:
     QJsonObject libraryProbe(const QString &sourceId);
 
     // Shell QoL (also driven by the headless smoke test).
+    /// Fill the given display with the fixed frameless editor window.
+    void applyWindowedFullscreen(const QRect &screenGeometry);
     /// Persist window geometry, dock layout and the active Inspector tab.
     void saveWindowLayout();
     /// Restore the saved layout; false when nothing was saved yet.
@@ -286,8 +301,8 @@ signals:
 protected:
     void closeEvent(QCloseEvent *event) override;
     void showEvent(QShowEvent *event) override;
+    void changeEvent(QEvent *event) override;
     bool eventFilter(QObject *watched, QEvent *event) override;
-    bool nativeEvent(const QByteArray &eventType, void *message, qintptr *result) override;
     void dragEnterEvent(QDragEnterEvent *event) override;
     void dropEvent(QDropEvent *event) override;
 
@@ -447,8 +462,17 @@ private:
     void refreshSnapshots();
     void refreshBackups();
     /// Probe `filePath`, import it into the bin via `add_source` and return the
-    /// new source id (empty string on failure).
+    /// new source id (empty string on failure). A video whose resolution or
+    /// frame rate differs from the project profile is queued for a Switch prompt.
     QString importMediaFile(const QString &filePath);
+    struct PendingClipProfile {
+        QString fileName;
+        QJsonObject probe;
+    };
+    /// Ask once about the queued mismatched clips (first mismatch wins).
+    void flushClipProfilePrompt();
+    QVector<PendingClipProfile> m_pendingClipProfiles;
+    int m_clipProfilePromptPolicy = 0;
     void refreshEffects();
     void refreshHistory();
     void refreshQueueList();
@@ -864,6 +888,7 @@ private:
     QStringList m_recentCommands;
     QString m_timecodeBeforeEdit;
     bool m_layoutRestored = false;
+    bool m_closing = false;
     QAction *m_actFocusLibrary = nullptr;
     QAction *m_actFocusViewer = nullptr;
     QAction *m_actFocusTimeline = nullptr;
