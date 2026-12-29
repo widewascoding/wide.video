@@ -8,65 +8,6 @@ shell. The full plan is in
 [latest GitHub Release](https://github.com/widewascoding/wide.video/releases/latest)
 (`widevideo-0.2.0-windows-x64.zip`, ~154 MB; checksum in `dist/SHA256SUMS.txt`).
 
-**Product direction (2026-12-19):** see [docs/DIRECTION.md](docs/DIRECTION.md) —
-an all-in-one, Final Cut Pro-inspired editor (replacing DaVinci Resolve and
-After Effects) for cinematic short-form content; Kdenlive round-trip/render
-compatibility is now a secondary (P2) format concern, not the product lens.
-
-**Status:** M1 "The Cut" is usable from the CLI, local IPC and a first Qt 6
-desktop shell slice (bin, project monitor, timeline). The first M2 slice adds
-timeline markers and guide categories across the model, bridge, CLI and
-shell. Step 1 of the next build adds timeline editing semantics (lift, ripple
-extract/trim, insert/overwrite, duplicate, track reorder/state, typed timeline
-transitions and core-owned snap points). Slice 2 adds user effects with
-keyframes, and slice 3 adds the control plane: scoped tokens, a durable event
-log, predicted proposal diffs, draft renders and contact sheets. Slice 4 expands the Qt shell into a
-daily driver: zoom/scroll and snapping timeline, track M/H/L controls, lift/
-extract/duplicate/insert/overwrite, marker and effect dialogs, history dock,
-stepped playback and a render dialog.
-Slice 5 adds media services: bin source add/remove operations, FFprobe/FFmpeg
-media helpers (probe, waveform peaks, silence, scene cuts, thumbnails), RPC tools, CLI commands, and bin import with audio waveforms in the shell.
-Slice 6 adds durability and packaging: an OS-backed per-session write lock,
-torn-journal tail recovery, rotating save backups, idempotent autosave
-snapshots (also run by the shell and on window close), `session recover`,
-log rotation for events, a bulk-edit performance guard and a portable Windows
-ZIP package with a SHA-256 manifest. Slice 7 is the first Shell 2.0 pass: an
-FCP-inspired dark/light visual system and layout (thumbnail Library, Source and
-Project viewers, tabbed Inspector with Effects/History/Snapshots, and
-a bottom transport/timecode strip), an open-time recovery prompt summarising
-`session.recovery` (Recover / Open Read-Only / Cancel), named snapshots with
-restore-as-copy, marker drag-to-move along the ruler, a Project Settings dialog
-backed by the new typed `set_profile` op, timecode entry, and a command palette
-with rebindable keyboard shortcuts. Slice 8 adds proxies and real playback:
-FFmpeg editing proxies under `<session>/proxies/` (with an index and a
-proxy-first `preview.frame`/`preview.playback` path that swaps resources only
-in a throw-away copy, never in the model, journal or exports), a real-time
-preview player in the shell (short proxy-first preview clips played through
-`ffplay`, falling back to stepped playback when no player is installed), a
-persistent per-session render queue with worker process (`widevideo queue`), and
-built-in export presets plus PNG image-sequence export. The slice 8 follow-up
-adds a transport-strip audio meter fed from the rendered preview clip's stereo
-peak/RMS levels, and Source viewer In/Out marks (`I` / `O` / `Shift+I` plus a
-`<` / `>` frame stepper) that bound what Insert/Overwrite places on the
-timeline. Queued render jobs are revision-pinned: enqueueing records the
-project revision, writes an immutable `.kdenlive` snapshot
-(`render-snapshot-*.kdenlive`) and pins the fully planned request and project
-profile on the job, and the worker renders that snapshot from the pinned
-plan/profile, so later timeline or profile edits never change an
-already-queued export; legacy, snapshot-less or unpinned queue records are
-refused explicitly instead of rendering a newer revision or re-planning
-against live state.
-
-Slice 9 starts with native title clips: `kdenlivetitle` producers with an empty
-`resource` and the title document embedded in `xmldata` (the representation
-Kdenlive itself writes and the installed MLT 7.43.0 renders). Titles are typed
-in the model (`Source.title`: text, font size in pixels, foreground colour),
-added at the playhead and edited through `AddSource`/`AddClip` and
-`UpdateTitle` operations, undoable/redoable, refused on locked tracks, and
-survive save/reopen (Unicode included) through the bridge. The shell adds
-Edit > Add Title at Playhead (`Ctrl+T`) and Edit > Edit Title (dialog with
-text, size and colour picker); titles show as their own Library kind.
-
 ## What works right now
 
 - `widevideo-core`: frame-accurate time types, project/track/clip/effect model, typed
@@ -173,7 +114,7 @@ text, size and colour picker); titles show as their own Library kind.
   - `rpc <session> <method>` — call the JSON-RPC dispatcher in-process;
   - `serve <session>` / `ipc-call <session> <method>` — local JSON-RPC 2.0 server
     on `127.0.0.1` with a token handshake and `server.json` discovery;
-- Qt 6 shell (`widevideo-shell`, C++/Widgets in `shell/`): Shell 2.0
+- Qt 6 shell (`wide.video.exe`, C++/Widgets in `shell/`): Shell 2.0
   FCP-inspired layout with a neutral graphite dark theme and a light theme
   (View > Dark Theme / Ctrl+Shift+T), a frameless fixed windowed-fullscreen
   editor with a custom title bar offering close/minimize traffic lights only
@@ -397,13 +338,13 @@ is git-ignored and belongs on the release rather than in a commit. To rebuild it
 from source:
 
 ```powershell
-.\tools\shell\build.ps1                # once: builds/deploys the Qt shell into build\shell
+.\tools\shell\build.ps1                # once: builds/deploys wide.video.exe in the project root
 .\tools\package\fetch-ffmpeg.ps1        # once: downloads the GPL shared FFmpeg 8.1 build
 .\tools\package\package.ps1             # builds release widevideo.exe, stages, hashes and zips
 ```
 
 `tools\package\package.ps1` builds `target\release\widevideo.exe`, then stages
-`widevideo.exe`, `widevideo-shell.exe`, the windeployqt Qt 6 runtime (DLLs plus
+`widevideo.exe`, `wide.video.exe`, the windeployqt Qt 6 runtime (DLLs plus
 `platforms`, `styles`, `imageformats`, `iconengines`, `generic`, `tls`,
 `networkinformation`), the bundled media runtime under `media\`, `README.md`,
 `LICENSE`, `THIRD-PARTY-NOTICES.txt`, `MANIFEST.json` and `SHA256SUMS.txt` into
@@ -418,7 +359,7 @@ tiny melt render from the staged folder, runs each staged wide.video binary
 with `--version`, and writes `artifacts\package\widevideo-<version>-windows-x64.zip`
 (copy it to `dist\` and record its SHA-256 in `dist\SHA256SUMS.txt`).
 There is no installer or code signing yet; extract the ZIP and run
-`widevideo-shell.exe --project <file.kdenlive>` (it finds the sibling
+`wide.video.exe --project <file.kdenlive>` (it finds the sibling
 `widevideo.exe` and the bundled `media\bin` tools; `WIDEVIDEO_MELT`,
 `WIDEVIDEO_FFMPEG`, `WIDEVIDEO_FFPROBE` and `WIDEVIDEO_FFPLAY` still override
 them; `WIDEVIDEO_NATIVE_MLT=0` forces `melt` subprocess rendering for stills).
@@ -432,18 +373,18 @@ header of `tools/shell/build.ps1` for the exact commands). Build and run:
 ```powershell
 .\tools\shell\build.ps1
 .\tools\shell\smoke.ps1          # headless smoke test + screenshot
-build\shell\widevideo-shell.exe --project tests\corpus\kdenlive-dataset\av.kdenlive
-build\shell\widevideo-shell.exe --session-dir artifacts\sessions\demo
+.\wide.video.exe --project tests\corpus\kdenlive-dataset\av.kdenlive
+.\wide.video.exe --session-dir artifacts\sessions\demo
 ```
 
 `--session-dir` is used instead of `--session` because Qt reserves `-session`
 for its own session-management option. The shell needs `widevideo.exe` (`--widevideo`,
 `WIDEVIDEO_EXE`, a nearby `target\debug\widevideo.exe`, or `PATH`); it starts
 `widevideo serve <session>` as a child process and talks JSON-RPC to it.
-`tools\shell\build.ps1` also mirrors `widevideo-shell.exe` and its deployed Qt
-runtime (DLLs and plugin folders) to the repository root, so
-`.\widevideo-shell.exe` launches the editor directly from the root folder after a
-deploy build.
+`tools\shell\build.ps1` builds and deploys `wide.video.exe` and its Qt runtime
+(DLLs and plugin folders) directly into the repository root, so
+`.\wide.video.exe` launches the editor from the root folder after a deploy
+build.
 
 Shell workflow at a glance: drag clips between same-kind tracks and drag clip
 edges to trim (`Esc` cancels a drag); Ctrl+wheel zooms the timeline around the
@@ -488,7 +429,7 @@ crates/widevideo-core/       model, time, operations, transactions, undo
 crates/widevideo-project/    .kdenlive XML DOM, inspection, round-trip, model <-> XML bridge
 crates/widevideo-host/       edit sessions/journal, render orchestration, JSON-RPC, IPC
 crates/widevideo-cli/        `widevideo` binary
-shell/                  Qt 6 desktop shell (`widevideo-shell`)
+shell/                  Qt 6 desktop shell (`wide.video.exe`)
 tools/oracle/           melt baseline + edit-then-render oracle harnesses
 tools/shell/            Qt shell build + headless smoke scripts
 tools/package/          portable Windows package (release binary + Qt shell + bundled media runtime + manifest)
