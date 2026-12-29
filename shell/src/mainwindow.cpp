@@ -4397,7 +4397,7 @@ void MainWindow::refreshAll(bool reloadPreview) {
         reply = m_session.rpc().call(QStringLiteral("project.inspect"));
     }
     if (!reply.ok) {
-        QTextStream(stderr) << "widevideo-shell: inspect failed: " << reply.error << "\n";
+        QTextStream(stderr) << "wide.video: inspect failed: " << reply.error << "\n";
         m_preview->showMessage(QStringLiteral("Inspect failed: %1").arg(reply.error));
         statusBar()->showMessage(QStringLiteral("Inspect failed: %1").arg(reply.error), 8000);
         return;

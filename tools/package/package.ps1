@@ -1,11 +1,11 @@
 # Build a portable Windows package of wide.video: release `widevideo.exe`, the
-# deployed Qt 6 shell (`widevideo-shell.exe` + windeployqt DLLs/plugins), the
+# deployed Qt 6 shell (`wide.video.exe` + windeployqt DLLs/plugins), the
 # bundled MLT/FFmpeg media runtime under `media\`, a README, a SHA-256 manifest
 # and a ZIP.
 #
 # Prerequisites: run this from a checkout where `tools\shell\build.ps1` has
-# already built the shell (it produces `build\shell\widevideo-shell.exe` with its
-# Qt runtime) and the Rust toolchain is on PATH. The media runtime needs an
+# already built the editor (it produces `wide.video.exe` at the repository root
+# with its Qt runtime) and the Rust toolchain is on PATH. The media runtime needs an
 # installed Kdenlive (source for MLT) and the GPL FFmpeg shared build fetched by
 # `tools\package\fetch-ffmpeg.ps1`. The edge WebView2 / d3d compiler
 # redistributables are not required: the shell only uses Qt Widgets.
@@ -26,7 +26,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
-$shellDir = Join-Path $root 'build\shell'
+$shellDir = $root
 
 if (-not $MediaSource) {
     if ($env:KDENLIVE_DIR) { $MediaSource = $env:KDENLIVE_DIR } else { $MediaSource = 'C:\Program Files\Kdenlive' }
@@ -69,7 +69,7 @@ $releaseExe = Join-Path $root 'target\release\widevideo.exe'
 if (-not (Test-Path $releaseExe)) {
     throw "release widevideo.exe not found at $releaseExe (run without -SkipBuild?)"
 }
-$shellExe = Join-Path $shellDir 'widevideo-shell.exe'
+$shellExe = Join-Path $shellDir 'wide.video.exe'
 if (-not (Test-Path $shellExe)) {
     throw "shell not built at $shellExe; run tools\shell\build.ps1 first"
 }
@@ -79,7 +79,7 @@ if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
 New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 
 Copy-Item $releaseExe (Join-Path $stageDir 'widevideo.exe') -Force
-Copy-Item $shellExe (Join-Path $stageDir 'widevideo-shell.exe') -Force
+Copy-Item $shellExe (Join-Path $stageDir 'wide.video.exe') -Force
 Copy-Item (Join-Path $root 'README.md') (Join-Path $stageDir 'README.md') -Force
 Copy-Item (Join-Path $root 'LICENSE') (Join-Path $stageDir 'LICENSE') -Force
 Copy-Item (Join-Path $PSScriptRoot 'THIRD-PARTY-NOTICES.txt') (Join-Path $stageDir 'THIRD-PARTY-NOTICES.txt') -Force
@@ -113,7 +113,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $stageDir 'media\bin\melt.exe'))) {
 
 $required = @(
     'widevideo.exe',
-    'widevideo-shell.exe',
+    'wide.video.exe',
     'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.txt',
     'Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Network.dll', 'Qt6Svg.dll', 'Qt6Widgets.dll',
     'platforms\qwindows.dll',
@@ -139,7 +139,7 @@ if ("$wideVersion" -notmatch [regex]::Escape($version)) {
     throw "staged widevideo.exe reported '$wideVersion', expected version $version"
 }
 
-$stagedShell = Join-Path $stageDir 'widevideo-shell.exe'
+$stagedShell = Join-Path $stageDir 'wide.video.exe'
 $savedPlatform = $env:QT_QPA_PLATFORM
 $env:QT_QPA_PLATFORM = 'offscreen'
 $probeOut = [IO.Path]::GetTempFileName()
@@ -162,10 +162,10 @@ try {
     }
 }
 if ($shellExit -ne 0) {
-    throw "staged widevideo-shell.exe --version failed ($shellExit): $shellError"
+    throw "staged wide.video.exe --version failed ($shellExit): $shellError"
 }
 if ("$shellVersion" -notmatch [regex]::Escape($version)) {
-    throw "staged widevideo-shell.exe reported '$shellVersion', expected version $version"
+    throw "staged wide.video.exe reported '$shellVersion', expected version $version"
 }
 
 # Verify the bundled media runtime runs from the staged folder and that its

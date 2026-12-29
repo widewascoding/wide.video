@@ -48,7 +48,7 @@ if ($LASTEXITCODE -ne 0) { throw "cmake configure failed ($LASTEXITCODE)" }
 & $cmake --build $buildDir
 if ($LASTEXITCODE -ne 0) { throw "cmake build failed ($LASTEXITCODE)" }
 
-$exe = Join-Path $buildDir 'widevideo-shell.exe'
+$exe = Join-Path $root 'wide.video.exe'
 if (-not $SkipDeploy) {
     $windeployqt = Join-Path $qtBin 'windeployqt.exe'
     # windeployqt prints harmless warnings (e.g. missing dxcompiler.dll) to stderr on
@@ -66,36 +66,11 @@ if (-not $SkipDeploy) {
     if ($deployExit -ne 0) { throw "windeployqt failed ($deployExit)" }
 
     # The offscreen platform plugin is needed for the headless `--smoke` screenshot check.
-    $platforms = Join-Path $buildDir 'platforms'
+    $platforms = Join-Path $root 'platforms'
     $offscreen = Join-Path $qtPrefix 'plugins\platforms\qoffscreen.dll'
     if ((Test-Path $offscreen) -and (Test-Path $platforms)) {
         Copy-Item $offscreen $platforms -Force
     }
 }
 
-# Mirror the runnable editor to the project root so widevideo-shell.exe can be
-# launched directly from there without opening a subfolder. Only files present
-# in the build tree are copied, so `-SkipDeploy` still refreshes the executable
-# and leaves an existing root runtime in place.
-$rootExe = Join-Path $root 'widevideo-shell.exe'
-Copy-Item $exe $rootExe -Force
-$runtimeFiles = @(
-    'Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Network.dll', 'Qt6Svg.dll', 'Qt6Widgets.dll',
-    'libgcc_s_seh-1.dll', 'libstdc++-6.dll', 'libwinpthread-1.dll'
-)
-foreach ($name in $runtimeFiles) {
-    $src = Join-Path $buildDir $name
-    if (Test-Path $src) { Copy-Item $src (Join-Path $root $name) -Force }
-}
-$pluginDirs = @('platforms', 'styles', 'imageformats', 'iconengines', 'generic', 'tls', 'networkinformation')
-foreach ($dir in $pluginDirs) {
-    $src = Join-Path $buildDir $dir
-    if (Test-Path $src) {
-        $dst = Join-Path $root $dir
-        if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
-        Copy-Item $src $dst -Recurse -Force
-    }
-}
-
 Write-Output "built: $exe"
-Write-Output "launch copy: $rootExe"

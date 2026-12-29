@@ -12,11 +12,9 @@ class QDragEnterEvent;
 class QDropEvent;
 class QFrame;
 class QLabel;
-class QMenu;
 class QPushButton;
 class QScrollArea;
 class QSpinBox;
-class QToolButton;
 class QVBoxLayout;
 
 /// One built-in project template offered by the launcher. Mirrors the template
@@ -154,7 +152,6 @@ signals:
 private:
     void buildUi();
     void refreshRecents();
-    void rebuildReopenMenu();
     void chooseNewProject();
     void chooseOpenProject();
     void chooseOpenSession();
@@ -167,7 +164,6 @@ private:
     LauncherRequest m_request;
 
     QLabel *m_errorLabel = nullptr;
-    QMenu *m_reopenMenu = nullptr;
     QScrollArea *m_recentsScroll = nullptr;
     QWidget *m_recentsHost = nullptr;
     QVBoxLayout *m_recentsLayout = nullptr;

@@ -1,6 +1,6 @@
 # Headless smoke check for the Qt 6 shell.
 #
-# Creates a fresh session from av.kdenlive, then runs `widevideo-shell --smoke`
+# Creates a fresh session from av.kdenlive, then runs `wide.video --smoke`
 # with the offscreen platform. The scripted window selects a video clip at
 # frame 100, splits it via the Rust host, undoes, drags the clip from V1 to V2 with
 # real mouse events, trims its right edge from 500 to 400 frames, undoes both
@@ -29,7 +29,7 @@
 
 param(
     [string]$Widevideo = (Join-Path $PSScriptRoot '..\..\target\debug\widevideo.exe'),
-    [string]$Shell = (Join-Path $PSScriptRoot '..\..\build\shell\widevideo-shell.exe'),
+    [string]$Shell = (Join-Path $PSScriptRoot '..\..\wide.video.exe'),
     [string]$Fixture = (Join-Path $PSScriptRoot '..\..\tests\corpus\kdenlive-dataset\av.kdenlive'),
     [string]$OutDir = (Join-Path $PSScriptRoot '..\..\artifacts\shell')
 )
@@ -500,7 +500,7 @@ $launcherRequired = @(
     'settings_copy=1',
     'settings_dialog=1',
     'settings_categories=1',
-    'launcher_reopen_menu=1',
+    'launcher_reopen_button_removed=1',
     'open_last_toggle=1',
     'launcher_drop=1',
     'settings_screenshot=1',

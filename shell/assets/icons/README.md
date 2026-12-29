@@ -1,7 +1,7 @@
 # Shell icons
 
 The desktop shell ships its icons as small outline SVGs compiled into the
-`widevideo-shell` executable (see `shell/resources.qrc`, prefix `/icons`). There
+`wide.video.exe` executable (see `shell/resources.qrc`, prefix `/icons`). There
 is no icon font, no network access at runtime and no raster icon theme to
 install.
 

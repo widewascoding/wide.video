@@ -88,7 +88,7 @@ int main(int argc, char *argv[]) {
             ok = window->openSession(parser.value(sessionOption), &error);
         }
         if (!ok) {
-            QTextStream(stderr) << "widevideo-shell: " << error << "\n";
+            QTextStream(stderr) << "wide.video: " << error << "\n";
             return 2;
         }
 

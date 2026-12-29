@@ -9,8 +9,8 @@
 # distribute it as a GitHub Release asset (SHA-256 stays tracked)
 /dist/*.zip
 
-# Root launch copy of the Qt editor (mirrored by tools\shell\build.ps1)
-/widevideo-shell.exe
+# Qt editor executable emitted into the project root by tools\shell\build.ps1
+/wide.video.exe
 /*.dll
 /platforms/
 /styles/

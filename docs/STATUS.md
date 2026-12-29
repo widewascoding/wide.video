@@ -1685,3 +1685,44 @@ Verification: `tools/shell/build.ps1` exited 0 and relinked
 `clip_profile_label=HD_720p_30_fps`, `new_dialog_custom=1` and
 `prepare_ntsc=1`. The workspace Rust tests were not rerun because only shell
 C++/Qt sources and docs changed.
+
+## Editor executable renamed to wide.video (2026-12-29)
+
+The Qt editor executable is now `wide.video.exe` instead of
+`widevideo-shell.exe`. `shell/CMakeLists.txt` declares the target as
+`wide.video` and emits it directly into the repository root
+(`RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}"`), not a build subfolder.
+`tools/shell/build.ps1` builds and deploys the executable and its Qt runtime to
+the root, and `tools/shell/smoke.ps1`, `tools/package/package.ps1`,
+`.gitignore`, the session host comment, README and the icon README use the new
+name and location. Stderr prefixes in the editor now say `wide.video:`. The
+product/version label `wide.video Shell` and the Rust `widevideo.exe` host are
+unchanged, and the packaged ZIP keeps its `widevideo-<version>-windows-x64`
+name.
+
+Verification: Qt 6.10.3 + MinGW 13.1 were restored under the git-ignored
+`.qt/` with aqtinstall (qtbase, qtsvg and qttools archives), then
+`tools/shell/build.ps1` compiled all shell sources and deployed
+`wide.video.exe` plus its Qt runtime into the repository root.
+`wide.video.exe --version` under the offscreen platform printed
+`wide.video Shell 0.2.0` and exited 0. The full `tools/shell/smoke.ps1` was not
+rerun; the launcher smoke was run (see the next section).
+
+## Launcher Reopen Recent button removed (2026-12-29)
+
+The launcher header no longer has the `Reopen Recent` dropdown button; the
+Recent list on the same screen already lists every recent session with its own
+Open button, so the extra control was redundant. The `launcherReopenRecent`
+button, its `launcherReopenMenu` popup and `rebuildReopenMenu()` were removed
+from `shell/src/launcher.cpp` and `shell/src/launcher.h`. The launcher smoke
+now asserts the button is gone (`launcher_reopen_button_removed=1`) and
+`tools/shell/smoke.ps1` checks that token instead of `launcher_reopen_menu=1`.
+The editor's File > Reopen Recent menu in `mainwindow.cpp` is unchanged.
+
+Verification: rebuilt with `tools/shell/build.ps1`; the root `wide.video.exe`
+ran `--launcher-smoke` under the offscreen platform and printed `LAUNCHER_OK`
+with `launcher_copy=1` and `launcher_reopen_button_removed=1`, exit 0. The
+full editor `tools/shell/smoke.ps1` was not rerun.
+
+Added to the same change: the launcher footer now shows only the version number
+`0.2.0` instead of `wide.video 0.2.0`, and the launcher smoke checks that text.

@@ -30,7 +30,7 @@ QString SessionHost::defaultWidevideoPath() {
         // Launch copy at the repository root (mirrored by tools\shell\build.ps1).
         appDir + QStringLiteral("/target/debug/widevideo.exe"),
         appDir + QStringLiteral("/target/release/widevideo.exe"),
-        // Build tree copy at build\shell\widevideo-shell.exe.
+        // Root copy at wide.video.exe.
         appDir + QStringLiteral("/../../target/debug/widevideo.exe"),
         appDir + QStringLiteral("/../../target/release/widevideo.exe"),
     };

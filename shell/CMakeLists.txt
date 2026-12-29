@@ -1,6 +1,6 @@
 set(CMAKE_AUTORCC ON)
 
-add_executable(widevideo-shell
+add_executable(wide.video
     src/main.cpp
     src/rpcclient.h
     src/rpcclient.cpp
@@ -47,9 +47,10 @@ if (MINGW)
     set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} -I \"${CMAKE_CURRENT_SOURCE_DIR}\"")
 endif ()
 
-target_link_libraries(widevideo-shell PRIVATE Qt6::Widgets Qt6::Network Qt6::Svg)
-set_target_properties(widevideo-shell PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+target_link_libraries(wide.video PRIVATE Qt6::Widgets Qt6::Network Qt6::Svg)
+set_target_properties(wide.video PROPERTIES
+    # Emit wide.video.exe directly into the project root, not a build subfolder.
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}"
     # GUI subsystem: no console window when launched from Explorer.
     WIN32_EXECUTABLE TRUE
 )

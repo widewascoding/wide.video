@@ -28,7 +28,6 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
-#include <QMenu>
 #include <QMouseEvent>
 #include <QPixmap>
 #include <QProcess>
@@ -43,7 +42,6 @@
 #include <QStyleHints>
 #include <QTextStream>
 #include <QTimer>
-#include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -1248,22 +1246,6 @@ void LauncherWindow::buildUi() {
     title->setObjectName(QStringLiteral("launcherTitle"));
     headerLayout->addWidget(title, 1);
 
-    auto *reopenButton = new QToolButton(header);
-    reopenButton->setObjectName(QStringLiteral("launcherReopenRecent"));
-    reopenButton->setText(QStringLiteral("Reopen Recent"));
-    reopenButton->setToolTip(QStringLiteral("Reopen one of the most recent sessions"));
-    reopenButton->setAccessibleName(QStringLiteral("Reopen Recent"));
-    reopenButton->setAccessibleDescription(QStringLiteral("Reopen one of the most recent sessions"));
-    reopenButton->setPopupMode(QToolButton::InstantPopup);
-    reopenButton->setToolButtonStyle(Qt::ToolButtonTextOnly);
-    reopenButton->setCursor(Qt::PointingHandCursor);
-    m_reopenMenu = new QMenu(reopenButton);
-    m_reopenMenu->setObjectName(QStringLiteral("launcherReopenMenu"));
-    m_reopenMenu->setToolTip(QStringLiteral("Reopen one of the most recent sessions"));
-    connect(m_reopenMenu, &QMenu::aboutToShow, this, &LauncherWindow::rebuildReopenMenu);
-    reopenButton->setMenu(m_reopenMenu);
-    headerLayout->addWidget(reopenButton, 0, Qt::AlignVCenter);
-
     auto *btnSettings = new QPushButton(header);
     btnSettings->setObjectName(QStringLiteral("launcherSettings"));
     btnSettings->setProperty("iconOnly", true);
@@ -1371,7 +1353,7 @@ void LauncherWindow::buildUi() {
     auto *footer = new QHBoxLayout();
     footer->setContentsMargins(0, 0, 0, 0);
     footer->addStretch(1);
-    auto *version = new QLabel(QStringLiteral("wide.video 0.2.0"), content);
+    auto *version = new QLabel(QStringLiteral("0.2.0"), content);
     version->setObjectName(QStringLiteral("launcherMeta"));
     footer->addWidget(version, 0);
     contentLayout->addLayout(footer);
@@ -1451,36 +1433,10 @@ void LauncherWindow::reloadRecents() {
     refreshRecents();
 }
 
-void LauncherWindow::rebuildReopenMenu() {
-    if (!m_reopenMenu) {
-        return;
-    }
-    m_reopenMenu->clear();
-    const QList<RecentProject> recents = Launcher::loadRecents();
-    int shown = 0;
-    for (const RecentProject &recent : recents) {
-        QString label = recent.name.trimmed();
-        if (label.isEmpty()) {
-            label = QFileInfo(recent.sessionDir).fileName();
-        }
-        QAction *action = m_reopenMenu->addAction(label);
-        action->setToolTip(QDir::toNativeSeparators(recent.sessionDir));
-        connect(action, &QAction::triggered, this, [this, recent] { openRecent(recent); });
-        if (++shown >= kMaxRecents) {
-            break;
-        }
-    }
-    if (shown == 0) {
-        QAction *empty = m_reopenMenu->addAction(QStringLiteral("No recent projects"));
-        empty->setEnabled(false);
-    }
-}
-
 void LauncherWindow::refreshRecents() {
     if (!m_recentsLayout) {
         return;
     }
-    rebuildReopenMenu();
     while (QLayoutItem *item = m_recentsLayout->takeAt(0)) {
         if (QWidget *widget = item->widget()) {
             delete widget;
@@ -1912,7 +1868,7 @@ void LauncherWindow::runSmoke(const QString &screenshotPath) {
         }
     }
     const bool launcherCopyOk = metaLabels.size() == 1
-        && metaLabels.first()->text() == QStringLiteral("wide.video 0.2.0")
+        && metaLabels.first()->text() == QStringLiteral("0.2.0")
         && !staleLauncherCopy;
 
     const QList<QFrame *> rows = findChildren<QFrame *>(QStringLiteral("launcherRow"));
@@ -1944,24 +1900,7 @@ void LauncherWindow::runSmoke(const QString &screenshotPath) {
         && folderRecentButtons.size() == 2 && enabledOpen == 1 && enabledFolder == 1
         && missingRowSeen && recoveryRowSeen
         && findChild<QLabel *>(QStringLiteral("launcherBadgeMissing")) != nullptr;
-    auto *reopenButton = findChild<QToolButton *>(QStringLiteral("launcherReopenRecent"));
-    auto *reopenMenu = findChild<QMenu *>(QStringLiteral("launcherReopenMenu"));
-    bool reopenMenuOk = reopenButton && reopenMenu && reopenButton->menu() == reopenMenu
-        && reopenButton->popupMode() == QToolButton::InstantPopup
-        && reopenMenu->actions().size() == 2
-        && reopenMenu->actions().at(0)->text() == QStringLiteral("Demo Session")
-        && reopenMenu->actions().at(0)->toolTip() == QDir::toNativeSeparators(validDir)
-        && reopenMenu->actions().at(1)->text() == QStringLiteral("Gone Project");
-    if (reopenMenuOk) {
-        Launcher::saveRecents(QList<RecentProject>());
-        reopenMenu->aboutToShow();
-        reopenMenuOk = reopenMenu->actions().size() == 1
-            && reopenMenu->actions().first()->text() == QStringLiteral("No recent projects")
-            && !reopenMenu->actions().first()->isEnabled();
-        Launcher::saveRecents(sample);
-        reopenMenu->aboutToShow();
-        reopenMenuOk = reopenMenuOk && reopenMenu->actions().size() == 2;
-    }
+    const bool noReopenButtonOk = findChild<QWidget *>(QStringLiteral("launcherReopenRecent")) == nullptr;
 
     // New Project dialog: aspect ratio drives the resolution list, frame rate
     // is its own dropdown, and the accepted request carries the explicit
@@ -2473,7 +2412,7 @@ void LauncherWindow::runSmoke(const QString &screenshotPath) {
     }
 
     const bool ok = iconsOk && actionsOk && launcherCopyOk && settingsCopyOk
-        && recentsUiOk && reopenMenuOk && roundtrip && missingDetected
+        && recentsUiOk && noReopenButtonOk && roundtrip && missingDetected
         && recoveryDetected && capOk && newDialogPopulated && newDialogRejects && newDialogAccepts
         && newDialogCustomOk
         && settingsDialogOk && openLastToggleOk && dropOk
@@ -2487,7 +2426,7 @@ void LauncherWindow::runSmoke(const QString &screenshotPath) {
         << " launcher_copy=" << (launcherCopyOk ? 1 : 0)
         << " settings_copy=" << (settingsCopyOk ? 1 : 0)
         << " recents_ui=" << (recentsUiOk ? 1 : 0)
-        << " launcher_reopen_menu=" << (reopenMenuOk ? 1 : 0)
+        << " launcher_reopen_button_removed=" << (noReopenButtonOk ? 1 : 0)
         << " recent_rows=" << rows.size()
         << " recent_roundtrip=" << (roundtrip ? 1 : 0)
         << " recent_missing=" << (missingDetected ? 1 : 0)
