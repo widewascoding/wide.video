@@ -18,7 +18,9 @@ shell. The full plan is in
 - **Qt 6 editor (`wide.video.exe`)** — launcher, thumbnail Library with search/import, Source and Project viewers, timeline editing, Inspector (Effects, History, Snapshots, Render Queue), audio meter, proxies, real-time playback, render dialog, command palette, dark/light themes and recovery prompts.
 - **QA tooling** — Kdenlive render/edit oracle baselines and the parity ledger.
 
-## Quick start (Windows)
+## Advanced usage
+
+### Quick start (Windows)
 
 ```powershell
 cargo test --workspace
