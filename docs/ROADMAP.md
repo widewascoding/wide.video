@@ -104,7 +104,6 @@ distributable or release-hardened, but are not required for it to be usable.
 - [ ] Intuitive user manual / in-app help
 - [ ] Thumbnail cache between requests
 - [ ] Live push for `events.subscribe`
-- [ ] Auto-cut transaction from silence/scene analysis
 - [ ] Bin-clip markers (`kdenlive:markers`) modelled
 - [ ] `project.guides` support in `sync_kdenlive`
 - [ ] Audio sample comparison in `compare`

@@ -31,7 +31,6 @@ pub mod render_xml;
 pub mod rpc;
 pub mod scopes;
 pub mod session;
-pub mod recut;
 pub mod style;
 
 pub use control::{Caller, Scope, TokenInfo};
@@ -57,11 +56,5 @@ pub use project_templates::{
 };
 pub use proxies::ProxyRecord;
 pub use rpc::{handle_json_rpc, Host, RpcError};
-pub use recut::{
-    recut_operations_from_profile, recut_operations_from_template, RecutPlan, RECUT_CLIP_PREFIX,
-};
-pub use style::{
-    analyze_style, builtin_templates, lookup_template, template_from_profile, template_operations,
-    StyleCount, StyleProfile, StyleTemplate,
-};
+pub use style::{analyze_style, StyleCount, StyleProfile};
 pub use session::{CommitResult, SaveResult, Session, SessionStatus, SESSION_FORMAT};

@@ -1838,48 +1838,6 @@ MainWindow::MainWindow(QWidget *parent)
             newProjectFromTemplate(templateId, templateLabel);
         });
     }
-    QMenu *styleMenu = fileMenu->addMenu(QStringLiteral("Apply Style &Template"));
-    m_actStyleMenu = styleMenu->menuAction();
-    m_actStyleMenu->setToolTip(QStringLiteral("Apply a style template's grade and motion to every video clip"));
-    struct ShellStyleTemplate {
-        const char *name;
-        const char *label;
-    };
-    const ShellStyleTemplate shellStyleTemplates[] = {
-        {"social-fast", "Fast Social Cut (teal-orange + punch-in)"},
-        {"cinematic-slow", "Slow Cinematic (film fade)"},
-        {"vlog-warm", "Warm Vlog (warm + zoom-in)"},
-    };
-    for (const ShellStyleTemplate &tpl : shellStyleTemplates) {
-        QAction *action = styleMenu->addAction(QString::fromLatin1(tpl.label));
-        const QString templateName = QString::fromLatin1(tpl.name);
-        connect(action, &QAction::triggered, this, [this, templateName] {
-            applyStyleTemplate(templateName);
-        });
-    }
-    styleMenu->addSeparator();
-    m_actCopyStyle = styleMenu->addAction(QStringLiteral("Copy Style from &Reference Project."));
-    m_actCopyStyle->setToolTip(QStringLiteral("Analyse a reference .kdenlive project or session folder and apply its dominant grade and motion"));
-    connect(m_actCopyStyle, &QAction::triggered, this, &MainWindow::copyStyleFromReference);
-    QMenu *recutMenu = fileMenu->addMenu(QStringLiteral("Auto &Re-cut"));
-    m_actRecutMenu = recutMenu->menuAction();
-    m_actRecutMenu->setToolTip(QStringLiteral("Lay the bin's footage end to end on a new or empty video track in shots paced like a template or reference"));
-    for (const ShellStyleTemplate &tpl : shellStyleTemplates) {
-        const QString label = QString::fromLatin1(tpl.name) == QStringLiteral("social-fast")
-            ? QStringLiteral("Fast Social Cut (0.8 s shots + look)")
-            : QString::fromLatin1(tpl.name) == QStringLiteral("cinematic-slow")
-                ? QStringLiteral("Slow Cinematic (4 s shots + look)")
-                : QStringLiteral("Warm Vlog (2 s shots + look)");
-        QAction *action = recutMenu->addAction(label);
-        const QString templateName = QString::fromLatin1(tpl.name);
-        connect(action, &QAction::triggered, this, [this, templateName] {
-            applyRecutTemplate(templateName);
-        });
-    }
-    recutMenu->addSeparator();
-    m_actRecutReference = recutMenu->addAction(QStringLiteral("Re-cut to &Reference Pacing."));
-    m_actRecutReference->setToolTip(QStringLiteral("Analyse a reference .kdenlive project or session folder and re-cut the bin's footage to its shot rhythm and look"));
-    connect(m_actRecutReference, &QAction::triggered, this, &MainWindow::recutFromReference);
     fileMenu->addSeparator();
     QAction *actQuit = fileMenu->addAction(QStringLiteral("&Quit"));
     actQuit->setShortcut(QKeySequence::Quit);
@@ -10190,105 +10148,6 @@ void MainWindow::newProjectFromTemplate(const QString &templateId, const QString
     statusBar()->showMessage(QStringLiteral("New project from template: %1").arg(templateLabel), 6000);
 }
 
-void MainWindow::copyStyleFromReference() {
-    if (m_session.sessionDir().isEmpty()) {
-        return;
-    }
-    const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("Copy Style from Reference Project"),
-        importDir(QStringLiteral("reference")),
-        QStringLiteral("Kdenlive projects (*.kdenlive);;All files (*)"));
-    if (path.isEmpty()) {
-        return;
-    }
-    rememberImportDir(QStringLiteral("reference"), path);
-    applyStyleFromReference(path);
-}
-
-bool MainWindow::applyStyleParams(const QJsonObject &params) {
-    if (m_session.sessionDir().isEmpty()) {
-        return false;
-    }
-    if (m_readOnly) {
-        statusBar()->showMessage(QStringLiteral("Style rejected: session is open read-only"), 6000);
-        return false;
-    }
-    const RpcReply reply = m_session.rpc().call(QStringLiteral("style.apply"), params);
-    if (!reply.ok) {
-        statusBar()->showMessage(QStringLiteral("Style rejected: %1").arg(reply.error), 8000);
-        refreshAll(false);
-        return false;
-    }
-    const QJsonObject result = reply.result.toObject();
-    const QJsonObject info = result.value(QStringLiteral("template")).toObject();
-    const QString label = info.value(QStringLiteral("label")).toString(
-        info.value(QStringLiteral("name")).toString());
-    const int grades = result.value(QStringLiteral("grades")).toInt();
-    const int motions = result.value(QStringLiteral("motions")).toInt();
-    refreshAll(false);
-    statusBar()->showMessage(
-        QStringLiteral("Applied style %1: %2 grade(s), %3 motion(s)").arg(label).arg(grades).arg(motions),
-        6000);
-    return true;
-}
-
-bool MainWindow::applyStyleTemplate(const QString &name) {
-    return applyStyleParams(QJsonObject{{QStringLiteral("template"), name}});
-}
-
-bool MainWindow::applyStyleFromReference(const QString &path) {
-    return applyStyleParams(QJsonObject{{QStringLiteral("reference"), path}});
-}
-
-void MainWindow::recutFromReference() {
-    if (m_session.sessionDir().isEmpty()) {
-        return;
-    }
-    const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("Re-cut to Reference Pacing"),
-        importDir(QStringLiteral("reference")),
-        QStringLiteral("Kdenlive projects (*.kdenlive);;All files (*)"));
-    if (path.isEmpty()) {
-        return;
-    }
-    rememberImportDir(QStringLiteral("reference"), path);
-    applyRecutParams(QJsonObject{{QStringLiteral("reference"), path}});
-}
-
-bool MainWindow::applyRecutTemplate(const QString &name) {
-    return applyRecutParams(QJsonObject{{QStringLiteral("template"), name}});
-}
-
-bool MainWindow::applyRecutParams(const QJsonObject &params) {
-    if (m_session.sessionDir().isEmpty()) {
-        return false;
-    }
-    if (m_readOnly) {
-        statusBar()->showMessage(QStringLiteral("Re-cut rejected: session is open read-only"), 6000);
-        return false;
-    }
-    const RpcReply reply = m_session.rpc().call(QStringLiteral("style.recut"), params);
-    if (!reply.ok) {
-        statusBar()->showMessage(QStringLiteral("Re-cut rejected: %1").arg(reply.error), 8000);
-        refreshAll(false);
-        return false;
-    }
-    const QJsonObject result = reply.result.toObject();
-    const int shots = result.value(QStringLiteral("shots")).toInt();
-    const QString track = result.value(QStringLiteral("track_id")).toString();
-    const bool newTrack = result.value(QStringLiteral("new_track")).toBool();
-    const int grades = result.value(QStringLiteral("grades")).toInt();
-    const int motions = result.value(QStringLiteral("motions")).toInt();
-    const int sources = result.value(QStringLiteral("sources_used")).toInt();
-    refreshAll(false);
-    statusBar()->showMessage(
-        QStringLiteral("Re-cut %1 shot(s) on %2%3: %4 source(s), %5 grade(s), %6 motion(s)")
-            .arg(shots).arg(track, newTrack ? QStringLiteral(" (new)") : QString())
-            .arg(sources).arg(grades).arg(motions),
-        6000);
-    return true;
-}
-
 QString MainWindow::renderSetting(const QString &key, const QString &fallback) const {
     QSettings settings;
     const auto decode = [&key](const QString &value) {
@@ -12153,18 +12012,6 @@ void MainWindow::updateActions() {
     if (m_actExportFcpxml) {
         m_actExportFcpxml->setEnabled(hasSession);
     }
-    if (m_actStyleMenu) {
-        m_actStyleMenu->setEnabled(hasSession && !m_readOnly);
-    }
-    if (m_actCopyStyle) {
-        m_actCopyStyle->setEnabled(hasSession && !m_readOnly);
-    }
-    if (m_actRecutMenu) {
-        m_actRecutMenu->setEnabled(hasSession && !m_readOnly);
-    }
-    if (m_actRecutReference) {
-        m_actRecutReference->setEnabled(hasSession && !m_readOnly);
-    }
     if (m_actProxies) {
         m_actProxies->setEnabled(hasSession && !m_readOnly);
         m_actProxies->setToolTip(
@@ -13958,121 +13805,6 @@ void MainWindow::runSmoke(const QString &screenshotPath) {
             && fx.value(QStringLiteral("service")).toString() == QStringLiteral("qtblend")
             && fx.value(QStringLiteral("params")).toObject().value(QStringLiteral("rect")).toString()
                 == QStringLiteral("22.286%/14.286%:71.429%x71.429%:100");
-        onClipSelected(QStringLiteral("v1"), QStringLiteral("c2-2"));
-    }
-
-    // ---- Slice 11: style templates (File > Apply Style Template) ----------
-    bool styleOk = false;
-    int styleGrades = 0;
-    int styleMotions = 0;
-    if (m_actStyleMenu && m_actStyleMenu->isEnabled() && !m_session.sessionDir().isEmpty()) {
-        const bool applied = applyStyleTemplate(QStringLiteral("vlog-warm"));
-        QJsonObject gradeFx;
-        QJsonObject motionFx;
-        for (const QJsonValue &value : findClip(QStringLiteral("v1"), QStringLiteral("c2-2"))
-                                          .value(QStringLiteral("effects")).toArray()) {
-            const QJsonObject fx = value.toObject();
-            if (fx.value(QStringLiteral("id")).toString() == QStringLiteral("grade-lgg")) {
-                gradeFx = fx;
-                styleGrades += 1;
-            }
-            if (fx.value(QStringLiteral("id")).toString() == QStringLiteral("motion-qtblend")) {
-                motionFx = fx;
-                styleMotions += 1;
-            }
-        }
-        const bool appliedOk = gradeFx.value(QStringLiteral("params")).toObject()
-                                       .value(QStringLiteral("gain_r")).toDouble() == 1.08
-            && motionFx.value(QStringLiteral("params")).toObject()
-                       .value(QStringLiteral("rect")).toString()
-                == QStringLiteral("10.000%/10.000%:80.000%x80.000%:100");
-        // Re-applying is a no-op error, unknown templates and missing
-        // references are rejected, and nothing changes on screen.
-        const bool rejected =
-            !applyStyleTemplate(QStringLiteral("vlog-warm"))
-            && !applyStyleTemplate(QStringLiteral("nope"))
-            && !applyStyleFromReference(m_session.sessionDir() + QStringLiteral("/exports/missing.kdenlive"));
-        undo();
-        bool removed = true;
-        for (const QJsonValue &value : findClip(QStringLiteral("v1"), QStringLiteral("c2-2"))
-                                          .value(QStringLiteral("effects")).toArray()) {
-            const QString id = value.toObject().value(QStringLiteral("id")).toString();
-            if (id == QStringLiteral("grade-lgg") || id == QStringLiteral("motion-qtblend")) {
-                removed = false;
-            }
-        }
-        styleOk = applied && appliedOk && rejected && removed
-            && styleGrades == 1 && styleMotions == 1;
-        onClipSelected(QStringLiteral("v1"), QStringLiteral("c2-2"));
-    }
-
-    // ---- Slice 11: auto re-cut to template/reference pacing ---------------
-    bool recutOk = false;
-    int recutShots = 0;
-    int recutGrades = 0;
-    int recutMotions = 0;
-    if (m_actRecutMenu && m_actRecutMenu->isEnabled() && !m_session.sessionDir().isEmpty()) {
-        // Re-cut into the first empty unlocked video track; the av fixture
-        // has an empty v2, and smoke.ps1 adds the real 5-frame s-blue source.
-        QString recutTrackId;
-        for (const QJsonValue &value : m_status.value(QStringLiteral("tracks")).toArray()) {
-            const QJsonObject track = value.toObject();
-            if (track.value(QStringLiteral("kind")).toString() == QStringLiteral("video")
-                && !track.value(QStringLiteral("locked")).toBool()
-                && track.value(QStringLiteral("clips")).toArray().isEmpty()) {
-                recutTrackId = track.value(QStringLiteral("id")).toString();
-                break;
-            }
-        }
-        // A dry run through the RPC names the plan without editing anything.
-        const RpcReply dryReply = m_session.rpc().call(
-            QStringLiteral("style.recut"),
-            QJsonObject{{QStringLiteral("template"), QStringLiteral("social-fast")},
-                        {QStringLiteral("track_id"), recutTrackId},
-                        {QStringLiteral("dry_run"), true}});
-        const QJsonObject dry = dryReply.result.toObject();
-        const bool dryOk = dryReply.ok && !dry.value(QStringLiteral("applied")).toBool()
-            && dry.value(QStringLiteral("dry_run")).toBool()
-            && dry.value(QStringLiteral("shots")).toInt() == 1
-            && dry.value(QStringLiteral("total_frames")).toInt() == 5
-            && dry.value(QStringLiteral("sources_used")).toInt() == 1;
-        const bool applied = !recutTrackId.isEmpty()
-            && applyRecutParams(QJsonObject{{QStringLiteral("template"), QStringLiteral("social-fast")},
-                                            {QStringLiteral("track_id"), recutTrackId}});
-        QJsonObject recutClip;
-        for (const QJsonValue &value : findTrackObject(m_status, recutTrackId)
-                                          .value(QStringLiteral("clips")).toArray()) {
-            const QJsonObject clip = value.toObject();
-            if (clip.value(QStringLiteral("id")).toString() == QStringLiteral("recut-001")) {
-                recutClip = clip;
-            }
-        }
-        for (const QJsonValue &value : recutClip.value(QStringLiteral("effects")).toArray()) {
-            const QJsonObject fx = value.toObject();
-            const QString id = fx.value(QStringLiteral("id")).toString();
-            if (id == QStringLiteral("grade-lgg") || id.startsWith(QStringLiteral("grade-lgg-"))) {
-                recutGrades += 1;
-            }
-            if (id == QStringLiteral("motion-qtblend")
-                || id.startsWith(QStringLiteral("motion-qtblend-"))) {
-                recutMotions += 1;
-            }
-        }
-        const bool clipOk = !recutClip.isEmpty()
-            && recutClip.value(QStringLiteral("source_id")).toString() == QStringLiteral("s-blue")
-            && recutClip.value(QStringLiteral("start")).toInt() == 0
-            && recutClip.value(QStringLiteral("duration")).toInt() == 5;
-        recutShots = clipOk ? 1 : 0;
-        // Unknown templates and missing references are refused without edits.
-        const bool recutRejected = !applyRecutTemplate(QStringLiteral("nope"))
-            && !applyRecutParams(QJsonObject{
-                {QStringLiteral("reference"),
-                 m_session.sessionDir() + QStringLiteral("/exports/missing.kdenlive")}});
-        undo();
-        const bool recutCleared = findTrackObject(m_status, recutTrackId)
-                                      .value(QStringLiteral("clips")).toArray().isEmpty();
-        recutOk = dryOk && applied && clipOk && recutRejected && recutCleared
-            && recutGrades == 1 && recutMotions == 1;
         onClipSelected(QStringLiteral("v1"), QStringLiteral("c2-2"));
     }
 
@@ -17296,13 +17028,6 @@ void MainWindow::runSmoke(const QString &screenshotPath) {
         << " lut_ok=" << (lutOk ? 1 : 0)
         << " motion_effects=" << motionEffects
         << " motion_ok=" << (motionOk ? 1 : 0)
-        << " style_grades=" << styleGrades
-        << " style_motions=" << styleMotions
-        << " style_ok=" << (styleOk ? 1 : 0)
-        << " recut_shots=" << recutShots
-        << " recut_grades=" << recutGrades
-        << " recut_motions=" << recutMotions
-        << " recut_ok=" << (recutOk ? 1 : 0)
         << " kf_graph_points=" << kfGraphPoints
         << " kf_graph_ok=" << (kfGraphOk ? 1 : 0)
         << " edl_events=" << edlEvents

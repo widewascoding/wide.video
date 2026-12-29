@@ -354,20 +354,9 @@ private slots:
     QJsonObject exportEdlTo(const QString &outPath, const QString &title);
     void exportFcpxml();
     QJsonObject exportFcpxmlTo(const QString &outPath, const QString &title);
-    /// Style templates: apply a built-in template's or a reference project's
-    /// grade and motion to the session's video clips (`style.apply`).
-    void copyStyleFromReference();
     /// Start a new empty session from a built-in project template
     /// (`widevideo session new --template`) and open it.
     void newProjectFromTemplate(const QString &templateId, const QString &templateLabel);
-    bool applyStyleTemplate(const QString &name);
-    bool applyStyleFromReference(const QString &path);
-    bool applyStyleParams(const QJsonObject &params);
-    /// Auto re-cut: lay the bin's footage end to end on a new or empty video
-    /// track in shots paced like a template or reference (`style.recut`).
-    void recutFromReference();
-    bool applyRecutTemplate(const QString &name);
-    bool applyRecutParams(const QJsonObject &params);
     void zoomIn();
     void zoomOut();
     void zoomFit();
@@ -917,10 +906,6 @@ private:
     QAction *m_actImportFcpxml = nullptr;
     QAction *m_actExportEdl = nullptr;
     QAction *m_actExportFcpxml = nullptr;
-    QAction *m_actStyleMenu = nullptr;
-    QAction *m_actCopyStyle = nullptr;
-    QAction *m_actRecutMenu = nullptr;
-    QAction *m_actRecutReference = nullptr;
     QAction *m_actSnap = nullptr;
     QAction *m_actJlCut = nullptr;
     QAction *m_actAddTransition = nullptr;
