@@ -443,6 +443,7 @@ $required = @(
     'queue_copy_path_ok=1',
     'render_estimate_ok=1',
     'render_setting_ok=1',
+    'render_progress_dialog_ok=1',
     'settings_search_ok=1',
     'settings_reset_ok=1',
     'system_theme_ok=1',

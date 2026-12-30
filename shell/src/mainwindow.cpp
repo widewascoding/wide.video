@@ -60,7 +60,9 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QMouseEvent>
+#include <QPointer>
 #include <QProcess>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QScreen>
@@ -2617,7 +2619,14 @@ MainWindow::MainWindow(QWidget *parent)
     // Periodically ask the host for a crash-safety snapshot. `session.autosave`
     // is idempotent, so an idle window does no disk writes.
     m_autosaveTimer.setInterval(30000);
-    connect(&m_autosaveTimer, &QTimer::timeout, this, [this] { autosaveNow(); });
+    connect(&m_autosaveTimer, &QTimer::timeout, this, [this] {
+        // A direct render holds the session lock; skip the tick instead of
+        // blocking the UI thread on a queued RPC.
+        if (m_renderDialog && m_renderDialog->isRendering()) {
+            return;
+        }
+        autosaveNow();
+    });
 
     // Panel shortcut overlay: press ? to list the shortcuts for the focused
     // panel; any key closes it again.
@@ -10233,12 +10242,157 @@ void MainWindow::renderRange() {
                         zone.value(QStringLiteral("duration")).toInt(), m_playhead, this, presets,
                         initial);
     configureRenderDialog(dialog);
-    if (dialog.exec() != QDialog::Accepted) {
+    dialog.setDeferAccept(true);
+    bool asyncAccepted = false;
+    connect(&dialog, &RenderDialog::renderRequested, &dialog, [&] {
+        const QString method = dialog.method();
+        const QJsonObject params = dialog.params();
+        if (method == QLatin1String("render.enqueue") || method == QLatin1String("render.update")) {
+            // Queue edits return immediately; accept and use the synchronous
+            // renderWith path below.
+            dialog.accept();
+            return;
+        }
+        rememberRenderParams(params);
+        startAsyncRender(&dialog, method, params, &asyncAccepted);
+    });
+    connect(&dialog, &RenderDialog::cancelRequested, &dialog, [&] {
+        requestRenderCancel(&dialog);
+    });
+    if (dialog.exec() != QDialog::Accepted || asyncAccepted) {
         return;
     }
     const QJsonObject params = dialog.params();
     rememberRenderParams(params);
     renderWith(dialog.method(), params);
+}
+
+void MainWindow::startAsyncRender(RenderDialog *dialog, const QString &method,
+                                  const QJsonObject &params, bool *asyncAccepted) {
+    if (!dialog || m_session.sessionDir().isEmpty()) {
+        return;
+    }
+    stopPlayback();
+    // Start the event cursor now so the poll timer only sees progress events
+    // from this render.
+    m_renderProgressSince = 0;
+    const RpcReply cursorReply = m_session.rpc().call(
+        QStringLiteral("events.list"), QJsonObject{{QStringLiteral("limit"), 1}});
+    if (cursorReply.ok) {
+        m_renderProgressSince = static_cast<quint64>(
+            cursorReply.result.toObject().value(QStringLiteral("latest_seq")).toInteger());
+    }
+    m_renderDialog = dialog;
+    dialog->beginRenderProgress();
+    m_renderPollTimer.setInterval(250);
+    disconnect(&m_renderPollTimer, nullptr, this, nullptr);
+    connect(&m_renderPollTimer, &QTimer::timeout, this, &MainWindow::pollRenderProgress);
+    m_renderPollTimer.start();
+    const QPointer<RenderDialog> guard(dialog);
+    AsyncRpc::call(m_session.sessionDir(), method, params, this,
+                   [this, guard, method, asyncAccepted](const RpcReply &reply) {
+        m_renderPollTimer.stop();
+        pollRenderProgress();
+        if (!guard) {
+            m_renderDialog = nullptr;
+            return;
+        }
+        if (m_renderDialog == guard.data()) {
+            m_renderDialog = nullptr;
+        }
+        if (reply.ok) {
+            const QJsonObject result = reply.result.toObject();
+            if (result.value(QStringLiteral("status")).toString() == QStringLiteral("queued")) {
+                refreshQueue();
+                showInspectorTab(QStringLiteral("Render Queue"));
+                const QJsonObject job = result.value(QStringLiteral("job")).toObject();
+                const QString verb = method == QLatin1String("render.update")
+                    ? QStringLiteral("Updated") : QStringLiteral("Queued");
+                statusBar()->showMessage(
+                    QStringLiteral("%1 %2: %3 (%4 + %5 frames)")
+                        .arg(verb, job.value(QStringLiteral("id")).toString(),
+                             job.value(QStringLiteral("label")).toString())
+                        .arg(job.value(QStringLiteral("start")).toInt())
+                        .arg(job.value(QStringLiteral("frames")).toInt()),
+                    8000);
+            } else {
+                statusBar()->showMessage(
+                    QStringLiteral("Rendered %1 frame(s) from frame %2 to %3 (%4 bytes)")
+                        .arg(result.value(QStringLiteral("frames")).toInt())
+                        .arg(result.value(QStringLiteral("start")).toInt())
+                        .arg(result.value(QStringLiteral("output")).toString())
+                        .arg(result.value(QStringLiteral("output_bytes")).toInteger()),
+                    8000);
+            }
+            if (asyncAccepted) {
+                *asyncAccepted = true;
+            }
+            // Leave progress mode before accepting so isRendering() is false
+            // and the dialog closes through the normal accept path.
+            guard->endRenderProgress();
+            guard->accept();
+            return;
+        }
+        if (reply.error.contains(QStringLiteral("cancelled"), Qt::CaseInsensitive)) {
+            guard->endRenderProgress(QStringLiteral("Render cancelled"));
+        } else {
+            guard->endRenderProgress(QStringLiteral("Render failed: %1").arg(reply.error));
+        }
+    });
+}
+
+void MainWindow::pollRenderProgress() {
+    if (m_session.sessionDir().isEmpty()) {
+        return;
+    }
+    const RpcReply reply = m_session.rpc().call(
+        QStringLiteral("events.list"),
+        QJsonObject{
+            {QStringLiteral("since"), static_cast<qint64>(m_renderProgressSince)},
+            {QStringLiteral("kinds"), QJsonArray{QStringLiteral("render.progress")}},
+            {QStringLiteral("limit"), 100},
+        });
+    if (!reply.ok) {
+        return;
+    }
+    const QJsonObject result = reply.result.toObject();
+    const QJsonArray events = result.value(QStringLiteral("events")).toArray();
+    if (m_renderDialog && m_renderDialog->isRendering()) {
+        for (const QJsonValue &value : events) {
+            const QJsonObject event = value.toObject();
+            if (event.value(QStringLiteral("kind")).toString() != QLatin1String("render.progress")) {
+                continue;
+            }
+            const QJsonObject data = event.value(QStringLiteral("data")).toObject();
+            m_renderDialog->setRenderProgress(
+                data.value(QStringLiteral("percent")).toInt(),
+                data.value(QStringLiteral("frames_done")).toInteger(),
+                data.value(QStringLiteral("frames_total")).toInteger());
+        }
+    }
+    const quint64 next = static_cast<quint64>(
+        result.value(QStringLiteral("next_since")).toInteger());
+    if (next > m_renderProgressSince) {
+        m_renderProgressSince = next;
+    }
+}
+
+void MainWindow::requestRenderCancel(RenderDialog *dialog) {
+    if (!dialog) {
+        return;
+    }
+    const RpcReply reply = m_session.rpc().call(QStringLiteral("render.cancel"), QJsonObject());
+    if (!reply.ok) {
+        dialog->allowCancelAgain();
+        dialog->setRenderStatus(QStringLiteral("Cancel failed: %1").arg(reply.error));
+        return;
+    }
+    if (reply.result.toObject().value(QStringLiteral("status")).toString()
+        != QLatin1String("cancelling")) {
+        // The host has not started the direct render yet; let the user retry.
+        dialog->allowCancelAgain();
+        dialog->setRenderStatus(QStringLiteral("Render is still starting - click Cancel render again"));
+    }
 }
 
 QJsonObject MainWindow::renderWith(const QString &method, const QJsonObject &params) {
@@ -14727,6 +14881,7 @@ void MainWindow::runSmoke(const QString &screenshotPath) {
     bool queueCopyPathOk = false;
     bool renderEstimateOk = false;
     bool renderSettingOk = false;
+    bool renderProgressDialogOk = false;
     const QString editDir =
         QDir(m_session.sessionDir()).filePath(QStringLiteral("smoke-queue-edit"));
     QDir().mkpath(editDir);
@@ -14884,6 +15039,77 @@ void MainWindow::runSmoke(const QString &screenshotPath) {
         estDlg.setFreeSpaceOverride(estBytes > 0 ? estBytes * 2 : (1LL << 40));
         renderEstimateOk = plenty && shortDisk && estDlg.validate().isEmpty()
             && estError && !estError->isVisibleTo(&estDlg) && estOk && estOk->isEnabled();
+    }
+
+    // Non-blocking render dialog: OK defers to renderRequested() while the
+    // dialog shows progress, Cancel asks the host to stop the direct render
+    // instead of closing, and a real draft render completes through the same
+    // async path renderRange() uses (progress fed from events.list).
+    {
+        const QString asyncOut = QDir(m_session.sessionDir()).filePath(QStringLiteral("smoke-async.mp4"));
+        RenderDialog asyncDlg(asyncOut, smokeDuration, false, 0, 2, 0, this, presetArray);
+        asyncDlg.setFreeSpaceOverride(1LL << 40);
+        asyncDlg.setRangeIndex(2);
+        asyncDlg.setCustomRange(0, 2);
+        asyncDlg.setDeferAccept(true);
+        bool requested = false;
+        bool cancelSeen = false;
+        connect(&asyncDlg, &RenderDialog::renderRequested, &asyncDlg, [&] { requested = true; });
+        connect(&asyncDlg, &RenderDialog::cancelRequested, &asyncDlg, [&] { cancelSeen = true; });
+        auto *asyncButtons = asyncDlg.findChild<QDialogButtonBox *>();
+        QPushButton *asyncOk = asyncButtons ? asyncButtons->button(QDialogButtonBox::Ok) : nullptr;
+        auto *asyncProgress = asyncDlg.findChild<QProgressBar *>(QStringLiteral("renderProgress"));
+        auto *asyncLabel = asyncDlg.findChild<QLabel *>(QStringLiteral("renderProgressLabel"));
+        const bool progressHiddenBefore = asyncProgress && !asyncProgress->isVisibleTo(&asyncDlg);
+        asyncDlg.show();
+        if (asyncOk) {
+            asyncOk->click();
+        }
+        const bool deferredOk = requested && asyncDlg.isVisible()
+            && asyncDlg.result() != QDialog::Accepted;
+        asyncDlg.beginRenderProgress();
+        asyncDlg.setRenderProgress(40, 2, 5);
+        const bool progressShown = asyncDlg.isRendering() && asyncProgress
+            && asyncProgress->isVisibleTo(&asyncDlg) && asyncProgress->value() == 40
+            && asyncLabel && asyncLabel->text().contains(QStringLiteral("2 of 5"));
+        asyncDlg.reject();
+        const bool cancelDeferred = cancelSeen && asyncDlg.isRendering() && asyncDlg.isVisible();
+        asyncDlg.endRenderProgress(QStringLiteral("Render cancelled"));
+        const bool progressEnded = !asyncDlg.isRendering() && asyncProgress
+            && !asyncProgress->isVisibleTo(&asyncDlg) && asyncOk
+            && asyncOk->isVisibleTo(&asyncDlg);
+        asyncDlg.reject();
+        const bool closedAfterCancel = !asyncDlg.isVisible();
+
+        const QString asyncDraftOut =
+            QDir(m_session.sessionDir()).filePath(QStringLiteral("smoke-async-draft.mp4"));
+        RenderDialog asyncDraft(asyncDraftOut, smokeDuration, false, 0, 2, 0, this, presetArray);
+        asyncDraft.setFreeSpaceOverride(1LL << 40);
+        asyncDraft.setRangeIndex(2);
+        asyncDraft.setCustomRange(0, 2);
+        asyncDraft.setDeferAccept(true);
+        configureRenderDialog(asyncDraft);
+        bool asyncAccepted = false;
+        connect(&asyncDraft, &RenderDialog::renderRequested, &asyncDraft, [&] {
+            startAsyncRender(&asyncDraft, QStringLiteral("render.draft"), asyncDraft.params(),
+                             &asyncAccepted);
+        });
+        asyncDraft.show();
+        if (auto *draftButtons = asyncDraft.findChild<QDialogButtonBox *>()) {
+            if (QPushButton *draftOk = draftButtons->button(QDialogButtonBox::Ok)) {
+                draftOk->click();
+            }
+        }
+        QElapsedTimer asyncWait;
+        asyncWait.start();
+        while (!asyncAccepted && asyncWait.elapsed() < 30000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        }
+        const bool asyncDraftOk = asyncAccepted && asyncDraft.result() == QDialog::Accepted
+            && QFileInfo::exists(asyncDraftOut) && QFileInfo(asyncDraftOut).size() > 0
+            && !asyncDraft.isRendering();
+        renderProgressDialogOk = progressHiddenBefore && deferredOk && progressShown
+            && cancelDeferred && progressEnded && closedAfterCancel && asyncDraftOk;
     }
 
     // Per-project render preset and folder win over the global last choice.
@@ -17265,6 +17491,7 @@ void MainWindow::runSmoke(const QString &screenshotPath) {
         << " queue_copy_path_ok=" << (queueCopyPathOk ? 1 : 0)
         << " render_estimate_ok=" << (renderEstimateOk ? 1 : 0)
         << " render_setting_ok=" << (renderSettingOk ? 1 : 0)
+        << " render_progress_dialog_ok=" << (renderProgressDialogOk ? 1 : 0)
         << " settings_search_ok=" << (settingsSearchOk ? 1 : 0)
         << " settings_reset_ok=" << (settingsResetOk ? 1 : 0)
         << " system_theme_ok=" << (systemThemeOk ? 1 : 0)

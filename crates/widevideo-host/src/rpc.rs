@@ -2355,8 +2355,28 @@ impl Host {
 
     /// `render.cancel`: cancel a queued job, or request cancellation of a
     /// running job (`status: "cancelling"`; the worker kills melt and records
-    /// the job as cancelled).
+    /// the job as cancelled). With no `id` (missing or null) it requests
+    /// cancellation of the direct `render.start`/`render.draft` currently
+    /// encoding, which polls the direct cancel marker while melt runs.
     fn render_cancel(&self, params: &Value) -> Result<Value, RpcError> {
+        let missing_id = match params.get("id") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(text)) => text.trim().is_empty(),
+            Some(_) => false,
+        };
+        if missing_id {
+            if !direct_render_active(&self.dir) {
+                return Ok(json!({ "status": "idle", "direct": true }));
+            }
+            request_direct_cancel(&self.dir)?;
+            let _ = append_render_event(
+                &self.dir,
+                "render.cancel_requested",
+                &self.caller.actor,
+                json!({ "direct": true }),
+            );
+            return Ok(json!({ "status": "cancelling", "direct": true }));
+        }
         let id = required_str(params, "id", "render.cancel")?;
         // A running job whose worker is gone is failed first (releasing its
         // snapshot); cancelling then reports that it is no longer running.
@@ -2619,6 +2639,13 @@ impl Host {
                 Some((path, used_proxies, swapped)) => (path.clone(), Some(path), used_proxies, swapped),
                 None => (source_project.clone(), None, false, 0),
             };
+        let direct = queued.is_none();
+        if direct {
+            // Clear any stale cancel request, then announce the direct render
+            // so lock-free `render.cancel` calls can target it.
+            clear_direct_cancel(&self.dir);
+            mark_direct_active(&self.dir);
+        }
         let _ = append_render_event(
             &self.dir,
             "render.started",
@@ -2675,13 +2702,73 @@ impl Host {
                     }),
                 )
             }
-            None => render_project(&project, &options),
+            None => {
+                // Direct renders report throttled progress into the event log
+                // (clients tail it with `events.list`) and poll the direct
+                // cancel marker while melt encodes.
+                let mut last_write: Option<std::time::Instant> = None;
+                let mut on_progress = |progress: RenderProgress| {
+                    let due = last_write.is_none_or(|at| {
+                        at.elapsed() >= std::time::Duration::from_millis(300)
+                    });
+                    if due || progress.percent == 100 {
+                        last_write = Some(std::time::Instant::now());
+                        let _ = append_render_event(
+                            &self.dir,
+                            "render.progress",
+                            actor,
+                            json!({
+                                "method": method,
+                                "out": out_path.display().to_string(),
+                                "start": start,
+                                "frames": frames,
+                                "frames_done": progress.frames_done,
+                                "frames_total": progress.frames_total,
+                                "percent": progress.percent,
+                                "queued": false,
+                            }),
+                        );
+                    }
+                };
+                let mut should_cancel = || direct_cancel_requested(&self.dir);
+                render_project_with_control(
+                    &project,
+                    &options,
+                    Some(RenderControl {
+                        on_progress: &mut on_progress,
+                        should_cancel: &mut should_cancel,
+                    }),
+                )
+            }
         };
         let result = match rendered {
             Ok(result) => result,
             Err(err) => {
+                if direct {
+                    finish_direct_render(&self.dir);
+                }
                 if let Some(path) = &temp_window {
                     let _ = std::fs::remove_file(path);
+                }
+                if direct && matches!(err, HostError::RenderCancelled(_)) {
+                    let _ = append_render_event(
+                        &self.dir,
+                        "render.cancelled",
+                        actor,
+                        json!({
+                            "method": method,
+                            "out": out_path.display().to_string(),
+                            "start": start,
+                            "frames": frames,
+                            "revision": project_revision,
+                            "queued": false,
+                            "error": err.to_string(),
+                        }),
+                    );
+                    return Err(RpcError::application(format!(
+                        "render cancelled ({} of {} frames)",
+                        start, frames
+                    )));
                 }
                 let _ = append_render_event(
                     &self.dir,
@@ -2699,6 +2786,9 @@ impl Host {
                 return Err(err.into());
             }
         };
+        if direct {
+            finish_direct_render(&self.dir);
+        }
         if let Some(path) = &temp_window {
             let _ = std::fs::remove_file(path);
         }
@@ -2894,6 +2984,46 @@ fn render_response(
             render: &result,
         }),
     }
+}
+
+/// Marker present while a direct (non-queued) `render.start`/`render.draft`
+/// is encoding; `render.cancel` without an id only writes the cancel flag
+/// while this marker exists, so an idle cancel cannot poison the next render.
+const DIRECT_ACTIVE_MARKER: &str = "render-direct.active";
+/// Cancel request for the direct render currently encoding.
+const DIRECT_CANCEL_FLAG: &str = "render-cancel-direct.flag";
+
+fn direct_render_active(dir: &Path) -> bool {
+    dir.join(DIRECT_ACTIVE_MARKER).is_file()
+}
+
+fn mark_direct_active(dir: &Path) {
+    let _ = std::fs::write(
+        dir.join(DIRECT_ACTIVE_MARKER),
+        format!("{}\n", std::process::id()),
+    );
+}
+
+fn request_direct_cancel(dir: &Path) -> Result<(), HostError> {
+    let now = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    std::fs::write(dir.join(DIRECT_CANCEL_FLAG), format!("{now}\n"))
+        .map_err(|err| HostError::io("failed to write direct render cancel flag", err))
+}
+
+fn direct_cancel_requested(dir: &Path) -> bool {
+    dir.join(DIRECT_CANCEL_FLAG).is_file()
+}
+
+fn clear_direct_cancel(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(DIRECT_CANCEL_FLAG));
+}
+
+fn finish_direct_render(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(DIRECT_ACTIVE_MARKER));
+    clear_direct_cancel(dir);
 }
 
 fn append_render_event(
@@ -3583,6 +3713,9 @@ mod tests {
         }
         let dir = init_session("media");
         let owner = Host::new(&dir).unwrap();
+        // A stale direct cancel flag from an earlier idle cancel must be
+        // cleared when the next direct render starts.
+        fs::write(dir.join("render-cancel-direct.flag"), "1\n").unwrap();
 
         // Draft: small, fast and low resolution.
         let draft = owner
@@ -3645,10 +3778,120 @@ mod tests {
         assert_eq!(bad.code, -32602);
         assert!(bad.message.contains("outside the project duration"), "{}", bad.message);
 
-        // Render events were recorded; the project revision did not change.
-        let events = owner.call("events.list", json!({ "kinds": ["render.started", "render.finished"] })).unwrap();
-        assert!(events["events"].as_array().unwrap().len() >= 4);
+        // Render events were recorded (including throttled direct progress);
+        // the project revision did not change and the direct markers are gone.
+        let events = owner
+            .call(
+                "events.list",
+                json!({ "kinds": ["render.started", "render.finished", "render.progress"] }),
+            )
+            .unwrap();
+        let list = events["events"].as_array().unwrap();
+        assert!(list.iter().filter(|e| e["kind"] == "render.started").count() >= 2);
+        assert!(list.iter().filter(|e| e["kind"] == "render.finished").count() >= 2);
+        let progress: Vec<&Value> = list
+            .iter()
+            .filter(|e| e["kind"] == "render.progress")
+            .collect();
+        assert!(!progress.is_empty(), "direct renders must emit render.progress");
+        for event in &progress {
+            assert_eq!(event["data"]["queued"], false);
+            assert_eq!(event["data"]["method"], "render.draft");
+            let total = event["data"]["frames_total"].as_i64().unwrap();
+            let done = event["data"]["frames_done"].as_i64().unwrap();
+            let percent = event["data"]["percent"].as_u64().unwrap();
+            assert!(total > 0 && done >= 1 && done <= total, "{event}");
+            assert!(percent <= 100, "{event}");
+        }
         assert_eq!(owner.call("project.inspect", json!({})).unwrap()["revision"], 0);
+        assert!(!dir.join("render-cancel-direct.flag").exists());
+        assert!(!dir.join("render-direct.active").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_render_cancel_needs_no_id_and_reports_idle_when_not_rendering() {
+        let dir = init_session("direct-cancel-idle");
+        let owner = Host::new(&dir).unwrap();
+        // No direct render is encoding: no cancel flag is written.
+        let idle = owner.call("render.cancel", json!({})).unwrap();
+        assert_eq!(idle["status"], "idle");
+        assert_eq!(idle["direct"], true);
+        assert!(!dir.join("render-direct.active").exists());
+        assert!(!dir.join("render-cancel-direct.flag").exists());
+        let idle_null = owner.call("render.cancel", json!({ "id": null })).unwrap();
+        assert_eq!(idle_null["status"], "idle");
+        // A missing id never touches the queue.
+        assert_eq!(owner.call("render.cancel", json!({ "id": "job-1" })).unwrap_err().code, -32000);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_render_stops_when_cancelled_without_an_id() {
+        if !melt_available() {
+            eprintln!("skipping direct cancel test: no melt binary found");
+            return;
+        }
+        let dir = init_session("media-cancel");
+        let owner = Host::new(&dir).unwrap();
+        let worker = owner.clone();
+        let handle = std::thread::spawn(move || {
+            worker.call(
+                "render.draft",
+                json!({
+                    "out": "drafts/cancel.mp4",
+                    "start": 0,
+                    "frames": 250,
+                    "width": 960,
+                }),
+            )
+        });
+        // Wait until the direct render announces itself, then cancel it.
+        let mut cancel = None;
+        for _ in 0..600 {
+            if dir.join("render-direct.active").is_file() {
+                let reply = owner.call("render.cancel", json!({})).unwrap();
+                cancel = Some(reply);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let cancel = cancel.expect("direct render never became active");
+        assert_eq!(cancel["status"], "cancelling", "{cancel}");
+        assert_eq!(cancel["direct"], true);
+        let result = handle.join().unwrap();
+        let err = result.expect_err("cancelled direct render must not succeed");
+        assert!(err.message.contains("cancelled"), "{}", err.message);
+
+        // Cleaned up: markers gone, partial output removed, events recorded.
+        assert!(!dir.join("render-direct.active").exists());
+        assert!(!dir.join("render-cancel-direct.flag").exists());
+        assert!(!dir.join("drafts").join("cancel.mp4").exists());
+        let events = owner
+            .call(
+                "events.list",
+                json!({ "kinds": ["render.cancelled", "render.cancel_requested", "render.failed"] }),
+            )
+            .unwrap();
+        let kinds: Vec<&str> = events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap())
+            .collect();
+        assert!(kinds.contains(&"render.cancel_requested"), "{kinds:?}");
+        assert!(kinds.contains(&"render.cancelled"), "{kinds:?}");
+        assert!(!kinds.contains(&"render.failed"), "{kinds:?}");
+
+        // The session is not left locked: a normal render still works after.
+        let after = owner
+            .call(
+                "render.draft",
+                json!({ "out": "drafts/after.mp4", "start": 0, "frames": 2, "width": 320 }),
+            )
+            .unwrap();
+        assert_eq!(after["status"], "completed");
 
         let _ = fs::remove_dir_all(&dir);
     }

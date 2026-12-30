@@ -19,11 +19,13 @@ class QComboBox;
 class QDialogButtonBox;
 class QDoubleSpinBox;
 class QEvent;
+class QFormLayout;
 class QFrame;
 class QKeySequenceEdit;
 class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
+class QProgressBar;
 class QPushButton;
 class QSpinBox;
 class QStackedWidget;
@@ -318,11 +320,42 @@ public:
     /// Refresh the estimate line, inline error and OK button state.
     void refreshValidation();
 
+    /// When enabled, OK emits renderRequested() instead of accepting so the
+    /// caller can run the render asynchronously while the dialog stays open
+    /// in progress mode (see beginRenderProgress).
+    void setDeferAccept(bool defer);
+    bool isRendering() const { return m_rendering; }
+    /// Hide the options and show the progress bar; Cancel now requests
+    /// cancellation via cancelRequested() instead of closing the dialog.
+    void beginRenderProgress();
+    /// Update the progress bar and "Rendering frame N of M (P%)" line.
+    void setRenderProgress(int percent, qint64 framesDone, qint64 framesTotal);
+    void setRenderStatus(const QString &text);
+    /// Re-enable Cancel after a cancel request could not be delivered.
+    void allowCancelAgain();
+    /// Leave progress mode: restore the options and buttons, refresh
+    /// validation and optionally show a render error above the buttons.
+    void endRenderProgress(const QString &errorText = QString());
+
+    void reject() override;
+
+signals:
+    void renderRequested();
+    void cancelRequested();
+
 private:
     void syncRangeWidgets();
     void applyPresetId(const QString &id);
     void syncFormatWidgets();
 
+    QWidget *m_formWidget = nullptr;
+    QProgressBar *m_progress = nullptr;
+    QLabel *m_progressLabel = nullptr;
+    QPushButton *m_okButton = nullptr;
+    QPushButton *m_cancelButton = nullptr;
+    bool m_deferAccept = false;
+    bool m_rendering = false;
+    bool m_cancelPending = false;
     QLineEdit *m_path = nullptr;
     QComboBox *m_range = nullptr;
     QSpinBox *m_start = nullptr;

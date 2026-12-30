@@ -134,6 +134,18 @@ public:
     QString renderSetting(const QString &key, const QString &fallback = QString()) const;
     void rememberRenderParams(const QJsonObject &params);
     void configureRenderDialog(RenderDialog &dialog) const;
+    /// Run a direct render (render.start / render.draft) on a separate RPC
+    /// connection while `dialog` stays open in progress mode, feeding its
+    /// progress bar from `events.list`. On success the dialog is accepted and
+    /// *asyncAccepted is set; on failure the dialog resets for a retry.
+    void startAsyncRender(RenderDialog *dialog, const QString &method,
+                          const QJsonObject &params, bool *asyncAccepted);
+    /// Poll `events.list` for new `render.progress` events of the direct
+    /// render and update the open RenderDialog.
+    void pollRenderProgress();
+    /// Ask the host to cancel the direct render behind `dialog` (`render.cancel`
+    /// with no id).
+    void requestRenderCancel(RenderDialog *dialog);
     /// Queue selection helpers shared by the inspector buttons and smoke test.
     QJsonObject selectedQueueJob() const;
     bool selectQueueJob(const QString &id);
@@ -940,6 +952,9 @@ private:
     double m_sourcePlayFps = 25.0;
     QTimer m_queuePollTimer;
     QTimer m_autosaveTimer;
+    QTimer m_renderPollTimer;
+    RenderDialog *m_renderDialog = nullptr;
+    quint64 m_renderProgressSince = 0;
     QElapsedTimer m_playClock;
     PlaybackPlayer m_player;
     QJsonArray m_renderPresets;

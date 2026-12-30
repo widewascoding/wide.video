@@ -85,12 +85,16 @@ Scoped tokens created with `token.create` authenticate IPC connections with
 only their actor and scopes (the `server.json` discovery token remains the
 full-access owner). Events are appended to `<session>/events.jsonl`
 (`project.changed`, `session.autosaved`, `session.recovered`,
-`token.created|revoked`, `render.started|finished|failed|contact_sheet`); once
-the live log reaches 1000 entries it rotates to `events.1.jsonl` (one previous
-generation is kept) and a torn final line is ignored. Poll events with
-`events.list` using `since`/`next_since`. `render.draft` renders through a
-temporary downscaled MLT profile and `preview.contact_sheet` tiles real
-`melt` frames with FFmpeg.
+`token.created|revoked`, `render.started|progress|finished|failed|cancelled|contact_sheet`);
+once the live log reaches 1000 entries it rotates to `events.1.jsonl` (one
+previous generation is kept) and a torn final line is ignored. Poll events with
+`events.list` using `since`/`next_since`. Direct renders emit throttled
+`render.progress` events (queued jobs report progress through `render.queue`),
+and `render.cancel` without an `id` stops the direct render that is encoding;
+the render dialog uses both to stay open with a live progress bar and a
+working Cancel button. `render.draft` renders through a temporary downscaled
+MLT profile and `preview.contact_sheet` tiles real `melt` frames with
+FFmpeg.
 
 ### Durability, recovery and locking
 

@@ -1726,3 +1726,57 @@ full editor `tools/shell/smoke.ps1` was not rerun.
 
 Added to the same change: the launcher footer now shows only the version number
 `0.2.0` instead of `wide.video 0.2.0`, and the launcher smoke checks that text.
+
+## Non-blocking render dialog with progress from events.list (2026-12-30)
+
+The render dialog no longer blocks on a synchronous `render.start`/
+`render.draft` RPC. In the editor, OK on those methods switches
+`RenderDialog` into progress mode (the options are hidden, a `renderProgress`
+bar and `renderProgressLabel` line appear, OK is hidden and Cancel becomes
+"Cancel render") and `MainWindow::startAsyncRender` runs the render through
+`AsyncRpc::call` on its own connection so the modal dialog keeps processing
+events. Queue methods (`render.enqueue`/`render.update`) keep the existing
+synchronous quick path.
+
+Host (`crates/widevideo-host/src/rpc.rs`):
+- Direct renders report throttled `render.progress` events (at most every
+  300 ms, plus 100%) with `{method, out, start, frames, frames_done,
+  frames_total, percent, queued: false}`; queued jobs still report through the
+  queue file only.
+- `render.cancel` with a missing/null/empty `id` cancels the direct render:
+  it writes `render-cancel-direct.flag` and returns
+  `{"status":"cancelling","direct":true}` while a direct render is active
+  (`render-direct.active` marker), or `{"status":"idle","direct":true}`
+  without writing a flag when none is running. The direct render polls the flag
+  while melt encodes, kills melt, deletes partial output, logs
+  `render.cancelled` instead of `render.failed` and returns an error message
+  containing "cancelled". Stale flags are cleared when a direct render starts
+  and both markers are removed when it ends. `render.cancel` with an `id`
+  keeps its queued-job behaviour.
+
+Shell (`shell/src/dialogs.*`, `shell/src/mainwindow.*`):
+- `RenderDialog` gained `setDeferAccept`, `renderRequested`/`cancelRequested`
+  signals, `beginRenderProgress`/`setRenderProgress`/`setRenderStatus`/
+  `allowCancelAgain`/`endRenderProgress` and `isRendering()`. While
+  rendering, `reject()` (Cancel, Escape, close) emits `cancelRequested`
+  and disables Cancel instead of closing.
+- `MainWindow` records the `events.list` cursor before starting, polls every
+  250 ms for `render.progress` events, updates the dialog, and on success shows
+  the existing status message and accepts the dialog. On failure it restores
+  the dialog and shows "Render cancelled" or "Render failed: ..." so the user
+  can retry. The autosave timer skips ticks while the render dialog is
+  rendering because the direct render holds the session lock.
+
+Verification: `cargo test -p widevideo-host --lib` targeted tests
+`direct_render_cancel_needs_no_id_and_reports_idle_when_not_rendering`,
+`direct_render_stops_when_cancelled_without_an_id`,
+`draft_render_and_contact_sheet_use_real_media` (asserts
+`render.progress` events and stale-flag clearing) and
+`running_job_cancel_request_and_status` all pass. Shell smoke token added:
+`render_progress_dialog_ok=1` (deferred OK, progress widgets, Cancel
+requesting cancellation instead of closing, and a real 2-frame draft render
+through `startAsyncRender`). Rebuilt with `cargo build -p widevideo-cli` and
+`tools/shell/build.ps1` (exit 0); the full `tools/shell/smoke.ps1` passed
+(exit 0, `SMOKE_OK`, `render_progress_dialog_ok=1`, screenshot
+`artifacts/shell/smoke.png`). The 2-frame draft render wrote its
+`render.progress` events and output file.

@@ -31,6 +31,7 @@
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QPlainTextEdit>
+#include <QProgressBar>
 #include <QScrollArea>
 #include <QSet>
 #include <QSettings>
@@ -1229,7 +1230,9 @@ RenderDialog::RenderDialog(const QString &suggestedPath, int durationFrames,
       m_playhead(playhead) {
     setWindowTitle(QStringLiteral("Render"));
     auto *layout = new QVBoxLayout(this);
-    auto *form = new QFormLayout();
+    m_formWidget = new QWidget(this);
+    auto *form = new QFormLayout(m_formWidget);
+    form->setContentsMargins(0, 0, 0, 0);
 
     auto *pathRow = new QHBoxLayout();
     m_path = new QLineEdit(suggestedPath, this);
@@ -1317,7 +1320,23 @@ RenderDialog::RenderDialog(const QString &suggestedPath, int durationFrames,
     m_enqueue = new QCheckBox(QStringLiteral("Add to render queue (render in the background later)"), this);
     m_enqueue->setChecked(false);
     form->addRow(QString(), m_enqueue);
-    layout->addLayout(form);
+    layout->addWidget(m_formWidget);
+
+    // Progress mode: shown instead of the options while a direct render runs.
+    m_progressLabel = new QLabel(this);
+    m_progressLabel->setObjectName(QStringLiteral("renderProgressLabel"));
+    m_progressLabel->setTextFormat(Qt::PlainText);
+    m_progressLabel->setWordWrap(true);
+    m_progressLabel->setVisible(false);
+    layout->addWidget(m_progressLabel);
+
+    m_progress = new QProgressBar(this);
+    m_progress->setObjectName(QStringLiteral("renderProgress"));
+    m_progress->setRange(0, 100);
+    m_progress->setValue(0);
+    m_progress->setTextVisible(true);
+    m_progress->setVisible(false);
+    layout->addWidget(m_progress);
 
     m_sizeEstimate = new QLabel(this);
     m_sizeEstimate->setObjectName(QStringLiteral("renderSizeEstimate"));
@@ -1332,13 +1351,23 @@ RenderDialog::RenderDialog(const QString &suggestedPath, int durationFrames,
     layout->addWidget(m_error);
 
     m_buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    m_okButton = m_buttons->button(QDialogButtonBox::Ok);
+    m_cancelButton = m_buttons->button(QDialogButtonBox::Cancel);
     connect(m_buttons, &QDialogButtonBox::accepted, this, [this] {
+        if (m_rendering) {
+            return;
+        }
         refreshValidation();
-        if (validate().isEmpty()) {
+        if (!validate().isEmpty()) {
+            return;
+        }
+        if (m_deferAccept) {
+            emit renderRequested();
+        } else {
             accept();
         }
     });
-    connect(m_buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    connect(m_buttons, &QDialogButtonBox::rejected, this, [this] { reject(); });
     layout->addWidget(m_buttons);
 
     connect(m_range, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
@@ -1381,6 +1410,114 @@ RenderDialog::RenderDialog(const QString &suggestedPath, int durationFrames,
         applyParams(initialParams);
     }
     refreshValidation();
+}
+
+void RenderDialog::setDeferAccept(bool defer) {
+    m_deferAccept = defer;
+}
+
+void RenderDialog::beginRenderProgress() {
+    m_rendering = true;
+    m_cancelPending = false;
+    if (m_formWidget) {
+        m_formWidget->setVisible(false);
+    }
+    if (m_sizeEstimate) {
+        m_sizeEstimate->setVisible(false);
+    }
+    if (m_error) {
+        m_error->setText(QString());
+        m_error->setVisible(false);
+    }
+    if (m_progressLabel) {
+        m_progressLabel->setText(QStringLiteral("Starting render..."));
+        m_progressLabel->setVisible(true);
+    }
+    if (m_progress) {
+        m_progress->setValue(0);
+        m_progress->setFormat(QStringLiteral("%p%"));
+        m_progress->setVisible(true);
+    }
+    if (m_okButton) {
+        m_okButton->setVisible(false);
+    }
+    if (m_cancelButton) {
+        m_cancelButton->setText(QStringLiteral("Cancel render"));
+        m_cancelButton->setEnabled(true);
+    }
+}
+
+void RenderDialog::setRenderProgress(int percent, qint64 framesDone, qint64 framesTotal) {
+    const int clamped = qBound(0, percent, 100);
+    if (m_progress) {
+        m_progress->setValue(clamped);
+    }
+    if (!m_cancelPending && m_progressLabel && framesTotal > 0) {
+        m_progressLabel->setText(QStringLiteral("Rendering frame %1 of %2 (%3%)")
+                                     .arg(qMin(framesDone, framesTotal))
+                                     .arg(framesTotal)
+                                     .arg(clamped));
+    }
+}
+
+void RenderDialog::setRenderStatus(const QString &text) {
+    if (m_progressLabel) {
+        m_progressLabel->setText(text);
+    }
+}
+
+void RenderDialog::allowCancelAgain() {
+    m_cancelPending = false;
+    if (m_cancelButton) {
+        m_cancelButton->setEnabled(true);
+    }
+    setRenderStatus(QStringLiteral("Rendering..."));
+}
+
+void RenderDialog::endRenderProgress(const QString &errorText) {
+    m_rendering = false;
+    m_cancelPending = false;
+    if (m_progressLabel) {
+        m_progressLabel->setText(QString());
+        m_progressLabel->setVisible(false);
+    }
+    if (m_progress) {
+        m_progress->setValue(0);
+        m_progress->setVisible(false);
+    }
+    if (m_formWidget) {
+        m_formWidget->setVisible(true);
+    }
+    if (m_sizeEstimate) {
+        m_sizeEstimate->setVisible(true);
+    }
+    if (m_okButton) {
+        m_okButton->setVisible(true);
+    }
+    if (m_cancelButton) {
+        m_cancelButton->setText(QStringLiteral("Cancel"));
+        m_cancelButton->setEnabled(true);
+    }
+    refreshValidation();
+    if (m_error && !errorText.isEmpty()) {
+        m_error->setText(errorText);
+        m_error->setVisible(true);
+    }
+}
+
+void RenderDialog::reject() {
+    if (m_rendering) {
+        if (!m_cancelPending) {
+            m_cancelPending = true;
+            if (m_cancelButton) {
+                m_cancelButton->setEnabled(false);
+            }
+            setRenderStatus(QStringLiteral("Cancelling render..."));
+            emit cancelRequested();
+        }
+        return;
+    }
+    FramelessDialog::reject();
 }
 
 void RenderDialog::applyPresetId(const QString &id) {

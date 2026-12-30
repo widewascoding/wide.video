@@ -100,7 +100,12 @@ distributable or release-hardened, but are not required for it to be usable.
 - [ ] Keyframe editing on the timeline (the Inspector KeyframeGraph already
   exists)
 - [ ] Multiple animated parameters per effect
-- [ ] Non-blocking render dialog with progress from `events.list`
+- [x] **Non-blocking render dialog with progress from `events.list`.** The
+  render dialog stays open in progress mode while `render.start`/`render.draft`
+  run on a separate RPC connection; throttled `render.progress` events
+  (queued:false) feed the bar, Cancel requests direct cancellation
+  (`render.cancel` with no id), and failures reset the dialog for a retry.
+  Details and validation evidence are in `docs/STATUS.md`.
 - [ ] Intuitive user manual / in-app help
 - [ ] Thumbnail cache between requests
 - [ ] Live push for `events.subscribe`
