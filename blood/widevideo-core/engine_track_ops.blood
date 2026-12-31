@@ -1,0 +1,137 @@
+namespace widevideo.core
+
+// Engine operation handlers for tracks (ported from engine.rs).
+
+fn engine_add_track(mut project: Project, track: Track) -> Result<Vec<Operation>, EngineError> {
+    match project.sequence.track(track.id) {
+        .Some(_) => return .Err(.InvalidOperation("track ${track.id} already exists")),
+        .None => (),
+    }
+    project.sequence.tracks.push(track.clone())
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.RemoveTrack(track.id.clone()))
+    .Ok(inv)
+}
+
+fn engine_remove_track(mut project: Project, track_id: str) -> Result<Vec<Operation>, EngineError> {
+    let index = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let track: Track = try {
+        project.sequence.tracks.remove(index)?
+    } catch {
+        _ => return .Err(.InvalidOperation("track $track_id not found")),
+    }
+    // External transitions that touch the removed track go with it, and are
+    // restored in place when the removal is undone.
+    let removed_transitions: Vec<(u64, Transition)> = Vec.new()
+    let i: u64 = 0
+    while i < project.sequence.transitions.len() {
+        let transition = project.sequence.transitions[i].clone()
+        let from_touches = match transition.from_track {
+            .Some(from) => from == track_id,
+            .None => false,
+        }
+        if transition.to_track == track_id || from_touches {
+            let removed: Transition = try {
+                project.sequence.transitions.remove(i)?
+            } catch {
+                _ => return .Err(.InvalidOperation("transition ${transition.id} not found")),
+            }
+            removed_transitions.push((i, removed))
+        } else {
+            i += 1
+        }
+    }
+    let inverse: Vec<Operation> = Vec.new()
+    inverse.push(Operation.RestoreTrack { index: index, track: track })
+    for j in 0..removed_transitions.len() {
+        let idx = removed_transitions[j].0
+        let transition = removed_transitions[j].1.clone()
+        inverse.push(Operation.RestoreTransition { index: idx, transition: transition })
+    }
+    .Ok(inverse)
+}
+
+fn engine_restore_track(mut project: Project, index: u64, track: Track) -> Result<Vec<Operation>, EngineError> {
+    match project.sequence.track(track.id) {
+        .Some(_) => return .Err(.InvalidOperation("track ${track.id} already exists")),
+        .None => (),
+    }
+    let len = project.sequence.tracks.len()
+    let at = if index > len { len } else { index }
+    try {
+        project.sequence.tracks.insert(at, track.clone())?
+    } catch {
+        _ => return .Err(.InvalidOperation("track ${track.id} already exists")),
+    }
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.RemoveTrack(track.id.clone()))
+    .Ok(inv)
+}
+
+fn engine_reorder_track(mut project: Project, track_id: str, to_index: u64) -> Result<Vec<Operation>, EngineError> {
+    let from_index = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let len = project.sequence.tracks.len()
+    if to_index >= len {
+        return .Err(.InvalidOperation("track index $to_index is out of range (0..$len)"))
+    }
+    let track: Track = try {
+        project.sequence.tracks.remove(from_index)?
+    } catch {
+        _ => return .Err(.InvalidOperation("track $track_id not found")),
+    }
+    try {
+        project.sequence.tracks.insert(to_index, track)?
+    } catch {
+        _ => return .Err(.InvalidOperation("track index $to_index is out of range (0..$len)")),
+    }
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.ReorderTrack { track_id: track_id.clone(), to_index: from_index })
+    .Ok(inv)
+}
+
+fn engine_set_track_state(
+    mut project: Project,
+    track_id: str,
+    muted: Option<bool>,
+    hidden: Option<bool>,
+    locked: Option<bool>,
+) -> Result<Vec<Operation>, EngineError> {
+    if muted.is_none() && hidden.is_none() && locked.is_none() {
+        return .Err(.InvalidOperation("set-track-state needs at least one of muted, hidden, locked"))
+    }
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let track = project.sequence.tracks[ti].clone()
+    let old_muted = track.muted
+    let old_hidden = track.hidden
+    let old_locked = track.locked
+    match muted {
+        .Some(value) => track.muted = value,
+        .None => (),
+    }
+    match hidden {
+        .Some(value) => track.hidden = value,
+        .None => (),
+    }
+    match locked {
+        .Some(value) => track.locked = value,
+        .None => (),
+    }
+    project.sequence.tracks[ti] = track
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.SetTrackState {
+        track_id: track_id.clone(),
+        muted: .Some(old_muted),
+        hidden: .Some(old_hidden),
+        locked: .Some(old_locked),
+    })
+    .Ok(inv)
+}

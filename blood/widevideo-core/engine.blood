@@ -1,0 +1,265 @@
+namespace widevideo.core
+
+// Transactional dispatcher: validate, apply atomically, record inverses, undo.
+
+@derive(Eq)
+pub enum EngineError {
+    Model(ModelError)
+    InvalidOperation(str)
+    EmptyTransaction
+    RevisionConflict { expected: u64, actual: u64 }
+    NothingToDo { action: str }
+}
+
+pub fn EngineError.message(err: EngineError) -> str {
+    match err {
+        .Model(inner) => ModelError.message(inner),
+        .InvalidOperation(reason) => "invalid operation: $reason",
+        .EmptyTransaction => "transaction is empty",
+        .RevisionConflict { expected, actual } => "revision conflict: caller expected $expected, project is at $actual",
+        .NothingToDo { action } => "nothing to $action",
+    }
+}
+
+@derive(Eq)
+pub struct Engine {
+    project: Project
+    undo_stack: Vec<Record>
+    redo_stack: Vec<Record>
+}
+
+pub fn Engine.new(project: Project) -> Result<Engine, EngineError> {
+    match Project.validate(project) {
+        .Ok(_) => (),
+        .Err(err) => return .Err(.Model(err)),
+    }
+    .Ok(Engine {
+        project: project.clone(),
+        undo_stack: Vec.new(),
+        redo_stack: Vec.new(),
+    })
+}
+
+pub fn Engine.project(e: Engine) -> Project {
+    e.project.clone()
+}
+
+pub fn Engine.revision(e: Engine) -> u64 {
+    e.project.revision
+}
+
+pub fn Engine.undo_stack(e: Engine) -> Vec<Record> {
+    e.undo_stack.clone()
+}
+
+pub fn Engine.redo_stack(e: Engine) -> Vec<Record> {
+    e.redo_stack.clone()
+}
+
+/// Dry run. Never mutates the project or history.
+pub fn Engine.propose(e: Engine, tx: Transaction) -> Proposal {
+    let preview = e.project.clone()
+    let error: Option<str> = .None
+    let inverse_ops: Vec<Operation> = Vec.new()
+
+    if tx.operations.len() == 0 {
+        error = .Some(EngineError.message(EngineError.EmptyTransaction))
+    } else {
+        match tx.base_revision {
+            .Some(expected) => {
+                if expected != e.project.revision {
+                    error = .Some(EngineError.message(EngineError.RevisionConflict {
+                        expected: expected,
+                        actual: e.project.revision,
+                    }))
+                }
+            },
+            .None => (),
+        }
+    }
+    if error.is_none() {
+        match apply_ops(mut preview, tx.operations) {
+            .Ok(inv) => inverse_ops = inv,
+            .Err(err) => error = .Some(EngineError.message(err)),
+        }
+    }
+
+    let diff: Option<ProposalDiff> = if error.is_none() {
+        .Some(diff_projects(e.project.clone(), preview.clone()))
+    } else {
+        .None
+    }
+    Proposal {
+        valid: error.is_none(),
+        label: tx.label.clone(),
+        actor: tx.actor.clone(),
+        base_revision: tx.base_revision,
+        current_revision: e.project.revision,
+        operations: tx.operations.clone(),
+        inverse_ops: if error.is_none() { inverse_ops } else { Vec.new() },
+        diff: diff,
+        error: error,
+    }
+}
+
+/// Apply all operations or none. The project revision increases once per
+/// committed transaction, regardless of how many operations it contains.
+pub fn Engine.apply(mut e: Engine, tx: Transaction) -> Result<Applied, EngineError> needs { std.sys.Clock } {
+    if tx.operations.len() == 0 {
+        return .Err(.EmptyTransaction)
+    }
+    match tx.base_revision {
+        .Some(expected) => {
+            if expected != e.project.revision {
+                return .Err(.RevisionConflict {
+                    expected: expected,
+                    actual: e.project.revision,
+                })
+            }
+        },
+        .None => (),
+    }
+    if std.text.trim(tx.actor).len() == 0 {
+        return .Err(.InvalidOperation("actor must not be empty"))
+    }
+    if std.text.trim(tx.label).len() == 0 {
+        return .Err(.InvalidOperation("label must not be empty"))
+    }
+
+    let base_revision = e.project.revision
+    let inverse_ops = match apply_ops(mut e.project, tx.operations) {
+        .Ok(ops) => ops,
+        .Err(err) => return .Err(err),
+    }
+    let applied_revision = e.project.revision
+    e.undo_stack.push(Record {
+        label: tx.label.clone(),
+        actor: tx.actor.clone(),
+        base_revision: base_revision,
+        applied_revision: applied_revision,
+        operations: tx.operations.clone(),
+        inverse_ops: inverse_ops.clone(),
+        metadata: tx.metadata.clone(),
+        timestamp: now_unix(),
+    })
+    e.redo_stack.clear()
+    .Ok(Applied {
+        revision: applied_revision,
+        label: tx.label.clone(),
+        actor: tx.actor.clone(),
+        operations: tx.operations.clone(),
+        inverse_ops: inverse_ops,
+    })
+}
+
+pub fn Engine.undo(mut e: Engine, actor: str) -> Result<Applied, EngineError> needs { std.sys.Clock } {
+    let record: Record = try {
+        e.undo_stack.pop()?
+    } catch {
+        _ => return .Err(.NothingToDo { action: "undo" }),
+    }
+    let base_revision = e.project.revision
+    let applied_ops = record.inverse_ops.clone()
+    let redo_ops = match apply_ops(mut e.project, record.inverse_ops) {
+        .Ok(ops) => ops,
+        .Err(err) => {
+            e.undo_stack.push(record.clone())
+            return .Err(err)
+        },
+    }
+    let applied_revision = e.project.revision
+    let label = "Undo: ${record.label}"
+    e.redo_stack.push(Record {
+        label: label.clone(),
+        actor: actor.clone(),
+        base_revision: base_revision,
+        applied_revision: applied_revision,
+        operations: redo_ops.clone(),
+        inverse_ops: record.inverse_ops.clone(),
+        metadata: record.metadata.clone(),
+        timestamp: now_unix(),
+    })
+    .Ok(Applied {
+        revision: applied_revision,
+        label: label,
+        actor: actor.clone(),
+        operations: applied_ops,
+        inverse_ops: redo_ops,
+    })
+}
+
+pub fn Engine.redo(mut e: Engine, actor: str) -> Result<Applied, EngineError> needs { std.sys.Clock } {
+    let record: Record = try {
+        e.redo_stack.pop()?
+    } catch {
+        _ => return .Err(.NothingToDo { action: "redo" }),
+    }
+    let base_revision = e.project.revision
+    let applied_ops = record.operations.clone()
+    let undo_ops = match apply_ops(mut e.project, record.operations) {
+        .Ok(ops) => ops,
+        .Err(err) => {
+            e.redo_stack.push(record.clone())
+            return .Err(err)
+        },
+    }
+    let applied_revision = e.project.revision
+    let label = "Redo: ${record.label}"
+    e.undo_stack.push(Record {
+        label: label.clone(),
+        actor: actor.clone(),
+        base_revision: base_revision,
+        applied_revision: applied_revision,
+        operations: record.operations.clone(),
+        inverse_ops: undo_ops.clone(),
+        metadata: record.metadata.clone(),
+        timestamp: now_unix(),
+    })
+    .Ok(Applied {
+        revision: applied_revision,
+        label: label,
+        actor: actor.clone(),
+        operations: applied_ops,
+        inverse_ops: undo_ops,
+    })
+}
+
+fn now_unix() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        0
+    } else {
+        (ns / 1_000_000_000).to_u64()
+    }
+}
+
+/// Applies operations atomically against `project`, returning the inverse
+/// operations in the order they must be applied to undo the whole batch.
+fn apply_ops(mut project: Project, ops: [Operation]) -> Result<Vec<Operation>, EngineError> {
+    let snapshot = project.clone()
+    let inverses: Vec<Operation> = Vec.new()
+    for i in 0..ops.len() {
+        let op = ops[i].clone()
+        match apply_one(mut project, op) {
+            .Ok(inv_for_op) => {
+                for j in 0..inverses.len() {
+                    inv_for_op.push(inverses[j].clone())
+                }
+                inverses = inv_for_op
+            },
+            .Err(err) => {
+                project = snapshot.clone()
+                return .Err(err)
+            },
+        }
+    }
+    match Project.validate(project) {
+        .Ok(_) => (),
+        .Err(err) => {
+            project = snapshot.clone()
+            return .Err(.Model(err))
+        },
+    }
+    project.revision = std.u64.saturating_add(project.revision, 1)
+    .Ok(inverses)
+}

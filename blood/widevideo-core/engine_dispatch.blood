@@ -1,0 +1,86 @@
+namespace widevideo.core
+
+// Operation dispatch for the transactional engine (ported from engine.rs).
+
+fn apply_one(mut project: Project, op: Operation) -> Result<Vec<Operation>, EngineError> {
+    match op {
+        .AddTrack(track) => engine_add_track(mut project, track),
+        .RemoveTrack(track_id) => engine_remove_track(mut project, track_id),
+        .RestoreTrack { index, track } => engine_restore_track(mut project, index, track),
+        .AddClip { track_id, clip } => engine_add_clip(mut project, track_id, clip),
+        .RemoveClip { track_id, clip_id } => engine_remove_clip(mut project, track_id, clip_id),
+        .LiftClip { track_id, clip_id } => engine_remove_clip(mut project, track_id, clip_id),
+        .ExtractClip { track_id, clip_id } => engine_extract_clip(mut project, track_id, clip_id),
+        .ReplaceClip { track_id, clip } => engine_replace_clip(mut project, track_id, clip),
+        .MoveClip { from_track, clip_id, to_track, start } => {
+            engine_move_clip(mut project, from_track, clip_id, to_track, start)
+        },
+        .MoveClips(moves) => engine_move_clips(mut project, moves),
+        .TrimClip { track_id, clip_id, start, duration, source_in } => {
+            engine_trim_clip(mut project, track_id, clip_id, start, duration, source_in)
+        },
+        .RippleTrimClip { track_id, clip_id, start, duration, source_in } => {
+            engine_ripple_trim_clip(mut project, track_id, clip_id, start, duration, source_in)
+        },
+        .InsertClip { track_id, clip } => engine_insert_clip(mut project, track_id, clip),
+        .OverwriteClip { track_id, clip } => engine_overwrite_clip(mut project, track_id, clip),
+        .DuplicateClip { track_id, clip_id, new_clip_id, to_track, start } => {
+            engine_duplicate_clip(mut project, track_id, clip_id, new_clip_id, to_track, start)
+        },
+        .SplitClip { track_id, clip_id, at, new_clip_id } => {
+            engine_split_clip(mut project, track_id, clip_id, at, new_clip_id)
+        },
+        .ReorderTrack { track_id, to_index } => engine_reorder_track(mut project, track_id, to_index),
+        .SetTrackState { track_id, muted, hidden, locked } => {
+            engine_set_track_state(mut project, track_id, muted, hidden, locked)
+        },
+        .JlCut { track_id, outgoing_clip_id, incoming_clip_id, frames } => {
+            engine_jl_cut(mut project, track_id, outgoing_clip_id, incoming_clip_id, frames)
+        },
+        .SetClipSpeed { track_id, clip_id, speed } => {
+            engine_set_clip_speed(mut project, track_id, clip_id, speed)
+        },
+        .SetClipSpeedRamp { track_id, clip_id, points } => {
+            engine_set_clip_speed_ramp(mut project, track_id, clip_id, points)
+        },
+        .SetTrackMix { track_id, gain_db, pan } => {
+            engine_set_track_mix(mut project, track_id, gain_db, pan)
+        },
+        .AddEffect { track_id, clip_id, effect } => {
+            engine_add_effect(mut project, track_id, clip_id, effect)
+        },
+        .UpdateEffect { track_id, clip_id, effect } => {
+            engine_update_effect(mut project, track_id, clip_id, effect)
+        },
+        .RemoveEffect { track_id, clip_id, effect_id } => {
+            engine_remove_effect(mut project, track_id, clip_id, effect_id)
+        },
+        .SetClipGrade { track_id, clip_id, grade } => {
+            engine_set_clip_grade(mut project, track_id, clip_id, grade)
+        },
+        .SetClipMotion { track_id, clip_id, motion } => {
+            engine_set_clip_motion(mut project, track_id, clip_id, motion)
+        },
+        .SetClipLut { track_id, clip_id, path } => {
+            engine_set_clip_lut(mut project, track_id, clip_id, path)
+        },
+        .AddTransition(transition) => engine_add_transition(mut project, transition),
+        .UpdateTransition(transition) => engine_update_transition(mut project, transition),
+        .RemoveTransition(transition_id) => engine_remove_transition(mut project, transition_id),
+        .RestoreTransition { index, transition } => {
+            engine_restore_transition(mut project, index, transition)
+        },
+        .AddMarker(marker) => engine_add_marker(mut project, marker),
+        .UpdateMarker(marker) => engine_update_marker(mut project, marker),
+        .RemoveMarker(marker_id) => engine_remove_marker(mut project, marker_id),
+        .SetZone(zone) => engine_set_zone(mut project, zone),
+        .SetProfile(profile) => engine_set_profile(mut project, profile),
+        .AddSource(source) => engine_add_source(mut project, source),
+        .UpdateTitle { source_id, title } => engine_update_title(mut project, source_id, title),
+        .SetSourceMetadata { source_id, favorite, keywords } => {
+            engine_set_source_metadata(mut project, source_id, favorite, keywords)
+        },
+        .RemoveSource(source_id) => engine_remove_source(mut project, source_id),
+        .RestoreSource { index, source } => engine_restore_source(mut project, index, source),
+    }
+}

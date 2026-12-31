@@ -1,0 +1,382 @@
+namespace widevideo.core
+
+// Engine operation handlers for transitions, markers, zone, profile and bin
+// sources (ported from engine.rs).
+
+fn engine_add_transition(mut project: Project, transition: Transition) -> Result<Vec<Operation>, EngineError> {
+    if std.text.trim(transition.service).len() == 0 {
+        return .Err(.InvalidOperation("transition ${transition.id} needs a service"))
+    }
+    if engine_id_exists(project, transition.id) {
+        return .Err(.InvalidOperation("id ${transition.id} already exists"))
+    }
+    match engine_validate_transition_tracks(project, transition.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    project.sequence.transitions.push(transition.clone())
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.RemoveTransition(transition.id.clone()))
+    .Ok(inv)
+}
+
+fn engine_update_transition(mut project: Project, transition: Transition) -> Result<Vec<Operation>, EngineError> {
+    if std.text.trim(transition.service).len() == 0 {
+        return .Err(.InvalidOperation("transition ${transition.id} needs a service"))
+    }
+    match engine_validate_transition_tracks(project, transition.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let index_found = false
+    let index: u64 = 0
+    for i in 0..project.sequence.transitions.len() {
+        if project.sequence.transitions[i].id == transition.id {
+            index = i
+            index_found = true
+        }
+    }
+    if !index_found {
+        return .Err(.InvalidOperation("transition ${transition.id} not found"))
+    }
+    let previous = project.sequence.transitions[index].clone()
+    project.sequence.transitions[index] = transition.clone()
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.UpdateTransition(previous))
+    .Ok(inv)
+}
+
+fn engine_remove_transition(mut project: Project, transition_id: str) -> Result<Vec<Operation>, EngineError> {
+    let index_found = false
+    let index: u64 = 0
+    for i in 0..project.sequence.transitions.len() {
+        if project.sequence.transitions[i].id == transition_id {
+            index = i
+            index_found = true
+        }
+    }
+    if !index_found {
+        return .Err(.InvalidOperation("transition $transition_id not found"))
+    }
+    let transition: Transition = try {
+        project.sequence.transitions.remove(index)?
+    } catch {
+        _ => return .Err(.InvalidOperation("transition $transition_id not found")),
+    }
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.RestoreTransition { index: index, transition: transition })
+    .Ok(inv)
+}
+
+fn engine_restore_transition(mut project: Project, index: u64, transition: Transition) -> Result<Vec<Operation>, EngineError> {
+    if engine_id_exists(project, transition.id) {
+        return .Err(.InvalidOperation("id ${transition.id} already exists"))
+    }
+    match engine_validate_transition_tracks(project, transition.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let len = project.sequence.transitions.len()
+    let at = if index > len { len } else { index }
+    try {
+        project.sequence.transitions.insert(at, transition.clone())?
+    } catch {
+        _ => return .Err(.InvalidOperation("id ${transition.id} already exists")),
+    }
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.RemoveTransition(transition.id.clone()))
+    .Ok(inv)
+}
+
+/// Canonicalise a marker before it enters the model: it always references a
+/// concrete category (creating one when needed) and a positive frame/duration.
+fn engine_normalize_marker(mut project: Project, marker: Marker) -> Result<Marker, EngineError> {
+    if marker.frame.raw < 0 {
+        return .Err(.InvalidOperation("marker ${marker.id} has a negative frame"))
+    }
+    match marker.duration {
+        .Some(d) => {
+            if d.raw <= 0 {
+                return .Err(.InvalidOperation("marker ${marker.id} duration must be at least one frame"))
+            }
+        },
+        .None => (),
+    }
+    let category = resolve_marker_category(
+        mut project.marker_categories,
+        marker.category.clone(),
+        marker.color.clone(),
+    )
+    let normalized = marker.clone()
+    normalized.category = .Some(category.name.clone())
+    normalized.color = .Some(category.color.clone())
+    .Ok(normalized)
+}
+
+fn engine_add_marker(mut project: Project, marker: Marker) -> Result<Vec<Operation>, EngineError> {
+    let normalized = match engine_normalize_marker(mut project, marker) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(e),
+    }
+    for i in 0..project.markers.len() {
+        if project.markers[i].id == normalized.id {
+            return .Err(.InvalidOperation("marker ${normalized.id} already exists"))
+        }
+    }
+    project.markers.push(normalized.clone())
+    project.markers.sort_by_key { m => m.frame }
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.RemoveMarker(normalized.id.clone()))
+    .Ok(inv)
+}
+
+fn engine_update_marker(mut project: Project, marker: Marker) -> Result<Vec<Operation>, EngineError> {
+    let index_found = false
+    let index: u64 = 0
+    for i in 0..project.markers.len() {
+        if project.markers[i].id == marker.id {
+            index = i
+            index_found = true
+        }
+    }
+    if !index_found {
+        return .Err(.InvalidOperation("marker ${marker.id} not found"))
+    }
+    let normalized = match engine_normalize_marker(mut project, marker) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(e),
+    }
+    let old = project.markers[index].clone()
+    project.markers[index] = normalized
+    project.markers.sort_by_key { m => m.frame }
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.UpdateMarker(old))
+    .Ok(inv)
+}
+
+fn engine_remove_marker(mut project: Project, marker_id: str) -> Result<Vec<Operation>, EngineError> {
+    let index_found = false
+    let index: u64 = 0
+    for i in 0..project.markers.len() {
+        if project.markers[i].id == marker_id {
+            index = i
+            index_found = true
+        }
+    }
+    if !index_found {
+        return .Err(.InvalidOperation("marker $marker_id not found"))
+    }
+    let marker: Marker = try {
+        project.markers.remove(index)?
+    } catch {
+        _ => return .Err(.InvalidOperation("marker $marker_id not found")),
+    }
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.AddMarker(marker))
+    .Ok(inv)
+}
+
+fn engine_set_zone(mut project: Project, zone: Option<TimeRange>) -> Result<Vec<Operation>, EngineError> {
+    let old = project.zone
+    project.zone = zone
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.SetZone(old))
+    .Ok(inv)
+}
+
+fn engine_set_profile(mut project: Project, profile: Profile) -> Result<Vec<Operation>, EngineError> {
+    let old = project.profile.clone()
+    project.profile = profile.clone()
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.SetProfile(old))
+    .Ok(inv)
+}
+
+fn engine_add_source(mut project: Project, source: Source) -> Result<Vec<Operation>, EngineError> {
+    for i in 0..project.bin.len() {
+        if project.bin[i].id == source.id {
+            return .Err(.InvalidOperation("source ${source.id} already exists"))
+        }
+    }
+    if std.text.trim(source.service).len() == 0 {
+        return .Err(.InvalidOperation("source ${source.id} needs a non-empty service"))
+    }
+    let updated = source.clone()
+    match source.title {
+        .Some(title) => {
+            if source.service != MLT_TITLE_SERVICE {
+                return .Err(.InvalidOperation("source ${source.id} carries title data but uses service '${source.service}'"))
+            }
+            let normalized = match Title.normalized(title) {
+                .Ok(t) => t,
+                .Err(reason) => return .Err(.InvalidOperation("invalid title: $reason")),
+            }
+            updated.title = .Some(normalized)
+        },
+        .None => {
+            if source.service == MLT_TITLE_SERVICE && std.text.trim(source.resource).len() == 0 {
+                return .Err(.InvalidOperation("title source ${source.id} needs title data (text, size and colour)"))
+            }
+        },
+    }
+    if !Source.allows_empty_resource(updated.clone()) && std.text.trim(updated.resource).len() == 0 {
+        return .Err(.InvalidOperation("source ${source.id} needs a non-empty resource"))
+    }
+    match normalize_source_extra(mut updated.extra) {
+        .Ok(_) => (),
+        .Err(reason) => return .Err(.InvalidOperation("invalid source metadata: $reason")),
+    }
+    project.bin.push(updated.clone())
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.RemoveSource(updated.id.clone()))
+    .Ok(inv)
+}
+
+fn engine_update_title(mut project: Project, source_id: str, title: Title) -> Result<Vec<Operation>, EngineError> {
+    let index_found = false
+    let index: u64 = 0
+    for i in 0..project.bin.len() {
+        if project.bin[i].id == source_id {
+            index = i
+            index_found = true
+        }
+    }
+    if !index_found {
+        return .Err(.InvalidOperation("source $source_id not found"))
+    }
+    let previous = match project.bin[index].title.clone() {
+        .Some(t) => t,
+        .None => return .Err(.InvalidOperation("source $source_id is not a title")),
+    }
+    if project.bin[index].service != MLT_TITLE_SERVICE {
+        return .Err(.InvalidOperation("source $source_id is not a title"))
+    }
+    let normalized = match Title.normalized(title) {
+        .Ok(t) => t,
+        .Err(reason) => return .Err(.InvalidOperation("invalid title: $reason")),
+    }
+    // A locked track pins its clips: refuse title edits while any clip using
+    // the title sits on one (a shared title affects every clip).
+    for ti in 0..project.sequence.tracks.len() {
+        let track = project.sequence.tracks[ti].clone()
+        if track.locked {
+            for ci in 0..track.clips.len() {
+                match track.clips[ci].source_id {
+                    .Some(cid) => {
+                        if cid == source_id {
+                            return .Err(.InvalidOperation("track ${track.id} is locked"))
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        }
+    }
+    project.bin[index].title = .Some(normalized)
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.UpdateTitle { source_id: source_id.clone(), title: previous })
+    .Ok(inv)
+}
+
+fn engine_set_source_metadata(
+    mut project: Project,
+    source_id: str,
+    favorite: bool,
+    keywords: Vec<str>,
+) -> Result<Vec<Operation>, EngineError> {
+    let index_found = false
+    let index: u64 = 0
+    for i in 0..project.bin.len() {
+        if project.bin[i].id == source_id {
+            index = i
+            index_found = true
+        }
+    }
+    if !index_found {
+        return .Err(.InvalidOperation("source $source_id not found"))
+    }
+    let previous = source_metadata(project.bin[index].clone())
+    let normalized = match normalize_keywords(keywords) {
+        .Ok(k) => k,
+        .Err(reason) => return .Err(.InvalidOperation("invalid keywords: $reason")),
+    }
+    let keywords_unchanged = previous.keywords.len() == normalized.len()
+    if keywords_unchanged {
+        for i in 0..normalized.len() {
+            if !std.text.eq_ignore_ascii_case(previous.keywords[i], normalized[i]) {
+                keywords_unchanged = false
+            }
+        }
+    }
+    if previous.favorite == favorite && keywords_unchanged {
+        return .Err(.InvalidOperation("source $source_id metadata is unchanged"))
+    }
+    let next = SourceMetadata {
+        favorite: favorite,
+        keywords: normalized,
+    }
+    let updated_source = project.bin[index].clone()
+    set_source_metadata(mut updated_source, next)
+    project.bin[index] = updated_source
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.SetSourceMetadata {
+        source_id: source_id.clone(),
+        favorite: previous.favorite,
+        keywords: previous.keywords,
+    })
+    .Ok(inv)
+}
+
+fn engine_remove_source(mut project: Project, source_id: str) -> Result<Vec<Operation>, EngineError> {
+    let index_found = false
+    let index: u64 = 0
+    for i in 0..project.bin.len() {
+        if project.bin[i].id == source_id {
+            index = i
+            index_found = true
+        }
+    }
+    if !index_found {
+        return .Err(.InvalidOperation("source $source_id not found"))
+    }
+    for ti in 0..project.sequence.tracks.len() {
+        let track = project.sequence.tracks[ti].clone()
+        for ci in 0..track.clips.len() {
+            let clip = track.clips[ci].clone()
+            match clip.source_id {
+                .Some(cid) => {
+                    if cid == source_id {
+                        return .Err(.InvalidOperation("source $source_id is in use by clip ${clip.id} on track ${track.id}"))
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    let source: Source = try {
+        project.bin.remove(index)?
+    } catch {
+        _ => return .Err(.InvalidOperation("source $source_id not found")),
+    }
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.RestoreSource { index: index, source: source })
+    .Ok(inv)
+}
+
+fn engine_restore_source(mut project: Project, index: u64, source: Source) -> Result<Vec<Operation>, EngineError> {
+    for i in 0..project.bin.len() {
+        if project.bin[i].id == source.id {
+            return .Err(.InvalidOperation("source ${source.id} already exists"))
+        }
+    }
+    let len = project.bin.len()
+    let at = if index > len { len } else { index }
+    try {
+        project.bin.insert(at, source.clone())?
+    } catch {
+        _ => return .Err(.InvalidOperation("source ${source.id} already exists")),
+    }
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.RemoveSource(source.id.clone()))
+    .Ok(inv)
+}

@@ -1,0 +1,282 @@
+namespace widevideo.core
+
+// Engine operation handlers for clips (ported from engine.rs).
+
+fn engine_add_clip(mut project: Project, track_id: str, clip: Clip) -> Result<Vec<Operation>, EngineError> {
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    match engine_ensure_unlocked(project.sequence.tracks[ti].clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let track = project.sequence.tracks[ti].clone()
+    for j in 0..track.clips.len() {
+        if track.clips[j].id == clip.id {
+            return .Err(.InvalidOperation("clip ${clip.id} already exists on track $track_id"))
+        }
+    }
+    match engine_ensure_no_overlap(track.clone(), clip.clone(), .None) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    project.sequence.tracks[ti].clips.push(clip.clone())
+    engine_sort_clips(mut project.sequence.tracks[ti])
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.RemoveClip { track_id: track_id.clone(), clip_id: clip.id.clone() })
+    .Ok(inv)
+}
+
+fn engine_remove_clip(mut project: Project, track_id: str, clip_id: str) -> Result<Vec<Operation>, EngineError> {
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    match engine_ensure_unlocked(project.sequence.tracks[ti].clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let ci = match engine_clip_index(project.sequence.tracks[ti].clone(), clip_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let clip: Clip = try {
+        project.sequence.tracks[ti].clips.remove(ci)?
+    } catch {
+        _ => return .Err(.InvalidOperation("clip $clip_id not found on track $track_id")),
+    }
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.AddClip { track_id: track_id.clone(), clip: clip })
+    .Ok(inv)
+}
+
+fn engine_extract_clip(mut project: Project, track_id: str, clip_id: str) -> Result<Vec<Operation>, EngineError> {
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    match engine_ensure_unlocked(project.sequence.tracks[ti].clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let ci = match engine_clip_index(project.sequence.tracks[ti].clone(), clip_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let removed: Clip = try {
+        project.sequence.tracks[ti].clips.remove(ci)?
+    } catch {
+        _ => return .Err(.InvalidOperation("clip $clip_id not found on track $track_id")),
+    }
+    let removed_end = Clip.end(removed.clone())
+    let delta = removed.duration
+    let track = project.sequence.tracks[ti].clone()
+    let moved: Vec<(str, Frame)> = Vec.new()
+    for j in 0..track.clips.len() {
+        let clip = track.clips[j].clone()
+        if clip.start.raw >= removed_end.raw {
+            let old_start = clip.start
+            track.clips[j].start = Frame.new(clip.start.raw - delta.raw)
+            moved.push((clip.id.clone(), old_start))
+        }
+    }
+    engine_sort_clips(mut track)
+    project.sequence.tracks[ti] = track
+    moved.sort_by { a, b => std.Ord.cmp(b.1.raw, a.1.raw) }
+    let inverse: Vec<Operation> = Vec.new()
+    for j in 0..moved.len() {
+        inverse.push(Operation.MoveClip {
+            from_track: track_id.clone(),
+            clip_id: moved[j].0.clone(),
+            to_track: track_id.clone(),
+            start: moved[j].1,
+        })
+    }
+    inverse.push(Operation.AddClip { track_id: track_id.clone(), clip: removed })
+    .Ok(inverse)
+}
+
+fn engine_replace_clip(mut project: Project, track_id: str, clip: Clip) -> Result<Vec<Operation>, EngineError> {
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    match engine_ensure_unlocked(project.sequence.tracks[ti].clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let ci = match engine_clip_index(project.sequence.tracks[ti].clone(), clip.id.clone()) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    match engine_ensure_no_overlap(
+        project.sequence.tracks[ti].clone(),
+        clip.clone(),
+        .Some(clip.id.clone()),
+    ) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let old = project.sequence.tracks[ti].clips[ci].clone()
+    project.sequence.tracks[ti].clips[ci] = clip.clone()
+    engine_sort_clips(mut project.sequence.tracks[ti])
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.ReplaceClip { track_id: track_id.clone(), clip: old })
+    .Ok(inv)
+}
+
+fn engine_move_clip(
+    mut project: Project,
+    from_track: str,
+    clip_id: str,
+    to_track: str,
+    start: Frame,
+) -> Result<Vec<Operation>, EngineError> {
+    let from_i = match engine_track_index(project, from_track) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let to_i = match engine_track_index(project, to_track) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    match engine_ensure_unlocked(project.sequence.tracks[from_i].clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match engine_ensure_unlocked(project.sequence.tracks[to_i].clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let ci = match engine_clip_index(project.sequence.tracks[from_i].clone(), clip_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let old_start = project.sequence.tracks[from_i].clips[ci].start
+    let clip: Clip = try {
+        project.sequence.tracks[from_i].clips.remove(ci)?
+    } catch {
+        _ => return .Err(.InvalidOperation("clip $clip_id not found on track $from_track")),
+    }
+    clip.start = start
+    match engine_ensure_no_overlap(
+        project.sequence.tracks[to_i].clone(),
+        clip.clone(),
+        .Some(clip_id.clone()),
+    ) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    project.sequence.tracks[to_i].clips.push(clip)
+    engine_sort_clips(mut project.sequence.tracks[to_i])
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.MoveClip {
+        from_track: to_track.clone(),
+        clip_id: clip_id.clone(),
+        to_track: from_track.clone(),
+        start: old_start,
+    })
+    .Ok(inv)
+}
+
+fn engine_move_clips(mut project: Project, moves: Vec<ClipMove>) -> Result<Vec<Operation>, EngineError> {
+    if moves.len() == 0 {
+        return .Err(.InvalidOperation("move_clips requires at least one move"))
+    }
+    // Reject the same source clip appearing twice before touching anything.
+    for i in 0..moves.len() {
+        let mv = moves[i].clone()
+        for j in 0..i {
+            let other = moves[j].clone()
+            if other.from_track == mv.from_track && other.clip_id == mv.clip_id {
+                return .Err(.InvalidOperation("clip ${mv.clip_id} appears more than once in move_clips"))
+            }
+        }
+    }
+    let resolved: Vec<(u64, u64, str, Frame)> = Vec.new()
+    for i in 0..moves.len() {
+        let mv = moves[i].clone()
+        let from_i = match engine_track_index(project, mv.from_track) {
+            .Ok(x) => x,
+            .Err(e) => return .Err(e),
+        }
+        let to_i = match engine_track_index(project, mv.to_track) {
+            .Ok(x) => x,
+            .Err(e) => return .Err(e),
+        }
+        match engine_ensure_unlocked(project.sequence.tracks[from_i].clone()) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        match engine_ensure_unlocked(project.sequence.tracks[to_i].clone()) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        let ci = match engine_clip_index(project.sequence.tracks[from_i].clone(), mv.clip_id.clone()) {
+            .Ok(x) => x,
+            .Err(e) => return .Err(e),
+        }
+        let old_start = project.sequence.tracks[from_i].clips[ci].start
+        resolved.push((from_i, to_i, mv.clip_id.clone(), old_start))
+    }
+    // Lift every moved clip first so adjacent clips can travel together
+    // without a transient overlap, then place them at their targets.
+    let lifted: Vec<Clip> = Vec.new()
+    for i in 0..resolved.len() {
+        let from_i = resolved[i].0
+        let clip_id = resolved[i].2.clone()
+        let ci = match engine_clip_index(project.sequence.tracks[from_i].clone(), clip_id.clone()) {
+            .Ok(x) => x,
+            .Err(e) => return .Err(e),
+        }
+        let lifted_clip: Clip = try {
+            project.sequence.tracks[from_i].clips.remove(ci)?
+        } catch {
+            _ => return .Err(.InvalidOperation("clip $clip_id not found on track index $from_i")),
+        }
+        lifted.push(lifted_clip)
+    }
+    let touched: Vec<u64> = Vec.new()
+    for i in 0..moves.len() {
+        let to_i = resolved[i].1
+        let clip = lifted[i].clone()
+        clip.start = moves[i].start
+        project.sequence.tracks[to_i].clips.push(clip)
+        touched.push(to_i)
+    }
+    touched.sort()
+    touched.dedup()
+    for j in 0..touched.len() {
+        let ti = touched[j]
+        engine_sort_clips(mut project.sequence.tracks[ti])
+    }
+    // Validate overlaps once every clip is in place so moved clips cannot
+    // collide with each other or with clips that stayed put.
+    for i in 0..resolved.len() {
+        let to_i = resolved[i].1
+        let clip_id = resolved[i].2.clone()
+        let track = project.sequence.tracks[to_i].clone()
+        let ci = match engine_clip_index(track.clone(), clip_id.clone()) {
+            .Ok(x) => x,
+            .Err(e) => return .Err(e),
+        }
+        let clip = track.clips[ci].clone()
+        match engine_ensure_no_overlap(track, clip, .Some(clip_id.clone())) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+    }
+    let inverse_moves: Vec<ClipMove> = Vec.new()
+    for i in 0..moves.len() {
+        inverse_moves.push(ClipMove {
+            from_track: moves[i].to_track.clone(),
+            clip_id: resolved[i].2.clone(),
+            to_track: moves[i].from_track.clone(),
+            start: resolved[i].3,
+        })
+    }
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.MoveClips(inverse_moves))
+    .Ok(inv)
+}

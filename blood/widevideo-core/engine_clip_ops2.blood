@@ -1,0 +1,508 @@
+namespace widevideo.core
+
+// Engine operation handlers for clip edits: trims, insert, overwrite,
+// duplicate and split (ported from engine.rs).
+
+fn engine_trim_clip(
+    mut project: Project,
+    track_id: str,
+    clip_id: str,
+    start: Frame,
+    duration: Frame,
+    source_in: Frame,
+) -> Result<Vec<Operation>, EngineError> {
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    match engine_ensure_unlocked(project.sequence.tracks[ti].clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let ci = match engine_clip_index(project.sequence.tracks[ti].clone(), clip_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let old = project.sequence.tracks[ti].clips[ci].clone()
+    let updated = old.clone()
+    updated.start = start
+    updated.duration = duration
+    updated.source_in = source_in
+    match engine_validate_trim(updated.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    updated.effects = engine_retime_effects_for_trim(old.clone(), updated.clone())
+    match engine_ensure_no_overlap(
+        project.sequence.tracks[ti].clone(),
+        updated.clone(),
+        .Some(clip_id.clone()),
+    ) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    project.sequence.tracks[ti].clips[ci] = updated
+    engine_sort_clips(mut project.sequence.tracks[ti])
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.ReplaceClip { track_id: track_id.clone(), clip: old })
+    .Ok(inv)
+}
+
+fn engine_ripple_trim_clip(
+    mut project: Project,
+    track_id: str,
+    clip_id: str,
+    start: Frame,
+    duration: Frame,
+    source_in: Frame,
+) -> Result<Vec<Operation>, EngineError> {
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    match engine_ensure_unlocked(project.sequence.tracks[ti].clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let ci = match engine_clip_index(project.sequence.tracks[ti].clone(), clip_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let old = project.sequence.tracks[ti].clips[ci].clone()
+    let updated = old.clone()
+    updated.start = start
+    updated.duration = duration
+    updated.source_in = source_in
+    match engine_validate_trim(updated.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    updated.effects = engine_retime_effects_for_trim(old.clone(), updated.clone())
+    let old_end = Clip.end(old.clone())
+    let delta = Clip.end(updated.clone()).raw - old_end.raw
+    let track = project.sequence.tracks[ti].clone()
+    for j in 0..track.clips.len() {
+        if j != ci && track.clips[j].start.raw >= old_end.raw {
+            track.clips[j].start = Frame.new(track.clips[j].start.raw + delta)
+        }
+    }
+    match engine_ensure_no_overlap(track.clone(), updated.clone(), .Some(clip_id.clone())) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    track.clips[ci] = updated
+    engine_sort_clips(mut track)
+    project.sequence.tracks[ti] = track
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.RippleTrimClip {
+        track_id: track_id.clone(),
+        clip_id: clip_id.clone(),
+        start: old.start,
+        duration: old.duration,
+        source_in: old.source_in,
+    })
+    .Ok(inv)
+}
+
+fn engine_insert_clip(mut project: Project, track_id: str, clip: Clip) -> Result<Vec<Operation>, EngineError> {
+    if clip.duration.raw <= 0 {
+        return .Err(.InvalidOperation("insert duration must be at least one frame"))
+    }
+    if clip.start.raw < 0 {
+        return .Err(.InvalidOperation("insert start must be non-negative"))
+    }
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    match engine_ensure_unlocked(project.sequence.tracks[ti].clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if engine_id_exists(project, clip.id) {
+        return .Err(.InvalidOperation("id ${clip.id} already exists"))
+    }
+    let at = clip.start
+    let duration = clip.duration
+    let straddler: Option<Clip> = .None
+    {
+        let track = project.sequence.tracks[ti].clone()
+        for j in 0..track.clips.len() {
+            let c = track.clips[j].clone()
+            if straddler.is_none() && c.start.raw < at.raw && Clip.end(c.clone()).raw > at.raw {
+                straddler = .Some(c)
+            }
+        }
+    }
+    let split_old: Option<Clip> = .None
+    let split_right_id: Option<str> = .None
+    match straddler {
+        .Some(old) => {
+            let base = "${old.id}-split-${at.raw}"
+            let reserved_right: Vec<str> = Vec.new()
+            reserved_right.push(clip.id.clone())
+            let right_id = engine_unique_generated_id(project, base, reserved_right)
+            let left_duration = Frame.new(at.raw - old.start.raw)
+            let left = old.clone()
+            left.duration = left_duration
+            left.effects = engine_slice_effects(old.effects, FRAME_ZERO, left_duration)
+            let right_effects = engine_slice_effects(old.effects, left_duration, old.duration)
+            let reserved: Vec<str> = Vec.new()
+            for j in 0..clip.effects.len() {
+                reserved.push(clip.effects[j].id.clone())
+            }
+            for j in 0..old.effects.len() {
+                reserved.push(old.effects[j].id.clone())
+            }
+            for j in 0..left.effects.len() {
+                reserved.push(left.effects[j].id.clone())
+            }
+            engine_rename_effects_with_fresh_ids(mut right_effects, right_id, project, reserved)
+            let right = Clip {
+                id: right_id.clone(),
+                source_id: old.source_id.clone(),
+                resource: old.resource.clone(),
+                start: at,
+                duration: Frame.new(Clip.end(old.clone()).raw - at.raw),
+                source_in: Frame.new(old.source_in.raw + left_duration.raw),
+                speed: old.speed,
+                effects: right_effects,
+                label: old.label.clone(),
+                color: old.color.clone(),
+            }
+            let ci = match engine_clip_index(project.sequence.tracks[ti].clone(), old.id.clone()) {
+                .Ok(x) => x,
+                .Err(e) => return .Err(e),
+            }
+            project.sequence.tracks[ti].clips[ci] = left
+            project.sequence.tracks[ti].clips.push(right)
+            split_old = .Some(old.clone())
+            split_right_id = .Some(right_id)
+        },
+        .None => (),
+    }
+    let shifted: Vec<(str, Frame)> = Vec.new()
+    {
+        let track = project.sequence.tracks[ti].clone()
+        for j in 0..track.clips.len() {
+            let existing = track.clips[j].clone()
+            // The split right half is removed by the inverse before the
+            // shifted clips move back, so it needs no move-back.
+            if existing.start.raw >= at.raw {
+                let old_start = existing.start
+                track.clips[j].start = Frame.new(existing.start.raw + duration.raw)
+                let is_right_half = match split_right_id {
+                    .Some(rid) => rid == existing.id,
+                    .None => false,
+                }
+                if !is_right_half {
+                    shifted.push((existing.id.clone(), old_start))
+                }
+            }
+        }
+        track.clips.push(clip.clone())
+        engine_sort_clips(mut track)
+        project.sequence.tracks[ti] = track
+    }
+    let inverse: Vec<Operation> = Vec.new()
+    inverse.push(Operation.RemoveClip { track_id: track_id.clone(), clip_id: clip.id.clone() })
+    match split_right_id {
+        .Some(rid) => {
+            inverse.push(Operation.RemoveClip { track_id: track_id.clone(), clip_id: rid })
+        },
+        .None => (),
+    }
+    // Shifted clips move back left; leftmost first so each move lands in the
+    // space the previous move vacated.
+    shifted.sort_by { a, b => std.Ord.cmp(a.1.raw, b.1.raw) }
+    for j in 0..shifted.len() {
+        inverse.push(Operation.MoveClip {
+            from_track: track_id.clone(),
+            clip_id: shifted[j].0.clone(),
+            to_track: track_id.clone(),
+            start: shifted[j].1,
+        })
+    }
+    match split_old {
+        .Some(old) => {
+            inverse.push(Operation.ReplaceClip { track_id: track_id.clone(), clip: old })
+        },
+        .None => (),
+    }
+    .Ok(inverse)
+}
+
+fn engine_overwrite_clip(mut project: Project, track_id: str, clip: Clip) -> Result<Vec<Operation>, EngineError> {
+    if clip.duration.raw <= 0 {
+        return .Err(.InvalidOperation("overwrite duration must be at least one frame"))
+    }
+    if clip.start.raw < 0 {
+        return .Err(.InvalidOperation("overwrite start must be non-negative"))
+    }
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    match engine_ensure_unlocked(project.sequence.tracks[ti].clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if engine_id_exists(project, clip.id) {
+        return .Err(.InvalidOperation("id ${clip.id} already exists"))
+    }
+    let at = clip.start
+    let end = Clip.end(clip.clone())
+    let range = TimeRange.new(at, clip.duration)
+    let covering: Option<Clip> = .None
+    {
+        let track = project.sequence.tracks[ti].clone()
+        for j in 0..track.clips.len() {
+            let c = track.clips[j].clone()
+            if covering.is_none() && c.start.raw < at.raw && Clip.end(c.clone()).raw > end.raw {
+                covering = .Some(c)
+            }
+        }
+    }
+    let split_id: Option<str> = match covering {
+        .Some(old) => {
+            let reserved_cover: Vec<str> = Vec.new()
+            reserved_cover.push(clip.id.clone())
+            .Some(engine_unique_generated_id(project, "${old.id}-split-${end.raw}", reserved_cover))
+        },
+        .None => .None,
+    }
+    let new_clips: Vec<Clip> = Vec.new()
+    let split_rights: Vec<str> = Vec.new()
+    let trimmed_restores: Vec<Clip> = Vec.new()
+    let fully_removed: Vec<Clip> = Vec.new()
+    let old_clips = project.sequence.tracks[ti].clips.clone()
+    let reserved: Vec<str> = Vec.new()
+    for j in 0..clip.effects.len() {
+        reserved.push(clip.effects[j].id.clone())
+    }
+    for j in 0..old_clips.len() {
+        for k in 0..old_clips[j].effects.len() {
+            reserved.push(old_clips[j].effects[k].id.clone())
+        }
+    }
+    for j in 0..old_clips.len() {
+        let old = old_clips[j].clone()
+        if !TimeRange.overlaps(Clip.range(old.clone()), range) {
+            new_clips.push(old)
+            continue
+        }
+        if old.start.raw >= at.raw && Clip.end(old.clone()).raw <= end.raw {
+            fully_removed.push(old)
+        } else if old.start.raw < at.raw && Clip.end(old.clone()).raw > end.raw {
+            let right_id: str = match split_id {
+                .Some(x) => {
+                    split_id = .None
+                    x
+                },
+                .None => return .Err(.InvalidOperation("internal error: missing overwrite split id")),
+            }
+            let left_kept = Frame.new(at.raw - old.start.raw)
+            let right_skip = Frame.new(end.raw - old.start.raw)
+            let left = old.clone()
+            left.duration = left_kept
+            left.effects = engine_slice_effects(old.effects, FRAME_ZERO, left_kept)
+            let right = old.clone()
+            right.id = right_id.clone()
+            right.start = end
+            right.duration = Frame.new(Clip.end(old.clone()).raw - end.raw)
+            right.source_in = Frame.new(old.source_in.raw + right_skip.raw)
+            right.effects = engine_slice_effects(old.effects, right_skip, old.duration)
+            engine_rename_effects_with_fresh_ids(mut right.effects, right_id, project, reserved)
+            split_rights.push(right_id)
+            trimmed_restores.push(old)
+            new_clips.push(left)
+            new_clips.push(right)
+        } else if old.start.raw < at.raw {
+            let kept = Frame.new(at.raw - old.start.raw)
+            let left = old.clone()
+            left.duration = kept
+            left.effects = engine_slice_effects(old.effects, FRAME_ZERO, kept)
+            trimmed_restores.push(old)
+            new_clips.push(left)
+        } else {
+            let skip = Frame.new(end.raw - old.start.raw)
+            let right = old.clone()
+            right.start = end
+            right.duration = Frame.new(Clip.end(old.clone()).raw - end.raw)
+            right.source_in = Frame.new(old.source_in.raw + skip.raw)
+            right.effects = engine_slice_effects(old.effects, skip, old.duration)
+            trimmed_restores.push(old)
+            new_clips.push(right)
+        }
+    }
+    new_clips.push(clip.clone())
+    new_clips.sort_by_key { c => c.start }
+    project.sequence.tracks[ti].clips = new_clips
+    let inverse: Vec<Operation> = Vec.new()
+    inverse.push(Operation.RemoveClip { track_id: track_id.clone(), clip_id: clip.id.clone() })
+    for j in 0..split_rights.len() {
+        inverse.push(Operation.RemoveClip {
+            track_id: track_id.clone(),
+            clip_id: split_rights[j].clone(),
+        })
+    }
+    trimmed_restores.sort_by_key { c => c.start }
+    for j in 0..trimmed_restores.len() {
+        inverse.push(Operation.ReplaceClip {
+            track_id: track_id.clone(),
+            clip: trimmed_restores[j].clone(),
+        })
+    }
+    fully_removed.sort_by_key { c => c.start }
+    for j in 0..fully_removed.len() {
+        inverse.push(Operation.AddClip {
+            track_id: track_id.clone(),
+            clip: fully_removed[j].clone(),
+        })
+    }
+    .Ok(inverse)
+}
+
+fn engine_duplicate_clip(
+    mut project: Project,
+    track_id: str,
+    clip_id: str,
+    new_clip_id: str,
+    to_track: Option<str>,
+    start: Option<Frame>,
+) -> Result<Vec<Operation>, EngineError> {
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let ci = match engine_clip_index(project.sequence.tracks[ti].clone(), clip_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let source = project.sequence.tracks[ti].clips[ci].clone()
+    let target_track = match to_track {
+        .Some(t) => t.clone(),
+        .None => track_id.clone(),
+    }
+    let tj = match engine_track_index(project, target_track) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    match engine_ensure_unlocked(project.sequence.tracks[tj].clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if new_clip_id == clip_id || engine_id_exists(project, new_clip_id) {
+        return .Err(.InvalidOperation("id $new_clip_id already exists"))
+    }
+    let default_start = if target_track == track_id {
+        Clip.end(source.clone())
+    } else {
+        source.start
+    }
+    let copy = source.clone()
+    copy.id = new_clip_id.clone()
+    copy.start = match start {
+        .Some(s) => s,
+        .None => default_start,
+    }
+    let used_effect_ids: Vec<str> = Vec.new()
+    for index in 0..copy.effects.len() {
+        let base = "$new_clip_id-fx${index + 1}"
+        let candidate = base.clone()
+        let suffix: u64 = 2
+        let taken = true
+        while taken {
+            taken = false
+            if candidate == new_clip_id {
+                taken = true
+            }
+            for j in 0..used_effect_ids.len() {
+                if used_effect_ids[j] == candidate {
+                    taken = true
+                }
+            }
+            if engine_id_exists(project, candidate) {
+                taken = true
+            }
+            if taken {
+                candidate = "$base-$suffix"
+                suffix += 1
+            }
+        }
+        used_effect_ids.push(candidate.clone())
+        copy.effects[index].id = candidate
+    }
+    match engine_ensure_no_overlap(project.sequence.tracks[tj].clone(), copy.clone(), .None) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    project.sequence.tracks[tj].clips.push(copy)
+    engine_sort_clips(mut project.sequence.tracks[tj])
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.RemoveClip {
+        track_id: target_track,
+        clip_id: new_clip_id.clone(),
+    })
+    .Ok(inv)
+}
+
+fn engine_split_clip(
+    mut project: Project,
+    track_id: str,
+    clip_id: str,
+    at: Frame,
+    new_clip_id: str,
+) -> Result<Vec<Operation>, EngineError> {
+    if new_clip_id == clip_id {
+        return .Err(.InvalidOperation("split requires a new unique clip id"))
+    }
+    if engine_id_exists(project, new_clip_id) {
+        return .Err(.InvalidOperation("id $new_clip_id already exists"))
+    }
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    match engine_ensure_unlocked(project.sequence.tracks[ti].clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let ci = match engine_clip_index(project.sequence.tracks[ti].clone(), clip_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let old = project.sequence.tracks[ti].clips[ci].clone()
+    if at.raw <= old.start.raw || at.raw >= Clip.end(old.clone()).raw {
+        return .Err(.InvalidOperation("split frame ${at.raw} must be strictly inside clip [${old.start.raw} , ${Clip.end(old.clone()).raw})"))
+    }
+    let left_duration = Frame.new(at.raw - old.start.raw)
+    let left = old.clone()
+    left.duration = left_duration
+    left.effects = engine_slice_effects(old.effects, FRAME_ZERO, left_duration)
+    let right_effects = engine_slice_effects(old.effects, left_duration, old.duration)
+    let reserved: Vec<str> = Vec.new()
+    for j in 0..old.effects.len() {
+        reserved.push(old.effects[j].id.clone())
+    }
+    engine_rename_effects_with_fresh_ids(mut right_effects, new_clip_id, project, reserved)
+    let right = Clip {
+        id: new_clip_id.clone(),
+        source_id: old.source_id.clone(),
+        resource: old.resource.clone(),
+        start: at,
+        duration: Frame.new(Clip.end(old.clone()).raw - at.raw),
+        source_in: Frame.new(old.source_in.raw + left_duration.raw),
+        speed: old.speed,
+        effects: right_effects,
+        label: old.label.clone(),
+        color: old.color.clone(),
+    }
+    project.sequence.tracks[ti].clips[ci] = left
+    project.sequence.tracks[ti].clips.push(right)
+    engine_sort_clips(mut project.sequence.tracks[ti])
+    let inverse: Vec<Operation> = Vec.new()
+    inverse.push(Operation.RemoveClip { track_id: track_id.clone(), clip_id: new_clip_id.clone() })
+    inverse.push(Operation.ReplaceClip { track_id: track_id.clone(), clip: old })
+    .Ok(inverse)
+}

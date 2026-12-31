@@ -1,0 +1,795 @@
+namespace widevideo.core
+
+// Engine operation handlers for J/L cuts, speed, grade, motion, LUT,
+// track mix and effects (ported from engine.rs).
+
+fn engine_jl_cut(
+    mut project: Project,
+    track_id: str,
+    outgoing_clip_id: str,
+    incoming_clip_id: str,
+    frames: i64,
+) -> Result<Vec<Operation>, EngineError> {
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let track = project.sequence.tracks[ti].clone()
+    match engine_ensure_unlocked(track.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if track.kind != TrackKind.Audio {
+        return .Err(.InvalidOperation("J/L cut applies to an audio track; $track_id is not audio"))
+    }
+    if frames == 0 {
+        return .Err(.InvalidOperation("J/L cut needs a non-zero frame offset"))
+    }
+    if frames == std.i64.MIN {
+        return .Err(.InvalidOperation("J/L cut offset $frames is out of range"))
+    }
+    let offset: i64 = if frames < 0 { -frames } else { frames }
+    if outgoing_clip_id == incoming_clip_id {
+        return .Err(.InvalidOperation("J/L cut needs two different clips"))
+    }
+    let oi = match engine_clip_index(track.clone(), outgoing_clip_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let ii = match engine_clip_index(track.clone(), incoming_clip_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let old_out = track.clips[oi].clone()
+    let old_in = track.clips[ii].clone()
+    if Clip.end(old_out.clone()).raw != old_in.start.raw {
+        return .Err(.InvalidOperation("clips $outgoing_clip_id (ends at ${Clip.end(old_out.clone()).raw}) and $incoming_clip_id (starts at ${old_in.start.raw}) do not meet at a cut point"))
+    }
+    let new_out = old_out.clone()
+    let new_in = old_in.clone()
+    if frames > 0 {
+        // J-cut: incoming audio starts earlier, outgoing audio ends earlier.
+        new_out.duration = Frame.new(old_out.duration.raw - offset)
+        new_in.start = Frame.new(old_in.start.raw - offset)
+        new_in.duration = Frame.new(old_in.duration.raw + offset)
+        new_in.source_in = Frame.new(old_in.source_in.raw - offset)
+    } else {
+        // L-cut: outgoing audio runs later, incoming audio starts later.
+        new_out.duration = Frame.new(old_out.duration.raw + offset)
+        new_in.start = Frame.new(old_in.start.raw + offset)
+        new_in.duration = Frame.new(old_in.duration.raw - offset)
+        new_in.source_in = Frame.new(old_in.source_in.raw + offset)
+    }
+    match engine_validate_trim(new_out.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match engine_validate_trim(new_in.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if frames < 0 {
+        let source_id = match old_out.source_id {
+            .Some(id) => id,
+            .None => return .Err(.InvalidOperation("L-cut needs source media past the end of clip $outgoing_clip_id")),
+        }
+        let found: Option<Source> = .None
+        for i in 0..project.bin.len() {
+            if project.bin[i].id == source_id {
+                found = .Some(project.bin[i].clone())
+            }
+        }
+        match found {
+            .Some(source) => {
+                match source.length {
+                    .Some(length) => {
+                        if new_out.source_in.raw + new_out.duration.raw > length.raw {
+                            return .Err(.InvalidOperation("L-cut by $offset frames runs past the end of clip $outgoing_clip_id's source (${length.raw} frames)"))
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => {
+                return .Err(.InvalidOperation("clip $outgoing_clip_id references unknown source $source_id"))
+            },
+        }
+    }
+    new_out.effects = engine_retime_effects_for_trim(old_out.clone(), new_out.clone())
+    new_in.effects = engine_retime_effects_for_trim(old_in.clone(), new_in.clone())
+    project.sequence.tracks[ti].clips[oi] = new_out
+    project.sequence.tracks[ti].clips[ii] = new_in
+    engine_sort_clips(mut project.sequence.tracks[ti])
+    let inverse_out = Operation.ReplaceClip {
+        track_id: track_id.clone(),
+        clip: old_out,
+    }
+    let inverse_in = Operation.ReplaceClip {
+        track_id: track_id.clone(),
+        clip: old_in,
+    }
+    // Undo order matters: the clip that moved into the other's old range must
+    // move back first so each ReplaceClip sees no overlap.
+    let inverse: Vec<Operation> = Vec.new()
+    if frames > 0 {
+        inverse.push(inverse_in)
+        inverse.push(inverse_out)
+    } else {
+        inverse.push(inverse_out)
+        inverse.push(inverse_in)
+    }
+    .Ok(inverse)
+}
+
+fn engine_set_clip_speed(
+    mut project: Project,
+    track_id: str,
+    clip_id: str,
+    speed: f64,
+) -> Result<Vec<Operation>, EngineError> {
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    match engine_ensure_unlocked(project.sequence.tracks[ti].clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let ci = match engine_clip_index(project.sequence.tracks[ti].clone(), clip_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let old = project.sequence.tracks[ti].clips[ci].clone()
+    if old.source_id.is_none() {
+        return .Err(.InvalidOperation("clip $clip_id is not backed by a bin source and cannot change speed"))
+    }
+    if !std.f64.is_finite(speed) || speed < 0.01 || speed > 20.0 {
+        return .Err(.InvalidOperation("speed ${format_number(speed)} is outside 0.01..=20"))
+    }
+    if std.f64.abs(speed - old.speed) < 1e-9 {
+        return .Err(.InvalidOperation("clip $clip_id already runs at speed ${format_number(old.speed)}"))
+    }
+    let ratio = old.speed / speed
+    let duration = Frame.new(std.f64.round(old.duration.raw.to_f64() * ratio).to_i64())
+    if duration.raw < 1 {
+        return .Err(.InvalidOperation("speed ${format_number(speed)} would shorten clip $clip_id below one frame"))
+    }
+    let source_in = Frame.new(std.f64.round(old.source_in.raw.to_f64() * ratio).to_i64())
+    let frame_rate = project.profile.frame_rate
+    let updated = old.clone()
+    updated.speed = speed
+    updated.duration = duration
+    updated.source_in = source_in
+    // Keep the animation anchored to the same source frames: a clip running
+    // faster has fewer output frames, so clip-relative effect times scale by
+    // the same ratio as duration and source_in.
+    updated.effects = engine_retime_effects(
+        old.effects,
+        frame_rate,
+        old.source_in,
+        source_in,
+        duration,
+        engine_scale_map(ratio),
+    )
+    match engine_ensure_no_overlap(project.sequence.tracks[ti].clone(), updated.clone(), .Some(clip_id.clone())) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    project.sequence.tracks[ti].clips[ci] = updated
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.ReplaceClip {
+        track_id: track_id.clone(),
+        clip: old,
+    })
+    .Ok(inv)
+}
+
+fn engine_set_clip_speed_ramp(
+    mut project: Project,
+    track_id: str,
+    clip_id: str,
+    points: Vec<SpeedRampPoint>,
+) -> Result<Vec<Operation>, EngineError> {
+    match validate_speed_ramp(points) {
+        .Ok(_) => (),
+        .Err(reason) => return .Err(.InvalidOperation(reason)),
+    }
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    match engine_ensure_unlocked(project.sequence.tracks[ti].clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let ci = match engine_clip_index(project.sequence.tracks[ti].clone(), clip_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let old = project.sequence.tracks[ti].clips[ci].clone()
+    if old.source_id.is_none() {
+        return .Err(.InvalidOperation("clip $clip_id is not backed by a bin source and cannot ramp speed"))
+    }
+    // Total source content in source frames; the segments together cover
+    // exactly the same source range as the original clip.
+    let total_source = std.f64.round(old.duration.raw.to_f64() * old.speed).to_i64()
+    if total_source < points.len().to_i64() {
+        return .Err(.InvalidOperation("clip $clip_id has $total_source source frame(s), too few for ${points.len()} ramp segment(s)"))
+    }
+    let bounds: Vec<i64> = Vec.new()
+    for i in 0..points.len() {
+        let at = std.f64.round(points[i].at * total_source.to_f64()).to_i64()
+        bounds.push(engine_clamp_i64(at, 0, total_source))
+    }
+    bounds.push(total_source)
+    for index in 0..bounds.len() - 1 {
+        if bounds[index + 1] <= bounds[index] {
+            return .Err(.InvalidOperation("speed ramp point $index leaves no source frames for segment ${index + 1} of clip $clip_id"))
+        }
+    }
+    let source_start = old.source_in.raw.to_f64() * old.speed
+    let reserved: Vec<str> = Vec.new()
+    for i in 0..old.effects.len() {
+        reserved.push(old.effects[i].id.clone())
+    }
+    let segments: Vec<Clip> = Vec.new()
+    let timeline_offset: i64 = 0
+    for index in 0..points.len() {
+        let point = points[index]
+        let span = bounds[index + 1] - bounds[index]
+        let duration_raw = std.f64.round(span.to_f64() / point.speed).to_i64()
+        let duration = if duration_raw < 1 { 1 } else { duration_raw }
+        let source_pos = source_start + bounds[index].to_f64()
+        let source_in_raw = std.f64.round(source_pos / point.speed).to_i64()
+        let source_in = if source_in_raw < 0 { 0 } else { source_in_raw }
+        let segment_id: str = if index == 0 {
+            old.id.clone()
+        } else {
+            engine_unique_generated_id(project, "${old.id}-ramp${index + 1}", reserved)
+        }
+        reserved.push(segment_id.clone())
+        // Re-time effects into this segment's output time: clip frames are
+        // anchored to source frames, so the segment only keeps the part of the
+        // animation that falls inside its source window.
+        let frame_rate = project.profile.frame_rate
+        let segment_speed = point.speed
+        let old_speed = old.speed
+        let lower = bounds[index].to_f64()
+        let effects = engine_retime_effects(
+            old.effects,
+            frame_rate,
+            old.source_in,
+            Frame.new(source_in),
+            Frame.new(duration),
+            engine_ramp_map(old_speed, segment_speed, lower),
+        )
+        if index > 0 && effects.len() > 0 {
+            engine_rename_effects_with_fresh_ids(mut effects, segment_id, project, reserved)
+            for j in 0..effects.len() {
+                reserved.push(effects[j].id.clone())
+            }
+        }
+        segments.push(Clip {
+            id: segment_id,
+            source_id: old.source_id.clone(),
+            resource: old.resource.clone(),
+            start: Frame.new(old.start.raw + timeline_offset),
+            duration: Frame.new(duration),
+            source_in: Frame.new(source_in),
+            speed: point.speed,
+            effects: effects,
+            label: old.label.clone(),
+            color: old.color.clone(),
+        })
+        timeline_offset += duration
+    }
+    // The ramp may lengthen (or shorten) the clip; make sure the new total
+    // range does not collide with a neighbour.
+    if segments.len() > 0 {
+        let last = segments[segments.len() - 1].clone()
+        match engine_ensure_no_overlap(project.sequence.tracks[ti].clone(), last, .Some(clip_id.clone())) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+    }
+    let inverse: Vec<Operation> = Vec.new()
+    for i in 1..segments.len() {
+        inverse.push(Operation.RemoveClip {
+            track_id: track_id.clone(),
+            clip_id: segments[i].id.clone(),
+        })
+    }
+    inverse.push(Operation.ReplaceClip {
+        track_id: track_id.clone(),
+        clip: old,
+    })
+    let track = project.sequence.tracks[ti].clone()
+    track.clips[ci] = segments[0].clone()
+    for i in 1..segments.len() {
+        track.clips.push(segments[i].clone())
+    }
+    engine_sort_clips(mut track)
+    project.sequence.tracks[ti] = track
+    .Ok(inverse)
+}
+
+fn engine_set_clip_grade(
+    mut project: Project,
+    track_id: str,
+    clip_id: str,
+    grade: ColorGrade,
+) -> Result<Vec<Operation>, EngineError> {
+    match ColorGrade.validate(grade.clone()) {
+        .Ok(_) => (),
+        .Err(reason) => return .Err(.InvalidOperation(reason)),
+    }
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    if project.sequence.tracks[ti].kind != TrackKind.Video {
+        return .Err(.InvalidOperation("colour grade applies to a video track; $track_id is not a video track"))
+    }
+    match engine_ensure_unlocked(project.sequence.tracks[ti].clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let ci = match engine_clip_index(project.sequence.tracks[ti].clone(), clip_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let effects = project.sequence.tracks[ti].clips[ci].effects.clone()
+    let existing = engine_find_effect_slot(effects.clone(), COLOR_GRADE_EFFECT_ID)
+    if ColorGrade.is_neutral(grade.clone()) {
+        let index = match existing {
+            .Some(i) => i,
+            .None => return .Err(.InvalidOperation("clip $clip_id already has a neutral colour grade")),
+        }
+        if effects[index].service != COLOR_GRADE_SERVICE {
+            return .Err(.InvalidOperation("effect $COLOR_GRADE_EFFECT_ID on $clip_id is not a colour grade"))
+        }
+        let removed: Effect = try {
+            project.sequence.tracks[ti].clips[ci].effects.remove(index)?
+        } catch {
+            _ => return .Err(.InvalidOperation("effect $COLOR_GRADE_EFFECT_ID on $clip_id is not a colour grade")),
+        }
+        let inv: Vec<Operation> = Vec.new()
+        inv.push(Operation.AddEffect {
+            track_id: track_id.clone(),
+            clip_id: .Some(clip_id.clone()),
+            effect: removed,
+        })
+        return .Ok(inv)
+    }
+    let next = ColorGrade.effect(grade)
+    match existing {
+        .Some(index) => {
+            if effects[index].service != COLOR_GRADE_SERVICE {
+                return .Err(.InvalidOperation("effect $COLOR_GRADE_EFFECT_ID on $clip_id is not a colour grade"))
+            }
+            if engine_effect_same_config(effects[index].clone(), next.clone()) {
+                return .Err(.InvalidOperation("clip $clip_id already has that colour grade"))
+            }
+            next.id = effects[index].id.clone()
+            let old = project.sequence.tracks[ti].clips[ci].effects[index].clone()
+            project.sequence.tracks[ti].clips[ci].effects[index] = next
+            let inv: Vec<Operation> = Vec.new()
+            inv.push(Operation.UpdateEffect {
+                track_id: track_id.clone(),
+                clip_id: .Some(clip_id.clone()),
+                effect: old,
+            })
+            return .Ok(inv)
+        },
+        .None => (),
+    }
+    next.id = engine_unique_effect_id(project, COLOR_GRADE_EFFECT_ID)
+    let effect_id = next.id.clone()
+    project.sequence.tracks[ti].clips[ci].effects.push(next)
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.RemoveEffect {
+        track_id: track_id.clone(),
+        clip_id: .Some(clip_id.clone()),
+        effect_id: effect_id,
+    })
+    .Ok(inv)
+}
+
+fn engine_set_clip_motion(
+    mut project: Project,
+    track_id: str,
+    clip_id: str,
+    motion: Motion,
+) -> Result<Vec<Operation>, EngineError> {
+    match Motion.validate(motion) {
+        .Ok(_) => (),
+        .Err(reason) => return .Err(.InvalidOperation(reason)),
+    }
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    if project.sequence.tracks[ti].kind != TrackKind.Video {
+        return .Err(.InvalidOperation("motion applies to a video track; $track_id is not a video track"))
+    }
+    match engine_ensure_unlocked(project.sequence.tracks[ti].clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let ci = match engine_clip_index(project.sequence.tracks[ti].clone(), clip_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let effects = project.sequence.tracks[ti].clips[ci].effects.clone()
+    let existing = engine_find_effect_slot(effects.clone(), MOTION_EFFECT_ID)
+    if Motion.is_neutral(motion) {
+        let index = match existing {
+            .Some(i) => i,
+            .None => return .Err(.InvalidOperation("clip $clip_id already has neutral motion")),
+        }
+        if effects[index].service != MOTION_EFFECT_SERVICE {
+            return .Err(.InvalidOperation("effect $MOTION_EFFECT_ID on $clip_id is not a motion effect"))
+        }
+        let removed: Effect = try {
+            project.sequence.tracks[ti].clips[ci].effects.remove(index)?
+        } catch {
+            _ => return .Err(.InvalidOperation("effect $MOTION_EFFECT_ID on $clip_id is not a motion effect")),
+        }
+        let inv: Vec<Operation> = Vec.new()
+        inv.push(Operation.AddEffect {
+            track_id: track_id.clone(),
+            clip_id: .Some(clip_id.clone()),
+            effect: removed,
+        })
+        return .Ok(inv)
+    }
+    let next = Motion.effect(motion)
+    match existing {
+        .Some(index) => {
+            if effects[index].service != MOTION_EFFECT_SERVICE {
+                return .Err(.InvalidOperation("effect $MOTION_EFFECT_ID on $clip_id is not a motion effect"))
+            }
+            if engine_effect_same_config(effects[index].clone(), next.clone()) {
+                return .Err(.InvalidOperation("clip $clip_id already has that motion"))
+            }
+            next.id = effects[index].id.clone()
+            let old = project.sequence.tracks[ti].clips[ci].effects[index].clone()
+            project.sequence.tracks[ti].clips[ci].effects[index] = next
+            let inv: Vec<Operation> = Vec.new()
+            inv.push(Operation.UpdateEffect {
+                track_id: track_id.clone(),
+                clip_id: .Some(clip_id.clone()),
+                effect: old,
+            })
+            return .Ok(inv)
+        },
+        .None => (),
+    }
+    next.id = engine_unique_effect_id(project, MOTION_EFFECT_ID)
+    let effect_id = next.id.clone()
+    project.sequence.tracks[ti].clips[ci].effects.push(next)
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.RemoveEffect {
+        track_id: track_id.clone(),
+        clip_id: .Some(clip_id.clone()),
+        effect_id: effect_id,
+    })
+    .Ok(inv)
+}
+
+fn engine_set_clip_lut(
+    mut project: Project,
+    track_id: str,
+    clip_id: str,
+    path: str,
+) -> Result<Vec<Operation>, EngineError> {
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    if project.sequence.tracks[ti].kind != TrackKind.Video {
+        return .Err(.InvalidOperation("LUT applies to a video track; $track_id is not a video track"))
+    }
+    match engine_ensure_unlocked(project.sequence.tracks[ti].clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let ci = match engine_clip_index(project.sequence.tracks[ti].clone(), clip_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let effects = project.sequence.tracks[ti].clips[ci].effects.clone()
+    let existing = engine_find_effect_slot(effects.clone(), LUT_EFFECT_ID)
+    if std.text.trim(path).len() == 0 {
+        let index = match existing {
+            .Some(i) => i,
+            .None => return .Err(.InvalidOperation("clip $clip_id has no LUT to clear")),
+        }
+        if effects[index].service != LUT_EFFECT_SERVICE {
+            return .Err(.InvalidOperation("effect $LUT_EFFECT_ID on $clip_id is not a LUT"))
+        }
+        let removed: Effect = try {
+            project.sequence.tracks[ti].clips[ci].effects.remove(index)?
+        } catch {
+            _ => return .Err(.InvalidOperation("effect $LUT_EFFECT_ID on $clip_id is not a LUT")),
+        }
+        let inv: Vec<Operation> = Vec.new()
+        inv.push(Operation.AddEffect {
+            track_id: track_id.clone(),
+            clip_id: .Some(clip_id.clone()),
+            effect: removed,
+        })
+        return .Ok(inv)
+    }
+    let validated_path = match validate_lut_path(path) {
+        .Ok(p) => p,
+        .Err(reason) => return .Err(.InvalidOperation(reason)),
+    }
+    let next = lut_effect(validated_path)
+    match existing {
+        .Some(index) => {
+            if effects[index].service != LUT_EFFECT_SERVICE {
+                return .Err(.InvalidOperation("effect $LUT_EFFECT_ID on $clip_id is not a LUT"))
+            }
+            if engine_effect_same_config(effects[index].clone(), next.clone()) {
+                return .Err(.InvalidOperation("clip $clip_id already uses that LUT"))
+            }
+            next.id = effects[index].id.clone()
+            let old = project.sequence.tracks[ti].clips[ci].effects[index].clone()
+            project.sequence.tracks[ti].clips[ci].effects[index] = next
+            let inv: Vec<Operation> = Vec.new()
+            inv.push(Operation.UpdateEffect {
+                track_id: track_id.clone(),
+                clip_id: .Some(clip_id.clone()),
+                effect: old,
+            })
+            return .Ok(inv)
+        },
+        .None => (),
+    }
+    next.id = engine_unique_effect_id(project, LUT_EFFECT_ID)
+    let effect_id = next.id.clone()
+    project.sequence.tracks[ti].clips[ci].effects.push(next)
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.RemoveEffect {
+        track_id: track_id.clone(),
+        clip_id: .Some(clip_id.clone()),
+        effect_id: effect_id,
+    })
+    .Ok(inv)
+}
+
+fn engine_set_track_mix(
+    mut project: Project,
+    track_id: str,
+    gain_db: Option<f64>,
+    pan: Option<f64>,
+) -> Result<Vec<Operation>, EngineError> {
+    if gain_db.is_none() && pan.is_none() {
+        return .Err(.InvalidOperation("set-track-mix needs gain_db, pan, or both"))
+    }
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    if project.sequence.tracks[ti].kind != TrackKind.Audio {
+        return .Err(.InvalidOperation("track $track_id is not an audio track"))
+    }
+    let old: TrackMix = match project.track_mix.lookup(track_id) {
+        .Some(mix) => mix,
+        .None => TrackMix { gain_db: 0.0, pan: 0.0 },
+    }
+    let next = old
+    match gain_db {
+        .Some(value) => {
+            if !std.f64.is_finite(value) || value < -60.0 || value > 24.0 {
+                return .Err(.InvalidOperation("gain_db ${format_number(value)} is outside -60..=24"))
+            }
+            next.gain_db = value
+        },
+        .None => (),
+    }
+    match pan {
+        .Some(value) => {
+            if !std.f64.is_finite(value) || value < -1.0 || value > 1.0 {
+                return .Err(.InvalidOperation("pan ${format_number(value)} is outside -1..=1"))
+            }
+            next.pan = value
+        },
+        .None => (),
+    }
+    if TrackMix.is_default(next) {
+        let _ = project.track_mix.remove(track_id)
+    } else {
+        project.track_mix.insert(track_id.clone(), next)
+    }
+    // Inverse restores the previous value (or removes the entry when the
+    // track had no non-default mixer state).
+    let inv: Vec<Operation> = Vec.new()
+    if TrackMix.is_default(old) {
+        inv.push(Operation.SetTrackMix {
+            track_id: track_id.clone(),
+            gain_db: .Some(0.0),
+            pan: .Some(0.0),
+        })
+    } else {
+        inv.push(Operation.SetTrackMix {
+            track_id: track_id.clone(),
+            gain_db: .Some(old.gain_db),
+            pan: .Some(old.pan),
+        })
+    }
+    .Ok(inv)
+}
+
+fn engine_add_effect(
+    mut project: Project,
+    track_id: str,
+    clip_id: Option<str>,
+    effect: Effect,
+) -> Result<Vec<Operation>, EngineError> {
+    if engine_id_exists(project, effect.id) {
+        return .Err(.InvalidOperation("effect id ${effect.id} already exists"))
+    }
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let track = project.sequence.tracks[ti].clone()
+    match engine_ensure_unlocked(track.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match clip_id {
+        .Some(cid) => {
+            let ci = match engine_clip_index(track.clone(), cid) {
+                .Ok(i) => i,
+                .Err(e) => return .Err(e),
+            }
+            track.clips[ci].effects.push(effect.clone())
+        },
+        .None => track.effects.push(effect.clone()),
+    }
+    project.sequence.tracks[ti] = track
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.RemoveEffect {
+        track_id: track_id.clone(),
+        clip_id: clip_id.clone(),
+        effect_id: effect.id.clone(),
+    })
+    .Ok(inv)
+}
+
+fn engine_update_effect(
+    mut project: Project,
+    track_id: str,
+    clip_id: Option<str>,
+    effect: Effect,
+) -> Result<Vec<Operation>, EngineError> {
+    match validate_effect_animation(effect.clone()) {
+        .Ok(_) => (),
+        .Err(reason) => return .Err(.InvalidOperation(reason)),
+    }
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let track = project.sequence.tracks[ti].clone()
+    match engine_ensure_unlocked(track.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let old: Effect = match clip_id {
+        .Some(cid) => {
+            let ci = match engine_clip_index(track.clone(), cid) {
+                .Ok(i) => i,
+                .Err(e) => return .Err(e),
+            }
+            let ei_found = false
+            let ei: u64 = 0
+            for i in 0..track.clips[ci].effects.len() {
+                if track.clips[ci].effects[i].id == effect.id {
+                    ei = i
+                    ei_found = true
+                }
+            }
+            if !ei_found {
+                return .Err(.InvalidOperation("effect ${effect.id} not found on $track_id"))
+            }
+            let previous = track.clips[ci].effects[ei].clone()
+            track.clips[ci].effects[ei] = effect.clone()
+            previous
+        },
+        .None => {
+            let ei_found = false
+            let ei: u64 = 0
+            for i in 0..track.effects.len() {
+                if track.effects[i].id == effect.id {
+                    ei = i
+                    ei_found = true
+                }
+            }
+            if !ei_found {
+                return .Err(.InvalidOperation("effect ${effect.id} not found on $track_id"))
+            }
+            let previous = track.effects[ei].clone()
+            track.effects[ei] = effect.clone()
+            previous
+        },
+    }
+    project.sequence.tracks[ti] = track
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.UpdateEffect {
+        track_id: track_id.clone(),
+        clip_id: clip_id.clone(),
+        effect: old,
+    })
+    .Ok(inv)
+}
+
+fn engine_remove_effect(
+    mut project: Project,
+    track_id: str,
+    clip_id: Option<str>,
+    effect_id: str,
+) -> Result<Vec<Operation>, EngineError> {
+    let ti = match engine_track_index(project, track_id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let track = project.sequence.tracks[ti].clone()
+    match engine_ensure_unlocked(track.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let effect: Effect = match clip_id {
+        .Some(cid) => {
+            let ci = match engine_clip_index(track.clone(), cid) {
+                .Ok(i) => i,
+                .Err(e) => return .Err(e),
+            }
+            let ei_found = false
+            let ei: u64 = 0
+            for i in 0..track.clips[ci].effects.len() {
+                if track.clips[ci].effects[i].id == effect_id {
+                    ei = i
+                    ei_found = true
+                }
+            }
+            if !ei_found {
+                return .Err(.InvalidOperation("effect $effect_id not found on $track_id"))
+            }
+            try {
+                track.clips[ci].effects.remove(ei)?
+            } catch {
+                _ => return .Err(.InvalidOperation("effect $effect_id not found on $track_id")),
+            }
+        },
+        .None => {
+            let ei_found = false
+            let ei: u64 = 0
+            for i in 0..track.effects.len() {
+                if track.effects[i].id == effect_id {
+                    ei = i
+                    ei_found = true
+                }
+            }
+            if !ei_found {
+                return .Err(.InvalidOperation("effect $effect_id not found on $track_id"))
+            }
+            try {
+                track.effects.remove(ei)?
+            } catch {
+                _ => return .Err(.InvalidOperation("effect $effect_id not found on $track_id")),
+            }
+        },
+    }
+    project.sequence.tracks[ti] = track
+    let inv: Vec<Operation> = Vec.new()
+    inv.push(Operation.AddEffect {
+        track_id: track_id.clone(),
+        clip_id: clip_id.clone(),
+        effect: effect,
+    })
+    .Ok(inv)
+}

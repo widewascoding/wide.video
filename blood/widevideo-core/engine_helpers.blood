@@ -1,0 +1,502 @@
+namespace widevideo.core
+
+// Shared helpers for the transactional engine (ported from engine.rs).
+
+fn engine_clamp_i64(value: i64, lo: i64, hi: i64) -> i64 {
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+fn engine_max_i64(a: i64, b: i64) -> i64 {
+    if a >= b { a } else { b }
+}
+
+fn engine_min_i64(a: i64, b: i64) -> i64 {
+    if a <= b { a } else { b }
+}
+
+/// Time-base mapping used when re-timing effects. `kind == 0` is a plain
+/// scale (`map = frame * a`, `unmap = frame / a`); `kind == 1` is a ramp
+/// segment (`a` = old speed, `b` = segment speed, `lower` = source-frame
+/// offset of the segment).
+@derive(Copy, Eq)
+struct EngineRetimeMap {
+    kind: u8
+    a: f64
+    b: f64
+    lower: f64
+}
+
+fn engine_scale_map(ratio: f64) -> EngineRetimeMap {
+    EngineRetimeMap { kind: 0, a: ratio, b: 1.0, lower: 0.0 }
+}
+
+fn engine_ramp_map(old_speed: f64, segment_speed: f64, lower: f64) -> EngineRetimeMap {
+    EngineRetimeMap { kind: 1, a: old_speed, b: segment_speed, lower: lower }
+}
+
+fn engine_map_frame(m: EngineRetimeMap, frame: f64) -> f64 {
+    if m.kind == 0 {
+        frame * m.a
+    } else {
+        (frame * m.a - m.lower) / m.b
+    }
+}
+
+fn engine_unmap_frame(m: EngineRetimeMap, frame: f64) -> f64 {
+    if m.kind == 0 {
+        frame / m.a
+    } else {
+        (m.lower + frame * m.b) / m.a
+    }
+}
+
+/// Re-time a clip's effects from one clip time base to another.
+fn engine_retime_effects(
+    effects: [Effect],
+    rate: FrameRate,
+    old_base: Frame,
+    new_base: Frame,
+    new_duration: Frame,
+    map: EngineRetimeMap,
+) -> Vec<Effect> {
+    let old_base_f = old_base.raw.to_f64()
+    let new_base_f = new_base.raw.to_f64()
+    let out: Vec<Effect> = Vec.new()
+    for i in 0..effects.len() {
+        let effect = effects[i].clone()
+        let keep = true
+        let in_range: Option<TimeRange> = match effect.in_range {
+            .Some(range) => {
+                let start_raw = std.f64.round(engine_map_frame(map, range.start.raw.to_f64())).to_i64()
+                let start = Frame.new(engine_clamp_i64(start_raw, 0, new_duration.raw))
+                let end_raw = std.f64.round(engine_map_frame(map, range.end().raw.to_f64())).to_i64()
+                let end = Frame.new(engine_clamp_i64(end_raw, 0, new_duration.raw))
+                if end.raw <= start.raw {
+                    keep = false
+                    .None
+                } else {
+                    .Some(TimeRange.new(start, Frame.new(end.raw - start.raw)))
+                }
+            },
+            .None => .None,
+        }
+        if !keep {
+            continue
+        }
+        let keyframes = retime_keyframes(
+            effect.keyframes,
+            { frame => engine_map_frame(map, frame) },
+            { frame => engine_unmap_frame(map, frame) },
+            new_duration,
+        )
+        let keyframe_param: Option<str> = if keyframes.len() == 0 {
+            .None
+        } else {
+            effect.keyframe_param.clone()
+        }
+        let params: Map<str, ParamValue> = Map.new()
+        let entries = effect.params.entries()
+        for j in 0..entries.len() {
+            let name = entries[j].0.clone()
+            let value = entries[j].1.clone()
+            let mapped: ParamValue = match value {
+                .Text(text) => {
+                    if std.text.contains(text, "=") {
+                        let mapped_text = retime_animation_string(text, rate, { time => new_base_f + engine_map_frame(map, time - old_base_f) })
+                        if mapped_text == text {
+                            ParamValue.Text(text.clone())
+                        } else {
+                            ParamValue.Text(mapped_text)
+                        }
+                    } else {
+                        ParamValue.Text(text)
+                    }
+                },
+                .Number(n) => ParamValue.Number(n),
+                .Bool(b) => ParamValue.Bool(b),
+            }
+            params.insert(name.clone(), mapped)
+        }
+        out.push(Effect {
+            id: effect.id.clone(),
+            service: effect.service.clone(),
+            params: params,
+            keyframe_param: keyframe_param,
+            keyframes: keyframes,
+            disabled: effect.disabled,
+            in_range: in_range,
+        })
+    }
+    out
+}
+
+/// Restrict each effect of a clip to the clip-relative range `[from, to)` and
+/// rebase it to start at 0. Effects whose active range does not intersect the
+/// slice are dropped.
+fn engine_slice_effects(effects: [Effect], from: Frame, to: Frame) -> Vec<Effect> {
+    let out: Vec<Effect> = Vec.new()
+    if to.raw <= from.raw {
+        return out
+    }
+    for i in 0..effects.len() {
+        let effect = effects[i].clone()
+        let keep = true
+        let in_range: Option<TimeRange> = match effect.in_range {
+            .Some(range) => {
+                let start_raw = engine_max_i64(range.start.raw, from.raw)
+                let end_raw = engine_min_i64(range.end().raw, to.raw)
+                if end_raw <= start_raw {
+                    keep = false
+                    .None
+                } else {
+                    .Some(TimeRange.new(
+                        Frame.new(start_raw - from.raw),
+                        Frame.new(end_raw - start_raw),
+                    ))
+                }
+            },
+            .None => .None,
+        }
+        if !keep {
+            continue
+        }
+        let keyframes = engine_slice_keyframes(effect.keyframes, from, to)
+        let keyframe_param: Option<str> = if keyframes.len() == 0 {
+            .None
+        } else {
+            effect.keyframe_param.clone()
+        }
+        out.push(Effect {
+            id: effect.id.clone(),
+            service: effect.service.clone(),
+            params: effect.params.clone(),
+            keyframe_param: keyframe_param,
+            keyframes: keyframes,
+            disabled: effect.disabled,
+            in_range: in_range,
+        })
+    }
+    out
+}
+
+fn engine_slice_keyframes(keyframes: [Keyframe], from: Frame, to: Frame) -> Vec<Keyframe> {
+    let empty: Vec<Keyframe> = Vec.new()
+    if keyframes.len() == 0 || to.raw <= from.raw {
+        return empty
+    }
+    let span = Frame.new(to.raw - from.raw)
+    let rebased: Vec<Keyframe> = if from.raw == 0 {
+        let v: Vec<Keyframe> = Vec.new()
+        for i in 0..keyframes.len() {
+            v.push(keyframes[i])
+        }
+        v
+    } else {
+        let parts = split_keyframes(keyframes, from)
+        let right = parts.1
+        if right.len() == 0 {
+            let value = match evaluate_keyframes(keyframes, from) {
+                .Some(v) => v,
+                .None => keyframes[0].value,
+            }
+            let v: Vec<Keyframe> = Vec.new()
+            v.push(Keyframe {
+                frame: FRAME_ZERO,
+                value: value,
+                interpolation: Interpolation.Linear,
+            })
+            v
+        } else {
+            right
+        }
+    }
+    truncate_keyframes(rebased, span)
+}
+
+/// Re-frame a clip's effects after a trim: a head trim (larger `source_in`)
+/// drops the leading keyframes, a head extension shifts them right, and a
+/// shorter duration clips the tail.
+fn engine_retime_effects_for_trim(old: Clip, updated: Clip) -> Vec<Effect> {
+    let head = updated.source_in.raw - old.source_in.raw
+    if head >= 0 {
+        return engine_slice_effects(
+            old.effects,
+            Frame.new(head),
+            Frame.new(head + updated.duration.raw),
+        )
+    }
+    let extension = -head
+    let out: Vec<Effect> = Vec.new()
+    for i in 0..old.effects.len() {
+        let effect = old.effects[i].clone()
+        let shifted: Vec<Keyframe> = Vec.new()
+        for j in 0..effect.keyframes.len() {
+            let k = effect.keyframes[j]
+            shifted.push(Keyframe {
+                frame: Frame.new(k.frame.raw + extension),
+                value: k.value,
+                interpolation: k.interpolation,
+            })
+        }
+        let keyframes = truncate_keyframes(shifted, updated.duration)
+        let keep = true
+        let in_range: Option<TimeRange> = match effect.in_range {
+            .Some(range) => {
+                let start = Frame.new(range.start.raw + extension)
+                let end_raw = engine_min_i64(range.end().raw, updated.duration.raw)
+                if end_raw <= start.raw {
+                    keep = false
+                    .None
+                } else {
+                    .Some(TimeRange.new(start, Frame.new(end_raw - start.raw)))
+                }
+            },
+            .None => .None,
+        }
+        if !keep {
+            continue
+        }
+        let keyframe_param: Option<str> = if keyframes.len() == 0 {
+            .None
+        } else {
+            effect.keyframe_param.clone()
+        }
+        out.push(Effect {
+            id: effect.id.clone(),
+            service: effect.service.clone(),
+            params: effect.params.clone(),
+            keyframe_param: keyframe_param,
+            keyframes: keyframes,
+            disabled: effect.disabled,
+            in_range: in_range,
+        })
+    }
+    out
+}
+
+/// Give effects fresh ids derived from `new_clip_id`, matching DuplicateClip's
+/// `{new_clip_id}-fx{n}` convention.
+fn engine_rename_effects_with_fresh_ids(
+    mut effects: Vec<Effect>,
+    new_clip_id: str,
+    project: Project,
+    reserved: [str],
+) {
+    let used: Vec<str> = Vec.new()
+    for i in 0..effects.len() {
+        let base = "$new_clip_id-fx${i + 1}"
+        let candidate = base.clone()
+        let suffix: u64 = 2
+        let taken = true
+        while taken {
+            taken = false
+            if candidate == new_clip_id {
+                taken = true
+            }
+            for j in 0..used.len() {
+                if used[j] == candidate {
+                    taken = true
+                }
+            }
+            for j in 0..reserved.len() {
+                if reserved[j] == candidate {
+                    taken = true
+                }
+            }
+            if engine_id_exists(project, candidate) {
+                taken = true
+            }
+            if taken {
+                candidate = "$base-$suffix"
+                suffix += 1
+            }
+        }
+        used.push(candidate.clone())
+        effects[i].id = candidate
+    }
+}
+
+fn engine_validate_trim(clip: Clip) -> Result<(), EngineError> {
+    if clip.duration.raw <= 0 {
+        return .Err(.InvalidOperation("trim duration must be at least one frame"))
+    }
+    if clip.start.raw < 0 || clip.source_in.raw < 0 {
+        return .Err(.InvalidOperation("trim start and source_in must be non-negative"))
+    }
+    .Ok(())
+}
+
+fn engine_validate_transition_tracks(project: Project, transition: Transition) -> Result<(), EngineError> {
+    match project.sequence.track(transition.to_track) {
+        .None => return .Err(.InvalidOperation("unknown track: ${transition.to_track}")),
+        .Some(_) => (),
+    }
+    match transition.from_track {
+        .Some(from) => {
+            match project.sequence.track(from) {
+                .None => return .Err(.InvalidOperation("unknown track: $from")),
+                .Some(_) => (),
+            }
+        },
+        .None => (),
+    }
+    .Ok(())
+}
+
+/// Find a clip effect that is the base effect (`grade-lgg`, `motion-qtblend`,
+/// `grade-lut`) or one of its uniquely-suffixed copies (`grade-lgg-2`, ...).
+fn engine_find_effect_slot(effects: [Effect], base_id: str) -> Option<u64> {
+    let prefix = "$base_id-"
+    for i in 0..effects.len() {
+        let id = effects[i].id.clone()
+        if id == base_id || std.text.starts_with(id, prefix) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Compare two effects ignoring their ids.
+fn engine_effect_same_config(a: Effect, b: Effect) -> bool {
+    a.service == b.service
+        && a.params == b.params
+        && a.keyframe_param == b.keyframe_param
+        && a.keyframes == b.keyframes
+        && a.disabled == b.disabled
+        && a.in_range == b.in_range
+}
+
+/// The base effect id when it is free, otherwise a unique suffixed variant.
+fn engine_unique_effect_id(project: Project, base_id: str) -> str {
+    if !engine_id_exists(project, base_id) {
+        base_id.clone()
+    } else {
+        let empty: Vec<str> = Vec.new()
+        engine_unique_generated_id(project, base_id, empty)
+    }
+}
+
+fn engine_unique_generated_id(project: Project, base: str, reserved: [str]) -> str {
+    let candidate = base.clone()
+    let suffix: u64 = 2
+    let taken = true
+    while taken {
+        taken = false
+        for j in 0..reserved.len() {
+            if reserved[j] == candidate {
+                taken = true
+            }
+        }
+        if engine_id_exists(project, candidate) {
+            taken = true
+        }
+        if taken {
+            candidate = "$base-$suffix"
+            suffix += 1
+        }
+    }
+    candidate
+}
+
+fn engine_ensure_no_overlap(track: Track, clip: Clip, ignore_clip_id: Option<str>) -> Result<(), EngineError> {
+    if clip.duration.raw <= 0 {
+        return .Err(.InvalidOperation("clip duration must be at least one frame"))
+    }
+    if clip.start.raw < 0 {
+        return .Err(.InvalidOperation("clip start must be non-negative"))
+    }
+    let range = Clip.range(clip.clone())
+    for i in 0..track.clips.len() {
+        let other = track.clips[i].clone()
+        let ignored = match ignore_clip_id {
+            .Some(id) => other.id == id,
+            .None => false,
+        }
+        if !ignored && other.id != clip.id && TimeRange.overlaps(Clip.range(other.clone()), range) {
+            return .Err(.InvalidOperation("clip ${clip.id} would overlap clip ${other.id} on track ${track.id}"))
+        }
+    }
+    .Ok(())
+}
+
+fn engine_sort_clips(mut track: Track) {
+    track.clips.sort_by_key { c => c.start }
+}
+
+fn engine_id_exists(project: Project, id: str) -> bool {
+    if project.id == id || project.sequence.id == id {
+        return true
+    }
+    for i in 0..project.bin.len() {
+        if project.bin[i].id == id {
+            return true
+        }
+    }
+    for i in 0..project.markers.len() {
+        if project.markers[i].id == id {
+            return true
+        }
+    }
+    for i in 0..project.guides.len() {
+        if project.guides[i].id == id {
+            return true
+        }
+    }
+    for i in 0..project.sequence.transitions.len() {
+        if project.sequence.transitions[i].id == id {
+            return true
+        }
+    }
+    for ti in 0..project.sequence.tracks.len() {
+        let track = project.sequence.tracks[ti].clone()
+        if track.id == id {
+            return true
+        }
+        for i in 0..track.effects.len() {
+            if track.effects[i].id == id {
+                return true
+            }
+        }
+        for ci in 0..track.clips.len() {
+            let clip = track.clips[ci].clone()
+            if clip.id == id {
+                return true
+            }
+            for i in 0..clip.effects.len() {
+                if clip.effects[i].id == id {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn engine_track_index(project: Project, track_id: str) -> Result<u64, EngineError> {
+    match project.sequence.track_index(track_id) {
+        .Some(i) => .Ok(i),
+        .None => .Err(.InvalidOperation("track $track_id not found")),
+    }
+}
+
+fn engine_clip_index(track: Track, clip_id: str) -> Result<u64, EngineError> {
+    for i in 0..track.clips.len() {
+        if track.clips[i].id == clip_id {
+            return .Ok(i)
+        }
+    }
+    .Err(.InvalidOperation("clip $clip_id not found on track ${track.id}"))
+}
+
+fn engine_ensure_unlocked(track: Track) -> Result<(), EngineError> {
+    if track.locked {
+        return .Err(.InvalidOperation("track ${track.id} is locked"))
+    }
+    .Ok(())
+}

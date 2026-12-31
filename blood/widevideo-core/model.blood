@@ -736,6 +736,7 @@ pub fn Project.validate(p: Project) -> Result<(), ModelError> {
     .Ok(())
 }
 
+@derive(Eq)
 pub enum ModelError {
     InvalidProfile(str)
     EmptyId(str)
