@@ -2616,3 +2616,183 @@ test "split_slices_clip_effects_and_gives_the_right_half_fresh_ids" {
     assert engine.project().sequence.tracks[0].clips.len() == 2
   }
 }
+
+test "trimming_slices_and_rebases_clip_effects" {
+  provide { std.sys.Clock.Test } {
+    let project = core_fixture()
+    let fx1 = core_brightness("fx-1", core_kf3(0, 0.0, 10, 10.0, 20, 20.0), .Some(TimeRange.new(Frame.new(2), Frame.new(15))))
+    let fx2 = core_brightness("fx-2", Vec.new(), .Some(TimeRange.new(Frame.new(0), Frame.new(8))))
+    let fx: Vec<Effect> = Vec.new()
+    fx.push(fx1.clone())
+    fx.push(fx2.clone())
+    project.sequence.tracks[0].clips[0].effects = fx
+    let original = project.sequence.tracks[0].clips[0].clone()
+    let engine = core_engine(project)
+    // Head trim by 5 frames and shorten to 10 frames.
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.TrimClip {
+        track_id: "v1",
+        clip_id: "clip-a",
+        start: Frame.new(0),
+        duration: Frame.new(10),
+        source_in: Frame.new(5),
+    })
+    core_apply_ok(mut engine, Transaction.new("head trim", "human", ops))
+    let current = engine.project()
+    let clip = current.sequence.tracks[0].clips[0].clone()
+    let fx1_now = clip.effects[0].clone()
+    assert fx1_now.keyframes == core_kf3(0, 5.0, 5, 10.0, 9, 14.0)
+    assert fx1_now.in_range == .Some(TimeRange.new(Frame.new(0), Frame.new(10)))
+    // fx-2's range [0, 8) only overlaps the kept content from frame 5 on,
+    // so it is rebased to [0, 3).
+    assert clip.effects[1].id == "fx-2"
+    assert clip.effects[1].in_range == .Some(TimeRange.new(Frame.new(0), Frame.new(3)))
+
+    core_undo_ok(mut engine, "human")
+    assert engine.project().sequence.tracks[0].clips[0] == original
+
+    // Tail trim to 5 frames: keys after the end are dropped and the last
+    // value pinned at the final frame; a range beyond the end is clipped.
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.TrimClip {
+        track_id: "v1",
+        clip_id: "clip-a",
+        start: Frame.new(0),
+        duration: Frame.new(5),
+        source_in: Frame.new(0),
+    })
+    core_apply_ok(mut engine, Transaction.new("tail trim", "human", ops))
+    let current = engine.project()
+    let clip = current.sequence.tracks[0].clips[0].clone()
+    assert clip.effects.len() == 2
+    assert clip.effects[0].keyframes == core_kf2(0, 0.0, 4, 4.0)
+    assert clip.effects[0].in_range == .Some(TimeRange.new(Frame.new(2), Frame.new(3)))
+    assert clip.effects[1].in_range == .Some(TimeRange.new(Frame.new(0), Frame.new(5)))
+  }
+}
+
+test "split_and_trim_keep_verbatim_animation_aligned_with_typed_keyframes" {
+  provide { std.sys.Clock.Test } {
+    let project = core_fixture()
+    let animated = core_brightness("fx-anim", core_kf3(0, 0.0, 10, 10.0, 20, 20.0), .None)
+    // Extra animated parameter kept verbatim in producer time. The clip's
+    // source_in is 20, so absolute times 20/30/40 line up with the typed
+    // clip-relative keys at 0/10/20.
+    let verbatim = "20=0;30=10;40=20"
+    animated.params.insert("rect".clone(), ParamValue.Text(verbatim.clone()))
+    project.sequence.tracks[0].clips[0].source_in = Frame.new(20)
+    let fx: Vec<Effect> = Vec.new()
+    fx.push(animated.clone())
+    project.sequence.tracks[0].clips[0].effects = fx
+    let original = project.sequence.tracks[0].clips[0].clone()
+    let engine = core_engine(project)
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.SplitClip {
+        track_id: "v1",
+        clip_id: "clip-a",
+        at: Frame.new(10),
+        new_clip_id: "right",
+    })
+    core_apply_ok(mut engine, Transaction.new("split animated", "human", ops))
+    let current = engine.project()
+    let clips = current.sequence.tracks[0].clips.clone()
+    assert clips.len() == 2
+    // Left half: base 20 + keys 0/9 = absolute 20/29, matching the
+    // verbatim curve (0 at 20, 9 at 29).
+    assert clips[0].source_in == Frame.new(20)
+    assert clips[0].effects[0].keyframes == core_kf2(0, 0.0, 9, 9.0)
+    assert clips[0].effects[0].params.lookup_str("rect".clone()) == .Some(ParamValue.Text(verbatim.clone()))
+    // Right half: base 30 + keys 0/10 = absolute 30/40, still matching.
+    assert clips[1].source_in == Frame.new(30)
+    assert clips[1].effects[0].keyframes == core_kf2(0, 10.0, 10, 20.0)
+    assert clips[1].effects[0].params.lookup_str("rect".clone()) == .Some(ParamValue.Text(verbatim.clone()))
+
+    // Head-trim the right half by 5 frames: its base becomes 35 and the
+    // typed keys slice to 0/5 (absolute 35/40) while the verbatim text
+    // stays at the same producer times.
+    let trim_ops: Vec<Operation> = Vec.new()
+    trim_ops.push(Operation.TrimClip {
+        track_id: "v1",
+        clip_id: "right",
+        start: Frame.new(10),
+        duration: Frame.new(85),
+        source_in: Frame.new(35),
+    })
+    core_apply_ok(mut engine, Transaction.new("trim right head", "human", trim_ops))
+    let current = engine.project()
+    let right = current.sequence.tracks[0].clips[1].clone()
+    assert right.source_in == Frame.new(35)
+    assert right.effects[0].keyframes == core_kf2(0, 15.0, 5, 20.0)
+    assert right.effects[0].params.lookup_str("rect".clone()) == .Some(ParamValue.Text(verbatim.clone()))
+
+    // Undo restores both operations exactly.
+    core_undo_ok(mut engine, "human")
+    let current = engine.project()
+    assert current.sequence.tracks[0].clips[1].effects[0].keyframes == core_kf2(0, 10.0, 10, 20.0)
+    core_undo_ok(mut engine, "human")
+    let current = engine.project()
+    assert current.sequence.tracks[0].clips.len() == 1
+    assert current.sequence.tracks[0].clips[0] == original
+  }
+}
+
+test "speed_change_retimes_clip_animation_and_undoes" {
+  provide { std.sys.Clock.Test } {
+    let first = core_clip("a", 0, 100)
+    first.source_in = Frame.new(20)
+    let animated = core_brightness("fx-anim", core_kf5(0, 0.0, 20, 20.0, 40, 40.0, 98, 98.0, 99, 99.0), .Some(TimeRange.new(Frame.new(0), Frame.new(100))))
+    // Absolute producer times 20/40/60/118/119 line up with the typed
+    // clip-relative keys 0/20/40/98/99 (base 20).
+    animated.params.insert("rect".clone(), ParamValue.Text("20=0;40=20;60=40;118=98;119=99".clone()))
+    animated.params.insert("note".clone(), ParamValue.Text("D:/luts/warm.cube".clone()))
+    // A range on the very last old frame has no frames left at 2x and is
+    // dropped.
+    let ending = core_brightness("fx-end", Vec.new(), .Some(TimeRange.new(Frame.new(99), Frame.new(1))))
+    let first_fx: Vec<Effect> = Vec.new()
+    first_fx.push(animated.clone())
+    first_fx.push(ending.clone())
+    first.effects = first_fx
+    let original = first.clone()
+    let clips: Vec<Clip> = Vec.new()
+    clips.push(first.clone())
+    clips.push(core_clip("b", 300, 50))
+    let tracks: Vec<Track> = Vec.new()
+    tracks.push(core_track_with("v1", clips))
+    let engine = core_sequenced_engine(tracks)
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.SetClipSpeed {
+        track_id: "v1",
+        clip_id: "a",
+        speed: 2.0,
+    })
+    core_apply_ok(mut engine, Transaction.new("2x", "human", ops))
+    let current = engine.project()
+    let a = current.sequence.track("v1").get()?.clips[0].clone()
+    assert a.speed == 2.0
+    assert a.duration == Frame.new(50)
+    assert a.source_in == Frame.new(10)
+    assert a.effects.len() == 1
+    let fx = a.effects[0].clone()
+    assert fx.id == "fx-anim"
+    // Keys at 20/40/98 scale to 10/20/49; 99 rounds to 50, past the new
+    // 50-frame duration, and is dropped (98 already pins the last frame).
+    assert fx.keyframes == core_kf4(0, 0.0, 10, 20.0, 20, 40.0, 49, 98.0)
+    assert fx.in_range == .Some(TimeRange.new(Frame.new(0), Frame.new(50)))
+    // Verbatim animation times scale with the same wider rounding base:
+    // absolute 10 + (old absolute - 20) / 2.
+    assert fx.params.lookup_str("rect".clone()) == .Some(ParamValue.Text("10=0;20=20;30=40;59=98;60=99".clone()))
+    // Non-animation text params are untouched.
+    assert fx.params.lookup_str("note".clone()) == .Some(ParamValue.Text("D:/luts/warm.cube".clone()))
+
+    // Undo and redo restore the exactly original and retimed state.
+    core_undo_ok(mut engine, "human")
+    let current = engine.project()
+    let a = current.sequence.track("v1").get()?.clips[0].clone()
+    assert a == original
+    core_redo_ok(mut engine, "human")
+    let current = engine.project()
+    let a = current.sequence.track("v1").get()?.clips[0].clone()
+    assert a.duration == Frame.new(50)
+    assert a.effects.len() == 1
+  }
+}
