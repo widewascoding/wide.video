@@ -1,0 +1,1132 @@
+namespace widevideo.project
+
+// Read-only inspection of Kdenlive project files. Port of
+// crates/widevideo-project/src/inspect.rs.
+
+pub struct KdenliveInspection {
+    pub mlt_version: Option<str>
+    pub root: Option<str>
+    pub producer: Option<str>
+    pub profile: ProfileInfo
+    pub kdenlive: KdenliveProperties
+    pub master_tractor: Option<str>
+    pub sequence_tractor: Option<str>
+    pub timeline: TimelineInfo
+    pub producers: Vec<ProducerInfo>
+    pub playlists: Vec<PlaylistInfo>
+    pub tractors: Vec<TractorInfo>
+    pub missing_media: Vec<str>
+    pub counts: Counts
+    pub warnings: Vec<str>
+}
+
+pub struct ProfileInfo {
+    pub width: u32
+    pub height: u32
+    pub frame_rate_num: u32
+    pub frame_rate_den: u32
+    pub fps: f64
+    pub progressive: bool
+    pub sample_aspect_num: u32
+    pub sample_aspect_den: u32
+    pub display_aspect_num: u32
+    pub display_aspect_den: u32
+    pub colorspace: u32
+    pub description: Option<str>
+}
+
+pub struct KdenliveProperties {
+    pub kdenlive_version: Option<str>
+    pub profile: Option<str>
+    pub document_id: Option<str>
+    pub position: Option<i64>
+    pub zone_in: Option<i64>
+    pub zone_out: Option<i64>
+    pub active_track: Option<i64>
+    pub video_target: Option<i64>
+    pub audio_target: Option<i64>
+    pub other: Map<str, str>
+}
+
+pub struct TimelineInfo {
+    pub duration_frames: Option<i64>
+    pub tracks: Vec<TimelineTrackInfo>
+}
+
+pub struct TimelineTrackInfo {
+    pub index: u64
+    pub producer: str
+    pub kind: widevideo.core.TrackKind
+    pub playlist_ids: Vec<str>
+    pub clip_count: u64
+    pub duration_frames: i64
+    pub clips: Vec<TimelineClipInfo>
+}
+
+pub struct TimelineClipInfo {
+    pub id: Option<str>
+    pub producer: str
+    pub start: i64
+    pub duration: Option<i64>
+    pub in_frame: Option<i64>
+    pub out_frame: Option<i64>
+}
+
+pub struct ProducerInfo {
+    pub id: str
+    pub tag: str
+    pub service: Option<str>
+    pub resource: Option<str>
+    pub length: Option<i64>
+    pub kdenlive_id: Option<str>
+    pub clip_type: Option<str>
+    pub caption: Option<str>
+    pub in_clock: Option<str>
+    pub out_clock: Option<str>
+}
+
+pub struct PlaylistInfo {
+    pub id: str
+    pub audio_track: bool
+    pub items: Vec<PlaylistItem>
+}
+
+pub enum PlaylistItem {
+    Entry {
+        producer: str,
+        in_frame: Option<i64>,
+        out_frame: Option<i64>,
+        duration: Option<i64>,
+        kdenlive_id: Option<str>,
+    }
+    Blank { length: i64 }
+}
+
+pub struct TrackRefInfo {
+    pub index: u64
+    pub producer: str
+    pub hide: Option<str>
+}
+
+pub struct ServiceInfo {
+    pub id: Option<str>
+    pub service: Option<str>
+    pub kdenlive_id: Option<str>
+    pub disabled: bool
+}
+
+pub struct TractorInfo {
+    pub id: str
+    pub is_master: bool
+    pub audio_track: bool
+    pub timeline_active: Option<bool>
+    pub in_clock: Option<str>
+    pub out_clock: Option<str>
+    pub properties: Map<str, str>
+    pub tracks: Vec<TrackRefInfo>
+    pub transitions: Vec<ServiceInfo>
+    pub filters: Vec<ServiceInfo>
+}
+
+pub struct Counts {
+    pub producers: u64
+    pub chains: u64
+    pub playlists: u64
+    pub tractors: u64
+    pub timeline_tracks: u64
+    pub timeline_clips: u64
+    pub transitions: u64
+    pub filters: u64
+}
+
+fn inspect_parse_u32_plain(raw: str) -> Option<u32> {
+    let out: Option<u32> = try {
+        .Some(std.num.parse_u32(raw)?)
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+fn inspect_parse_i64_trim(raw: str) -> Option<i64> {
+    let out: Option<i64> = try {
+        .Some(std.num.parse_i64(std.text.trim(raw))?)
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+fn inspect_kdenlive_properties_default() -> KdenliveProperties {
+    KdenliveProperties {
+        kdenlive_version: .None,
+        profile: .None,
+        document_id: .None,
+        position: .None,
+        zone_in: .None,
+        zone_out: .None,
+        active_track: .None,
+        video_target: .None,
+        audio_target: .None,
+        other: Map.new(),
+    }
+}
+
+fn inspect_timeline_default() -> TimelineInfo {
+    TimelineInfo {
+        duration_frames: .None,
+        tracks: Vec.new(),
+    }
+}
+
+fn inspect_counts_default() -> Counts {
+    Counts {
+        producers: 0,
+        chains: 0,
+        playlists: 0,
+        tractors: 0,
+        timeline_tracks: 0,
+        timeline_clips: 0,
+        transitions: 0,
+        filters: 0,
+    }
+}
+
+fn inspect_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    let out: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => false,
+    }
+    out
+}
+
+fn inspect_attr_u32(el: XmlElement, name: str, default: u32) -> u32 {
+    match XmlElement.attr(el, name) {
+        .Some(raw) => match inspect_parse_u32_plain(raw) {
+            .Some(v) => v,
+            .None => default,
+        },
+        .None => default,
+    }
+}
+
+fn inspect_parse_profile(root: XmlElement, mut warnings: Vec<str>) -> ProfileInfo {
+    let p = match XmlElement.child(root, "profile") {
+        .Some(el) => el,
+        .None => {
+            warnings.push("project has no <profile>; using zeroed defaults")
+            return ProfileInfo {
+                width: 0,
+                height: 0,
+                frame_rate_num: 0,
+                frame_rate_den: 0,
+                fps: 0.0,
+                progressive: true,
+                sample_aspect_num: 1,
+                sample_aspect_den: 1,
+                display_aspect_num: 16,
+                display_aspect_den: 9,
+                colorspace: 709,
+                description: .None,
+            }
+        },
+    }
+    let frame_rate_num = inspect_attr_u32(p.clone(), "frame_rate_num", 0)
+    let frame_rate_den = inspect_attr_u32(p.clone(), "frame_rate_den", 0)
+    let fps = if frame_rate_den > 0 {
+        frame_rate_num.to_f64() / frame_rate_den.to_f64()
+    } else {
+        0.0
+    }
+    if frame_rate_num == 0 || frame_rate_den == 0 {
+        warnings.push("profile has invalid frame rate")
+    }
+    let progressive = match XmlElement.attr(p.clone(), "progressive") {
+        .Some(v) => v != "0",
+        .None => true,
+    }
+    let description: Option<str> = XmlElement.attr(p.clone(), "description")
+    ProfileInfo {
+        width: inspect_attr_u32(p.clone(), "width", 0),
+        height: inspect_attr_u32(p.clone(), "height", 0),
+        frame_rate_num: frame_rate_num,
+        frame_rate_den: frame_rate_den,
+        fps: fps,
+        progressive: progressive,
+        sample_aspect_num: inspect_attr_u32(p.clone(), "sample_aspect_num", 1),
+        sample_aspect_den: inspect_attr_u32(p.clone(), "sample_aspect_den", 1),
+        display_aspect_num: inspect_attr_u32(p.clone(), "display_aspect_num", 16),
+        display_aspect_den: inspect_attr_u32(p.clone(), "display_aspect_den", 9),
+        colorspace: inspect_attr_u32(p.clone(), "colorspace", 709),
+        description: description,
+    }
+}
+
+fn inspect_parse_kdenlive_properties(main_bin: XmlElement) -> KdenliveProperties {
+    let prefix = "kdenlive:docproperties."
+    let props = inspect_kdenlive_properties_default()
+    let children = XmlElement.children_named(main_bin.clone(), "property")
+    let i: u64 = 0
+    while i < children.len() {
+        match XmlElement.attr(children[i].clone(), "name") {
+            .Some(key) => {
+                if std.text.starts_with(key.clone(), prefix) {
+                    let name = key[prefix.len()..].clone()
+                    let value = XmlElement.text(children[i].clone())
+                    if name == "kdenliveversion" {
+                        props.kdenlive_version = .Some(value.clone())
+                    } else if name == "profile" {
+                        props.profile = .Some(value.clone())
+                    } else if name == "documentid" {
+                        props.document_id = .Some(value.clone())
+                    } else if name == "position" {
+                        props.position = inspect_parse_i64_trim(value.clone())
+                    } else if name == "zonein" {
+                        props.zone_in = inspect_parse_i64_trim(value.clone())
+                    } else if name == "zoneout" {
+                        props.zone_out = inspect_parse_i64_trim(value.clone())
+                    } else if name == "activeTrack" {
+                        props.active_track = inspect_parse_i64_trim(value.clone())
+                    } else if name == "videoTarget" {
+                        props.video_target = inspect_parse_i64_trim(value.clone())
+                    } else if name == "audioTarget" {
+                        props.audio_target = inspect_parse_i64_trim(value.clone())
+                    } else {
+                        props.other.put(name.clone(), value.clone())
+                    }
+                }
+            },
+            .None => (),
+        }
+        i += 1
+    }
+    props
+}
+
+fn inspect_parse_producer(el: XmlElement) -> ProducerInfo {
+    let id = match XmlElement.attr(el.clone(), "id") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let length: Option<i64> = match XmlElement.property(el.clone(), "length") {
+        .Some(v) => inspect_parse_i64_trim(v),
+        .None => .None,
+    }
+    let in_clock = XmlElement.attr(el.clone(), "in")
+    let out_clock = XmlElement.attr(el.clone(), "out")
+    ProducerInfo {
+        id: id.clone(),
+        tag: el.name.clone(),
+        service: XmlElement.property_owned(el.clone(), "mlt_service"),
+        resource: XmlElement.property_owned(el.clone(), "resource"),
+        length: length,
+        kdenlive_id: XmlElement.property_owned(el.clone(), "kdenlive:id"),
+        clip_type: XmlElement.property_owned(el.clone(), "kdenlive:clip_type"),
+        caption: XmlElement.property_owned(el.clone(), "kdenlive:clipname"),
+        in_clock: in_clock,
+        out_clock: out_clock,
+    }
+}
+
+fn inspect_entry_frame(el: XmlElement, attr: str, rate: Option<widevideo.core.FrameRate>) -> Option<i64> {
+    match XmlElement.attr(el, attr) {
+        .Some(clock) => match rate {
+            .Some(r) => match widevideo.core.FrameRate.mlt_clock_to_frame(r.clone(), clock) {
+                .Ok(f) => .Some(f.raw),
+                .Err(_) => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn inspect_parse_playlist(p: XmlElement, rate: Option<widevideo.core.FrameRate>) -> PlaylistInfo {
+    let items: Vec<PlaylistItem> = Vec.new()
+    let children = XmlElement.child_elements(p.clone())
+    let i: u64 = 0
+    while i < children.len() {
+        let child = children[i].clone()
+        if child.name == "blank" {
+            let length: i64 = match XmlElement.attr(child.clone(), "length") {
+                .Some(raw) => match inspect_parse_i64_trim(raw) {
+                    .Some(v) => v,
+                    .None => 0,
+                },
+                .None => 0,
+            }
+            items.push(PlaylistItem.Blank { length: length })
+        } else if child.name == "entry" {
+            let in_frame = inspect_entry_frame(child.clone(), "in", rate.clone())
+            let out_frame = inspect_entry_frame(child.clone(), "out", rate.clone())
+            let duration: Option<i64> = match in_frame {
+                .Some(iv) => match out_frame {
+                    .Some(ov) => {
+                        if ov >= iv {
+                            .Some(ov - iv + 1)
+                        } else {
+                            .None
+                        }
+                    },
+                    .None => .None,
+                },
+                .None => match out_frame {
+                    .Some(ov) => .Some(ov + 1),
+                    .None => .None,
+                },
+            }
+            let producer = match XmlElement.attr(child.clone(), "producer") {
+                .Some(v) => v,
+                .None => "",
+            }
+            items.push(PlaylistItem.Entry {
+                producer: producer.clone(),
+                in_frame: in_frame,
+                out_frame: out_frame,
+                duration: duration,
+                kdenlive_id: XmlElement.property_owned(child.clone(), "kdenlive:id"),
+            })
+        }
+        i += 1
+    }
+    let id = match XmlElement.attr(p.clone(), "id") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let audio_track = match XmlElement.property(p.clone(), "kdenlive:audio_track") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+    PlaylistInfo {
+        id: id.clone(),
+        audio_track: audio_track,
+        items: items,
+    }
+}
+
+fn inspect_parse_service(el: XmlElement) -> ServiceInfo {
+    let disabled = match XmlElement.property(el.clone(), "disable") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+    ServiceInfo {
+        id: XmlElement.attr(el.clone(), "id"),
+        service: XmlElement.property_owned(el.clone(), "mlt_service"),
+        kdenlive_id: XmlElement.property_owned(el.clone(), "kdenlive_id"),
+        disabled: disabled,
+    }
+}
+
+fn inspect_parse_tractor(t: XmlElement, master_id: Option<str>) -> TractorInfo {
+    let id = match XmlElement.attr(t.clone(), "id") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let properties: Map<str, str> = Map.new()
+    let prop_nodes = XmlElement.children_named(t.clone(), "property")
+    let i: u64 = 0
+    while i < prop_nodes.len() {
+        match XmlElement.attr(prop_nodes[i].clone(), "name") {
+            .Some(name) => {
+                properties.put(name.clone(), XmlElement.text(prop_nodes[i].clone()))
+            },
+            .None => (),
+        }
+        i += 1
+    }
+    let tracks: Vec<TrackRefInfo> = Vec.new()
+    let track_nodes = XmlElement.children_named(t.clone(), "track")
+    let j: u64 = 0
+    while j < track_nodes.len() {
+        let tr = track_nodes[j].clone()
+        let producer = match XmlElement.attr(tr.clone(), "producer") {
+            .Some(v) => v,
+            .None => "",
+        }
+        tracks.push(TrackRefInfo {
+            index: j,
+            producer: producer.clone(),
+            hide: XmlElement.attr(tr.clone(), "hide"),
+        })
+        j += 1
+    }
+    let transitions: Vec<ServiceInfo> = Vec.new()
+    let transition_nodes = XmlElement.children_named(t.clone(), "transition")
+    let k: u64 = 0
+    while k < transition_nodes.len() {
+        transitions.push(inspect_parse_service(transition_nodes[k].clone()))
+        k += 1
+    }
+    let filters: Vec<ServiceInfo> = Vec.new()
+    let filter_nodes = XmlElement.children_named(t.clone(), "filter")
+    let m: u64 = 0
+    while m < filter_nodes.len() {
+        filters.push(inspect_parse_service(filter_nodes[m].clone()))
+        m += 1
+    }
+    let is_master = match master_id {
+        .Some(mid) => mid == id,
+        .None => false,
+    }
+    let audio_track = match properties.lookup_str("kdenlive:audio_track") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+    let timeline_active: Option<bool> = match properties.lookup_str("kdenlive:timeline_active") {
+        .Some(v) => .Some(v == "1"),
+        .None => .None,
+    }
+    TractorInfo {
+        id: id.clone(),
+        is_master: is_master,
+        audio_track: audio_track,
+        timeline_active: timeline_active,
+        in_clock: XmlElement.attr(t.clone(), "in"),
+        out_clock: XmlElement.attr(t.clone(), "out"),
+        properties: properties,
+        tracks: tracks,
+        transitions: transitions,
+        filters: filters,
+    }
+}
+
+fn inspect_find_master_tractor(tractors: Vec<XmlElement>) -> Option<XmlElement> {
+    let referenced: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < tractors.len() {
+        let track_nodes = XmlElement.children_named(tractors[i].clone(), "track")
+        let j: u64 = 0
+        while j < track_nodes.len() {
+            match XmlElement.attr(track_nodes[j].clone(), "producer") {
+                .Some(id) => {
+                    referenced.insert(id.clone())
+                },
+                .None => (),
+            }
+            j += 1
+        }
+        i += 1
+    }
+    let candidates: Vec<XmlElement> = Vec.new()
+    let c: u64 = 0
+    while c < tractors.len() {
+        let t = tractors[c].clone()
+        let keep = match XmlElement.attr(t.clone(), "id") {
+            .Some(id) => !referenced.contains_str(id.clone()),
+            .None => false,
+        }
+        if keep {
+            candidates.push(t.clone())
+        }
+        c += 1
+    }
+    // Kdenlive >= 23 marks the top-level container with projectTractor=1.
+    let r: u64 = tractors.len()
+    while r > 0 {
+        r -= 1
+        if XmlElement.property(tractors[r].clone(), "kdenlive:projectTractor") == .Some("1") {
+            return .Some(tractors[r].clone())
+        }
+    }
+    let p: u64 = candidates.len()
+    while p > 0 {
+        p -= 1
+        let t = candidates[p].clone()
+        let has_tracks_count = match XmlElement.property(t.clone(), "kdenlive:sequenceproperties.tracksCount") {
+            .Some(_) => true,
+            .None => false,
+        }
+        let has_active = match XmlElement.property(t.clone(), "kdenlive:sequenceproperties.activeTrack") {
+            .Some(_) => true,
+            .None => false,
+        }
+        if has_tracks_count || has_active {
+            return .Some(t.clone())
+        }
+    }
+    if candidates.len() > 0 {
+        return .Some(candidates[candidates.len() - 1].clone())
+    }
+    if tractors.len() > 0 {
+        return .Some(tractors[tractors.len() - 1].clone())
+    }
+    .None
+}
+
+fn inspect_collect_playlists(
+    producer: str,
+    tractors: Map<str, XmlElement>,
+    playlist_nodes: Map<str, XmlElement>,
+    mut out: Vec<str>,
+    depth: u64,
+) {
+    if depth > 8 {
+        return
+    }
+    if playlist_nodes.contains_str(producer.clone()) {
+        let found = false
+        let i: u64 = 0
+        while i < out.len() {
+            if out[i] == producer {
+                found = true
+                break
+            }
+            i += 1
+        }
+        if !found {
+            out.push(producer.clone())
+        }
+        return
+    }
+    match tractors.lookup_str(producer.clone()) {
+        .Some(tractor) => {
+            let track_nodes = XmlElement.children_named(tractor.clone(), "track")
+            let j: u64 = 0
+            while j < track_nodes.len() {
+                match XmlElement.attr(track_nodes[j].clone(), "producer") {
+                    .Some(child_producer) => {
+                        inspect_collect_playlists(
+                            child_producer.clone(),
+                            tractors.clone(),
+                            playlist_nodes.clone(),
+                            mut out,
+                            depth + 1,
+                        )
+                    },
+                    .None => (),
+                }
+                j += 1
+            }
+        },
+        .None => (),
+    }
+}
+
+fn inspect_is_black_track(
+    producer: str,
+    tractors: Map<str, XmlElement>,
+    playlist_nodes: Map<str, XmlElement>,
+    playlists: Vec<PlaylistInfo>,
+    producers: Vec<ProducerInfo>,
+) -> bool {
+    if tractors.contains_str(producer.clone()) {
+        return false
+    }
+    let i: u64 = 0
+    while i < producers.len() {
+        let info = producers[i].clone()
+        if info.id == producer {
+            let resource_black = match info.resource {
+                .Some(r) => std.text.trim(r) == "black",
+                .None => false,
+            }
+            let service_color = match info.service {
+                .Some(s) => s == "color",
+                .None => false,
+            }
+            if resource_black || (service_color && resource_black) {
+                return true
+            }
+            break
+        }
+        i += 1
+    }
+    let ids: Vec<str> = Vec.new()
+    inspect_collect_playlists(
+        producer.clone(),
+        tractors.clone(),
+        playlist_nodes.clone(),
+        mut ids,
+        0,
+    )
+    if ids.len() == 0 {
+        if producer == "black_track" || std.text.starts_with(producer.clone(), "black") {
+            return true
+        }
+    }
+    let _ = playlists
+    false
+}
+
+fn inspect_infer_track_kind(
+    producer: str,
+    hide: Option<str>,
+    tractors: Map<str, XmlElement>,
+    playlist_nodes: Map<str, XmlElement>,
+) -> widevideo.core.TrackKind {
+    match tractors.lookup_str(producer.clone()) {
+        .Some(tractor) => {
+            if XmlElement.property(tractor.clone(), "kdenlive:audio_track") == .Some("1") {
+                return widevideo.core.TrackKind.Audio
+            }
+            let nested = XmlElement.children_named(tractor.clone(), "track")
+            if nested.len() > 0 {
+                let all_video = true
+                let j: u64 = 0
+                while j < nested.len() {
+                    let is_video = match XmlElement.attr(nested[j].clone(), "hide") {
+                        .Some(h) => h == "video",
+                        .None => false,
+                    }
+                    if !is_video {
+                        all_video = false
+                        break
+                    }
+                    j += 1
+                }
+                if all_video {
+                    return widevideo.core.TrackKind.Audio
+                }
+                let k: u64 = 0
+                while k < nested.len() {
+                    let is_audio = match XmlElement.attr(nested[k].clone(), "hide") {
+                        .Some(h) => h == "audio",
+                        .None => false,
+                    }
+                    if is_audio {
+                        return widevideo.core.TrackKind.Video
+                    }
+                    k += 1
+                }
+            }
+        },
+        .None => (),
+    }
+    match hide {
+        .Some(h) => {
+            if h == "video" {
+                return widevideo.core.TrackKind.Audio
+            }
+        },
+        .None => (),
+    }
+    match playlist_nodes.lookup_str(producer.clone()) {
+        .Some(p) => {
+            if XmlElement.property(p.clone(), "kdenlive:audio_track") == .Some("1") {
+                return widevideo.core.TrackKind.Audio
+            }
+        },
+        .None => (),
+    }
+    widevideo.core.TrackKind.Video
+}
+
+fn inspect_tractor_duration(tractor: XmlElement, rate: Option<widevideo.core.FrameRate>) -> Option<i64> {
+    let r = match rate {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let in_frame: i64 = match XmlElement.attr(tractor.clone(), "in") {
+        .Some(clock) => match widevideo.core.FrameRate.mlt_clock_to_frame(r.clone(), clock) {
+            .Ok(f) => f.raw,
+            .Err(_) => 0,
+        },
+        .None => 0,
+    }
+    let out_frame: Option<i64> = match XmlElement.attr(tractor.clone(), "out") {
+        .Some(clock) => match widevideo.core.FrameRate.mlt_clock_to_frame(r.clone(), clock) {
+            .Ok(f) => .Some(f.raw),
+            .Err(_) => .None,
+        },
+        .None => .None,
+    }
+    match out_frame {
+        .Some(o) => {
+            if o >= in_frame {
+                .Some(o - in_frame + 1)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+fn inspect_build_timeline(
+    master: XmlElement,
+    tractors: Map<str, XmlElement>,
+    playlist_nodes: Map<str, XmlElement>,
+    playlists: Vec<PlaylistInfo>,
+    producers: Vec<ProducerInfo>,
+    rate: Option<widevideo.core.FrameRate>,
+) -> TimelineInfo {
+    let duration_frames = inspect_tractor_duration(master.clone(), rate.clone())
+    let tracks: Vec<TimelineTrackInfo> = Vec.new()
+    let track_nodes = XmlElement.children_named(master.clone(), "track")
+    let i: u64 = 0
+    while i < track_nodes.len() {
+        let tr = track_nodes[i].clone()
+        let producer = match XmlElement.attr(tr.clone(), "producer") {
+            .Some(v) => v,
+            .None => "",
+        }
+        let hide = XmlElement.attr(tr.clone(), "hide")
+        if inspect_is_black_track(
+            producer.clone(),
+            tractors.clone(),
+            playlist_nodes.clone(),
+            playlists.clone(),
+            producers.clone(),
+        ) {
+            i += 1
+            continue
+        }
+        let playlist_ids: Vec<str> = Vec.new()
+        inspect_collect_playlists(
+            producer.clone(),
+            tractors.clone(),
+            playlist_nodes.clone(),
+            mut playlist_ids,
+            0,
+        )
+        let playlist_infos: Vec<PlaylistInfo> = Vec.new()
+        let a: u64 = 0
+        while a < playlist_ids.len() {
+            let wanted = playlist_ids[a].clone()
+            let b: u64 = 0
+            while b < playlists.len() {
+                if playlists[b].id == wanted {
+                    playlist_infos.push(playlists[b].clone())
+                    break
+                }
+                b += 1
+            }
+            a += 1
+        }
+        let primary: Option<PlaylistInfo> = .None
+        let c: u64 = 0
+        while c < playlist_infos.len() {
+            if playlist_infos[c].items.len() > 0 {
+                primary = .Some(playlist_infos[c].clone())
+                break
+            }
+            c += 1
+        }
+        if primary.is_none() && playlist_infos.len() > 0 {
+            primary = .Some(playlist_infos[0].clone())
+        }
+        let clips: Vec<TimelineClipInfo> = Vec.new()
+        let position: i64 = 0
+        let track_duration: i64 = 0
+        match primary {
+            .Some(pl) => {
+                let d: u64 = 0
+                while d < pl.items.len() {
+                    match pl.items[d].clone() {
+                        .Blank { length } => {
+                            position = std.i64.saturating_add(position, length)
+                        },
+                        .Entry { producer: clip_producer, in_frame, out_frame, duration, kdenlive_id } => {
+                            let len = match duration {
+                                .Some(v) => v,
+                                .None => 0,
+                            }
+                            clips.push(TimelineClipInfo {
+                                id: kdenlive_id.clone(),
+                                producer: clip_producer.clone(),
+                                start: position,
+                                duration: duration,
+                                in_frame: in_frame,
+                                out_frame: out_frame,
+                            })
+                            position = std.i64.saturating_add(position, len)
+                            if position > track_duration {
+                                track_duration = position
+                            }
+                        },
+                    }
+                    d += 1
+                }
+            },
+            .None => (),
+        }
+        let kind = inspect_infer_track_kind(
+            producer.clone(),
+            hide,
+            tractors.clone(),
+            playlist_nodes.clone(),
+        )
+        tracks.push(TimelineTrackInfo {
+            index: tracks.len(),
+            producer: producer.clone(),
+            kind: kind,
+            playlist_ids: playlist_ids,
+            clip_count: clips.len(),
+            duration_frames: track_duration,
+            clips: clips,
+        })
+        i += 1
+    }
+    TimelineInfo {
+        duration_frames: duration_frames,
+        tracks: tracks,
+    }
+}
+
+fn inspect_count_descendants(el: XmlElement, name: str) -> u64 {
+    let count: u64 = 0
+    let children = XmlElement.child_elements(el)
+    let i: u64 = 0
+    while i < children.len() {
+        if children[i].name == name {
+            count += 1
+        }
+        count += inspect_count_descendants(children[i].clone(), name.clone())
+        i += 1
+    }
+    count
+}
+
+fn inspect_find_missing_media(root: XmlElement, producers: Vec<ProducerInfo>) -> Vec<str> needs { std.sys.Fs } {
+    let project_root = match XmlElement.attr(root.clone(), "root") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let seen: Set<str> = Set.new()
+    let missing: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < producers.len() {
+        let producer = producers[i].clone()
+        let resource = match producer.resource {
+            .Some(r) => std.text.trim(r),
+            .None => {
+                i += 1
+                continue
+            },
+        }
+        let service = match producer.service {
+            .Some(s) => s,
+            .None => "",
+        }
+        let skipped = resource.len() == 0
+            || resource == "black"
+            || resource == "colour"
+            || resource == "color"
+            || std.text.starts_with(resource.clone(), "0x")
+            || std.text.starts_with(resource.clone(), "<")
+            || std.text.contains(resource.clone(), "://")
+            || service == "color"
+            || service == "blipflash"
+            || service == "tone"
+            || service == "count"
+        if skipped {
+            i += 1
+            continue
+        }
+        let parts = std.text.split(resource.clone(), ";")
+        let p: u64 = 0
+        while p < parts.len() {
+            let part = std.text.trim(parts[p].clone())
+            if part.len() > 0 {
+                let resolved = if std.path.is_abs_in(std.path.host_flavor(), part.clone()) {
+                    part.clone()
+                } else {
+                    std.path.join(project_root.clone(), part.clone())
+                }
+                if !inspect_path_exists(resolved.clone()) {
+                    if seen.insert(resolved.clone()) {
+                        missing.push(resolved.clone())
+                    }
+                }
+            }
+            p += 1
+        }
+        i += 1
+    }
+    // Sort resolved paths ascending (BTreeSet-like deterministic output).
+    let s: u64 = 1
+    while s < missing.len() {
+        let current = missing[s].clone()
+        let j = s
+        while j > 0 && std.text.cmp(missing[j - 1].clone(), current.clone()) == std.Ordering.Greater {
+            missing[j] = missing[j - 1].clone()
+            j -= 1
+        }
+        missing[j] = current.clone()
+        s += 1
+    }
+    if missing.len() > 100 {
+        missing.truncate(100)
+    }
+    missing
+}
+
+fn inspect_doc(doc: XmlDocument) -> Result<KdenliveInspection, ProjectError> needs { std.sys.Fs } {
+    let root = doc.root.clone()
+    let warnings: Vec<str> = Vec.new()
+    let profile_info = inspect_parse_profile(root.clone(), mut warnings)
+    let profile: Option<widevideo.core.FrameRate> = match widevideo.core.FrameRate.new(
+        profile_info.frame_rate_num,
+        profile_info.frame_rate_den,
+    ) {
+        .Ok(r) => .Some(r),
+        .Err(_) => .None,
+    }
+
+    let playlist_nodes = XmlElement.children_named(root.clone(), "playlist")
+    let main_bin: Option<XmlElement> = .None
+    let mb: u64 = 0
+    while mb < playlist_nodes.len() {
+        let candidate = playlist_nodes[mb].clone()
+        if main_bin.is_none() && XmlElement.attr(candidate.clone(), "id") == .Some("main_bin") {
+            main_bin = .Some(candidate.clone())
+        }
+        mb += 1
+    }
+    let kdenlive = match main_bin {
+        .Some(bin) => inspect_parse_kdenlive_properties(bin.clone()),
+        .None => inspect_kdenlive_properties_default(),
+    }
+
+    let producers: Vec<ProducerInfo> = Vec.new()
+    let root_children = XmlElement.child_elements(root.clone())
+    let pi: u64 = 0
+    while pi < root_children.len() {
+        let el = root_children[pi].clone()
+        if el.name == "producer" || el.name == "chain" {
+            producers.push(inspect_parse_producer(el.clone()))
+        }
+        pi += 1
+    }
+
+    let playlists: Vec<PlaylistInfo> = Vec.new()
+    let pl: u64 = 0
+    while pl < playlist_nodes.len() {
+        playlists.push(inspect_parse_playlist(playlist_nodes[pl].clone(), profile.clone()))
+        pl += 1
+    }
+
+    let tractor_nodes = XmlElement.children_named(root.clone(), "tractor")
+    let project_tractor_node = inspect_find_master_tractor(tractor_nodes.clone())
+    let master_id: Option<str> = match project_tractor_node.clone() {
+        .Some(t) => XmlElement.attr(t, "id"),
+        .None => .None,
+    }
+
+    let tractors_map: Map<str, XmlElement> = Map.new()
+    let tm: u64 = 0
+    while tm < tractor_nodes.len() {
+        let t = tractor_nodes[tm].clone()
+        match XmlElement.attr(t.clone(), "id") {
+            .Some(id) => {
+                tractors_map.put(id.clone(), t.clone())
+            },
+            .None => (),
+        }
+        tm += 1
+    }
+    let playlists_map: Map<str, XmlElement> = Map.new()
+    let pm: u64 = 0
+    while pm < playlist_nodes.len() {
+        let p = playlist_nodes[pm].clone()
+        match XmlElement.attr(p.clone(), "id") {
+            .Some(id) => {
+                playlists_map.put(id.clone(), p.clone())
+            },
+            .None => (),
+        }
+        pm += 1
+    }
+
+    // Newer Kdenlive files wrap the timeline sequence tractor in a project
+    // tractor: <track producer="{sequence-uuid}"/>.
+    let sequence_node: Option<XmlElement> = match project_tractor_node.clone() {
+        .Some(pt) => {
+            let direct_tracks = XmlElement.children_named(pt.clone(), "track")
+            if direct_tracks.len() == 1 {
+                match XmlElement.attr(direct_tracks[0].clone(), "producer") {
+                    .Some(prod) => tractors_map.lookup_str(prod),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    let timeline_tractor_node: Option<XmlElement> = match sequence_node.clone() {
+        .Some(s) => .Some(s.clone()),
+        .None => project_tractor_node.clone(),
+    }
+    let sequence_id: Option<str> = if sequence_node.is_some() {
+        match timeline_tractor_node.clone() {
+            .Some(t) => XmlElement.attr(t, "id"),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+
+    let tractors: Vec<TractorInfo> = Vec.new()
+    let t: u64 = 0
+    while t < tractor_nodes.len() {
+        tractors.push(inspect_parse_tractor(tractor_nodes[t].clone(), master_id.clone()))
+        t += 1
+    }
+
+    let timeline: TimelineInfo = match timeline_tractor_node {
+        .Some(master) => inspect_build_timeline(
+            master.clone(),
+            tractors_map.clone(),
+            playlists_map.clone(),
+            playlists.clone(),
+            producers.clone(),
+            profile.clone(),
+        ),
+        .None => {
+            warnings.push("no <tractor> elements found; timeline is empty")
+            inspect_timeline_default()
+        },
+    }
+    if timeline.tracks.len() == 0 {
+        warnings.push("master tractor has no timeline tracks")
+    }
+
+    let counts = inspect_counts_default()
+    counts.producers = XmlElement.children_named(root.clone(), "producer").len()
+    counts.chains = XmlElement.children_named(root.clone(), "chain").len()
+    counts.playlists = playlist_nodes.len()
+    counts.tractors = tractor_nodes.len()
+    counts.timeline_tracks = timeline.tracks.len()
+    let clip_total: u64 = 0
+    let tc: u64 = 0
+    while tc < timeline.tracks.len() {
+        clip_total += timeline.tracks[tc].clip_count
+        tc += 1
+    }
+    counts.timeline_clips = clip_total
+    counts.transitions = inspect_count_descendants(root.clone(), "transition")
+    counts.filters = inspect_count_descendants(root.clone(), "filter")
+
+    let missing_media = inspect_find_missing_media(root.clone(), producers.clone())
+    if missing_media.len() > 0 {
+        warnings.push("${missing_media.len()} referenced media file(s) not found relative to project root")
+    }
+
+    .Ok(KdenliveInspection {
+        mlt_version: XmlElement.attr(root.clone(), "version"),
+        root: XmlElement.attr(root.clone(), "root"),
+        producer: XmlElement.attr(root.clone(), "producer"),
+        profile: profile_info,
+        kdenlive: kdenlive,
+        master_tractor: master_id,
+        sequence_tractor: sequence_id,
+        timeline: timeline,
+        producers: producers,
+        playlists: playlists,
+        tractors: tractors,
+        missing_media: missing_media,
+        counts: counts,
+        warnings: warnings,
+    })
+}
+
+pub fn inspect_kdenlive(input: str) -> Result<KdenliveInspection, ProjectError> needs { std.sys.Fs } {
+    let doc = XmlDocument.parse(input)?
+    let root = doc.root.clone()
+    if root.name != "mlt" {
+        return .Err(ProjectError.UnexpectedRoot(root.name.clone()))
+    }
+    inspect_doc(doc)
+}

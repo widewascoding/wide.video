@@ -1,0 +1,72 @@
+namespace widevideo.project
+
+// Tests ported from crates/widevideo-project/src/inspect.rs.
+
+fn inspect_any_warning_contains(warnings: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while i < warnings.len() {
+        if std.text.contains(warnings[i].clone(), needle.clone()) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+test "inspects_old_kdenlive_project" {
+    provide { std.sys.Host } {
+        let xml = std.sys.Fs.read_text("tests/corpus/kdenlive-dataset/av.kdenlive")?
+        let info = inspect_kdenlive(xml)?
+        assert info.mlt_version == .Some("7.7.0")
+        assert info.kdenlive.kdenlive_version == .Some("22.07.70")
+        assert info.profile.width == 1920
+        assert info.profile.height == 1080
+        assert info.profile.frame_rate_num == 25
+        assert info.master_tractor == .Some("tractor4")
+        assert info.timeline.tracks.len() == 4
+        let video_count: u64 = 0
+        let audio_count: u64 = 0
+        let i: u64 = 0
+        while i < info.timeline.tracks.len() {
+            if info.timeline.tracks[i].kind == widevideo.core.TrackKind.Video {
+                video_count += 1
+            } else if info.timeline.tracks[i].kind == widevideo.core.TrackKind.Audio {
+                audio_count += 1
+            }
+            i += 1
+        }
+        assert video_count == 2
+        assert audio_count == 2
+        assert info.counts.timeline_clips == 2
+        assert info.sequence_tractor.is_none()
+        assert info.timeline.duration_frames == .Some(500)
+    }
+}
+
+test "inspects_newer_clip_ids_project" {
+    provide { std.sys.Host } {
+        let xml = std.sys.Fs.read_text("tests/corpus/kdenlive-dataset/clip-ids.kdenlive")?
+        let info = inspect_kdenlive(xml)?
+        assert info.profile.width == 1280
+        assert info.profile.height == 720
+        assert info.master_tractor == .Some("tractor4")
+        assert info.sequence_tractor == .Some("{03fe6261-269f-416d-a412-5957996ec65b}")
+        match info.sequence_tractor.clone() {
+            .Some(id) => {
+                assert std.text.starts_with(id.clone(), "{") && std.text.ends_with(id.clone(), "}")
+            },
+            .None => assert false,
+        }
+        assert info.kdenlive.other.lookup_str("opensequences") == .Some("{03fe6261-269f-416d-a412-5957996ec65b}")
+        assert info.counts.chains > 0
+        assert info.timeline.tracks.len() >= 3
+        assert inspect_any_warning_contains(info.warnings.clone(), "not found")
+    }
+}
+
+test "rejects_non_mlt_root" {
+    provide { std.sys.Host } {
+        let err = inspect_kdenlive("<project/>").error()?
+        assert err is .UnexpectedRoot(_)
+    }
+}
