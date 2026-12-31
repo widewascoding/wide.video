@@ -1,0 +1,345 @@
+namespace widevideo.core
+
+// Predicted difference between two project states, returned by
+// `edit.propose` so agents (and the shell) can see what an edit will do
+// before committing: clips added/removed/changed per track, affected frame
+// ranges and warnings.
+
+@derive(Eq)
+pub struct ClipSnapshot {
+    pub start: i64
+    pub duration: i64
+    pub source_in: i64
+    pub source_id: Option<str> = .None
+    pub resource: Option<str> = .None
+    pub speed: f64
+    pub effect_count: u64
+}
+
+fn ClipSnapshot.from_clip(clip: Clip) -> ClipSnapshot {
+    ClipSnapshot {
+        start: clip.start.raw,
+        duration: clip.duration.raw,
+        source_in: clip.source_in.raw,
+        source_id: clip.source_id.clone(),
+        resource: clip.resource.clone(),
+        speed: clip.speed,
+        effect_count: clip.effects.len(),
+    }
+}
+
+fn ClipSnapshot.changed_fields(before: ClipSnapshot, after: ClipSnapshot) -> Vec<str> {
+    let fields: Vec<str> = Vec.new()
+    if before.start != after.start {
+        fields.push("start".clone())
+    }
+    if before.duration != after.duration {
+        fields.push("duration".clone())
+    }
+    if before.source_in != after.source_in {
+        fields.push("source_in".clone())
+    }
+    if before.source_id != after.source_id {
+        fields.push("source_id".clone())
+    }
+    if before.resource != after.resource {
+        fields.push("resource".clone())
+    }
+    if std.f64.abs(before.speed - after.speed) > std.f64.EPSILON {
+        fields.push("speed".clone())
+    }
+    if before.effect_count != after.effect_count {
+        fields.push("effects".clone())
+    }
+    fields
+}
+
+@derive(Eq)
+pub struct ClipDelta {
+    pub clip_id: str
+    /// Names of the clip properties that differ (start, duration, source_in,
+    /// effects, ...). Equal-length duration changes with the same start are
+    /// reported even when only effects or keyframes changed.
+    pub changed: Vec<str>
+    pub before: ClipSnapshot
+    pub after: ClipSnapshot
+}
+
+@derive(Eq)
+pub struct TrackDiff {
+    pub track_id: str
+    pub clips_added: Vec<str>
+    pub clips_removed: Vec<str>
+    pub clips_changed: Vec<ClipDelta>
+}
+
+@derive(Eq)
+pub struct ProposalDiff {
+    pub duration_before: i64
+    pub duration_after: i64
+    /// Tracks whose clips, effects or transitions differ.
+    pub tracks: Vec<TrackDiff>
+    pub tracks_added: Vec<str>
+    pub tracks_removed: Vec<str>
+    pub markers_added: Vec<str>
+    pub markers_removed: Vec<str>
+    pub markers_changed: Vec<str>
+    /// Merged timeline ranges touched by the edit.
+    pub affected_ranges: Vec<TimeRange>
+    pub warnings: Vec<str>
+}
+
+fn diff_timeline_duration(project: Project) -> Frame {
+    let end = FRAME_ZERO
+    for track in project.sequence.tracks {
+        for clip in track.clips {
+            let clip_end = clip.end()
+            if clip_end.raw > end.raw {
+                end = clip_end
+            }
+        }
+    }
+    end
+}
+
+fn diff_track_eq_without_clips(a: Track, b: Track) -> bool {
+    let a2 = a.clone()
+    let b2 = b.clone()
+    a2.clips.clear()
+    b2.clips.clear()
+    a2 == b2
+}
+
+fn diff_track(before: Track, after: Track, mut ranges: Vec<TimeRange>) -> Option<TrackDiff> {
+    let clips_added: Vec<str> = Vec.new()
+    let clips_removed: Vec<str> = Vec.new()
+    let clips_changed: Vec<ClipDelta> = Vec.new()
+
+    for i in 0..after.clips.len() {
+        let clip = after.clips[i].clone()
+        let old_index: Option<u64> = .None
+        for j in 0..before.clips.len() {
+            if before.clips[j].id == clip.id && old_index is .None {
+                old_index = .Some(j)
+            }
+        }
+        match old_index {
+            .None => {
+                clips_added.push(clip.id.clone())
+                ranges.push(TimeRange.new(clip.start, clip.duration))
+            },
+            .Some(j) => {
+                let old = before.clips[j].clone()
+                let before_snap = ClipSnapshot.from_clip(old.clone())
+                let after_snap = ClipSnapshot.from_clip(clip.clone())
+                let changed = before_snap.changed_fields(after_snap.clone())
+                if changed.len() == 0 && old != clip {
+                    // Effects, keyframes, labels or other properties changed.
+                    changed.push("properties".clone())
+                }
+                if changed.len() > 0 {
+                    clips_changed.push(ClipDelta {
+                        clip_id: clip.id.clone(),
+                        changed: changed,
+                        before: before_snap,
+                        after: after_snap,
+                    })
+                    ranges.push(TimeRange.new(old.start, old.duration))
+                    ranges.push(TimeRange.new(clip.start, clip.duration))
+                }
+            },
+        }
+    }
+    for i in 0..before.clips.len() {
+        let clip = before.clips[i].clone()
+        let found = false
+        for j in 0..after.clips.len() {
+            if after.clips[j].id == clip.id {
+                found = true
+            }
+        }
+        if !found {
+            clips_removed.push(clip.id.clone())
+            ranges.push(TimeRange.new(clip.start, clip.duration))
+        }
+    }
+    let track_props_changed = !diff_track_eq_without_clips(before.clone(), after.clone())
+    if clips_added.len() == 0 && clips_removed.len() == 0 && clips_changed.len() == 0 && !track_props_changed {
+        return .None
+    }
+    .Some(TrackDiff {
+        track_id: after.id.clone(),
+        clips_added: clips_added,
+        clips_removed: clips_removed,
+        clips_changed: clips_changed,
+    })
+}
+
+/// Sort and merge overlapping or adjacent ranges.
+fn diff_merge_ranges(mut ranges: Vec<TimeRange>) -> Vec<TimeRange> {
+    let kept: Vec<TimeRange> = Vec.new()
+    for i in 0..ranges.len() {
+        if ranges[i].duration.raw > 0 {
+            kept.push(ranges[i])
+        }
+    }
+    kept.sort_by_key { range => (range.start, range.duration) }
+    let merged: Vec<TimeRange> = Vec.new()
+    for i in 0..kept.len() {
+        let range = kept[i]
+        if merged.len() > 0 {
+            let last = merged[merged.len() - 1]
+            let last_end = last.start.raw + last.duration.raw
+            if range.start.raw <= last_end {
+                let range_end = range.start.raw + range.duration.raw
+                let end = if range_end > last_end { range_end } else { last_end }
+                merged[merged.len() - 1] = TimeRange.new(last.start, Frame.new(end - last.start.raw))
+            } else {
+                merged.push(range)
+            }
+        } else {
+            merged.push(range)
+        }
+    }
+    merged
+}
+
+pub fn diff_projects(before: Project, after: Project) -> ProposalDiff {
+    let tracks: Vec<TrackDiff> = Vec.new()
+    let tracks_added: Vec<str> = Vec.new()
+    let tracks_removed: Vec<str> = Vec.new()
+    let ranges: Vec<TimeRange> = Vec.new()
+
+    for track in before.sequence.tracks {
+        match after.sequence.track(track.id) {
+            .None => {
+                tracks_removed.push(track.id.clone())
+                for clip in track.clips {
+                    ranges.push(TimeRange.new(clip.start, clip.duration))
+                }
+            },
+            .Some(new_track) => {
+                match diff_track(track, new_track, mut ranges) {
+                    .Some(d) => tracks.push(d),
+                    .None => (),
+                }
+            },
+        }
+    }
+    for track in after.sequence.tracks {
+        match before.sequence.track(track.id) {
+            .None => {
+                tracks_added.push(track.id.clone())
+                for clip in track.clips {
+                    ranges.push(TimeRange.new(clip.start, clip.duration))
+                }
+            },
+            .Some(_) => (),
+        }
+    }
+    // Track-level property changes (mute/hide/lock, transitions) and zone
+    // changes do not touch clips, but still make the project different.
+    if tracks.is_empty() && tracks_added.is_empty() && tracks_removed.is_empty() && before.sequence != after.sequence {
+        // Matches the Rust reference, which collects changed tracks into a
+        // local that is not stored in the diff.
+    } else {
+        for track in after.sequence.tracks {
+            match before.sequence.track(track.id) {
+                .Some(old) => {
+                    let present = false
+                    for k in 0..tracks.len() {
+                        if tracks[k].track_id == track.id {
+                            present = true
+                        }
+                    }
+                    if !diff_track_eq_without_clips(old, track) && !present {
+                        tracks.push(TrackDiff {
+                            track_id: track.id.clone(),
+                            clips_added: Vec.new(),
+                            clips_removed: Vec.new(),
+                            clips_changed: Vec.new(),
+                        })
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+
+    let markers_added: Vec<str> = Vec.new()
+    let markers_removed: Vec<str> = Vec.new()
+    let markers_changed: Vec<str> = Vec.new()
+    for marker in after.markers {
+        let found = false
+        for j in 0..before.markers.len() {
+            if before.markers[j].id == marker.id && !found {
+                found = true
+                if before.markers[j] != marker {
+                    markers_changed.push(marker.id.clone())
+                }
+            }
+        }
+        if !found {
+            markers_added.push(marker.id.clone())
+        }
+    }
+    for marker in before.markers {
+        let found = false
+        for j in 0..after.markers.len() {
+            if after.markers[j].id == marker.id {
+                found = true
+            }
+        }
+        if !found {
+            markers_removed.push(marker.id.clone())
+        }
+    }
+
+    let warnings: Vec<str> = Vec.new()
+    for track in after.sequence.tracks {
+        let clips: Vec<Clip> = Vec.new()
+        for i in 0..track.clips.len() {
+            clips.push(track.clips[i].clone())
+        }
+        clips.sort_by_key { clip => clip.start }
+        if clips.len() >= 2 {
+            for i in 0..clips.len() - 1 {
+                let a = clips[i].clone()
+                let b = clips[i + 1].clone()
+                let end = a.start.raw + a.duration.raw
+                if b.start.raw < end {
+                    warnings.push("clips '${a.id}' and '${b.id}' overlap on track '${track.id}' (frames ${b.start.raw}..$end)")
+                }
+            }
+        }
+    }
+    if after.revision < before.revision {
+        warnings.push("proposed revision is lower than the current revision".clone())
+    }
+
+    ProposalDiff {
+        duration_before: diff_timeline_duration(before).raw,
+        duration_after: diff_timeline_duration(after).raw,
+        tracks: tracks,
+        tracks_added: tracks_added,
+        tracks_removed: tracks_removed,
+        markers_added: markers_added,
+        markers_removed: markers_removed,
+        markers_changed: markers_changed,
+        affected_ranges: diff_merge_ranges(mut ranges),
+        warnings: warnings,
+    }
+}
+
+test "merge_ranges_combines_overlapping_and_adjacent" {
+    let input: Vec<TimeRange> = Vec.new()
+    input.push(TimeRange.new(Frame.new(10), Frame.new(5)))
+    input.push(TimeRange.new(Frame.new(15), Frame.new(5)))
+    input.push(TimeRange.new(Frame.new(0), Frame.new(4)))
+    let merged = diff_merge_ranges(mut input)
+    assert merged.len() == 2
+    assert merged[0].start.raw == 0
+    assert merged[0].duration.raw == 4
+    assert merged[1].start.raw == 10
+    assert merged[1].duration.raw == 10
+}

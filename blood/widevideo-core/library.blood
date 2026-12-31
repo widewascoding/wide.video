@@ -1,0 +1,243 @@
+namespace widevideo.core
+
+// FCP-style Library metadata stored on bin sources.
+//
+// Favorite flags and keywords live in the existing `Source.extra` map so the
+// `Source` wire shape (and every existing constructor) stays compatible. The
+// keys are canonical and Kdenlive properties use the same names, which lets
+// the bridge round-trip them without a schema change.
+
+/// Extra/property key holding a favorite flag (`"1"` when set; absent when not).
+pub const WIDEVIDEO_FAVORITE_PROPERTY: str = "widevideo:favorite"
+/// Extra/property key holding comma-separated keywords (absent when empty).
+pub const WIDEVIDEO_KEYWORDS_PROPERTY: str = "widevideo:keywords"
+/// Extra/property key holding the UTC import timestamp (ISO 8601, optional).
+pub const WIDEVIDEO_ADDED_PROPERTY: str = "widevideo:added"
+/// Maximum number of distinct keywords on one source.
+pub const MAX_KEYWORDS: u64 = 32
+/// Maximum characters in one keyword (after trimming).
+pub const MAX_KEYWORD_CHARS: u64 = 40
+
+/// Typed view of a bin source's favorite flag and keywords.
+@derive(Eq)
+pub struct SourceMetadata {
+    pub favorite: bool = false
+    pub keywords: Vec<str> = Vec.new()
+}
+
+pub fn SourceMetadata.default() -> SourceMetadata {
+    SourceMetadata { favorite: false, keywords: Vec.new() }
+}
+
+/// Read a source's favorite flag and keywords. Reading is deliberately lenient:
+/// older or hand-edited files with `"true"` or extra spacing still load.
+pub fn source_metadata(source: Source) -> SourceMetadata {
+    metadata_from_extra(source.extra)
+}
+
+/// Lenient read from `Source.extra`.
+pub fn metadata_from_extra(extra: Map<str, str>) -> SourceMetadata {
+    let favorite = false
+    match extra.lookup_str(WIDEVIDEO_FAVORITE_PROPERTY) {
+        .Some(raw) => {
+            let value = std.text.trim(raw)
+            if value == "1" || std.text.eq_ignore_ascii_case(value, "true") {
+                favorite = true
+            }
+        },
+        .None => (),
+    }
+    let keywords: Vec<str> = match extra.lookup_str(WIDEVIDEO_KEYWORDS_PROPERTY) {
+        .Some(raw) => parse_keywords(raw),
+        .None => Vec.new(),
+    }
+    SourceMetadata { favorite: favorite, keywords: keywords }
+}
+
+/// Parse comma-separated keywords leniently: trim entries, drop empties and
+/// remove case-insensitive duplicates while keeping the first spelling/order.
+pub fn parse_keywords(raw: str) -> Vec<str> {
+    let keywords: Vec<str> = Vec.new()
+    let parts = std.text.split(raw, ",")
+    for i in 0..parts.len() {
+        let keyword = std.text.trim(parts[i])
+        if keyword.len() == 0 {
+            continue
+        }
+        let duplicate = false
+        for j in 0..keywords.len() {
+            if std.text.eq_ignore_ascii_case(keywords[j], keyword) {
+                duplicate = true
+            }
+        }
+        if !duplicate {
+            keywords.push(keyword.clone())
+        }
+    }
+    keywords
+}
+
+/// Encode already-normalized keywords into the canonical extra value.
+pub fn encode_keywords(keywords: [str]) -> str {
+    let out = ""
+    for i in 0..keywords.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(keywords[i])
+    }
+    out
+}
+
+/// Validate and canonicalize client-supplied keywords: 1..=40 characters each,
+/// no commas or control characters, case-insensitively de-duplicated, at most
+/// 32 entries (empty input clears keywords).
+pub fn normalize_keywords(input: [str]) -> Result<Vec<str>, str> {
+    let keywords: Vec<str> = Vec.new()
+    for i in 0..input.len() {
+        let keyword = std.text.trim(input[i])
+        if keyword.len() == 0 {
+            return .Err("keywords must not be empty")
+        }
+        if std.text.contains(keyword, ",") {
+            return .Err("keyword '$keyword' must not contain a comma")
+        }
+        let has_control = false
+        for ch in keyword.chars() {
+            if is_control_char(ch) {
+                has_control = true
+            }
+        }
+        if has_control {
+            return .Err("keyword '$keyword' contains control characters")
+        }
+        let length: u64 = 0
+        for ch in keyword.chars() {
+            length += 1
+        }
+        if length > MAX_KEYWORD_CHARS {
+            return .Err("keyword '$keyword' is $length characters (maximum 40)")
+        }
+        let duplicate = false
+        for j in 0..keywords.len() {
+            if std.text.eq_ignore_ascii_case(keywords[j], keyword) {
+                duplicate = true
+            }
+        }
+        if !duplicate {
+            keywords.push(keyword.clone())
+        }
+        if keywords.len() > MAX_KEYWORDS {
+            return .Err("a source can have at most 32 keywords")
+        }
+    }
+    .Ok(keywords)
+}
+
+/// Write canonical metadata keys into `extra`, removing keys whose value is
+/// empty/cleared. Every other extra key (such as `widevideo:producer`) is kept.
+pub fn write_metadata(mut extra: Map<str, str>, metadata: SourceMetadata) {
+    if metadata.favorite {
+        extra.insert(WIDEVIDEO_FAVORITE_PROPERTY.clone(), "1".clone())
+    } else {
+        let _ = extra.remove(WIDEVIDEO_FAVORITE_PROPERTY)
+    }
+    if metadata.keywords.len() == 0 {
+        let _ = extra.remove(WIDEVIDEO_KEYWORDS_PROPERTY)
+    } else {
+        extra.insert(WIDEVIDEO_KEYWORDS_PROPERTY.clone(), encode_keywords(metadata.keywords))
+    }
+}
+
+/// Apply metadata to a source in place.
+pub fn set_source_metadata(mut source: Source, metadata: SourceMetadata) {
+    write_metadata(mut source.extra, metadata)
+}
+
+/// Canonicalize metadata keys already present on an `AddSource` payload. Absent
+/// keys stay absent; an empty keyword value drops the key.
+pub fn normalize_source_extra(mut extra: Map<str, str>) -> Result<(), str> {
+    let has_favorite = extra.contains_str(WIDEVIDEO_FAVORITE_PROPERTY)
+    let has_keywords = extra.contains_str(WIDEVIDEO_KEYWORDS_PROPERTY)
+    if !has_favorite && !has_keywords {
+        return .Ok(())
+    }
+    let metadata = metadata_from_extra(extra)
+    let keywords: Vec<str> = match normalize_keywords(metadata.keywords) {
+        .Ok(k) => k,
+        .Err(e) => return .Err(e),
+    }
+    let normalized = SourceMetadata { favorite: metadata.favorite, keywords: keywords }
+    write_metadata(mut extra, normalized)
+    .Ok(())
+}
+
+fn library_source_with_extra() -> Source {
+    let extra: Map<str, str> = Map.new()
+    extra.insert("widevideo:producer".clone(), "chain7".clone())
+    extra.insert(WIDEVIDEO_FAVORITE_PROPERTY.clone(), "true".clone())
+    extra.insert(WIDEVIDEO_KEYWORDS_PROPERTY.clone(), " Interview, interview ,B-Roll".clone())
+    Source {
+        id: "src-1",
+        service: "avformat-novalidate",
+        resource: "clip.mp4",
+        length: .Some(Frame.new(500)),
+        caption: .None,
+        hash: .None,
+        extra: extra,
+        title: .None,
+    }
+}
+
+test "metadata_helpers_normalize_read_and_reject" {
+    let source = library_source_with_extra()
+    let metadata = source_metadata(source)
+    assert metadata.favorite
+    assert metadata.keywords.len() == 2
+    assert metadata.keywords[0] == "Interview"
+    assert metadata.keywords[1] == "B-Roll"
+
+    let input: Vec<str> = Vec.new()
+    input.push("  Interview ".clone())
+    input.push("interview".clone())
+    input.push("B-Roll".clone())
+    match normalize_keywords(input) {
+        .Ok(k) => {
+            assert k.len() == 2
+            assert k[0] == "Interview"
+            assert k[1] == "B-Roll"
+        },
+        .Err(_) => assert false,
+    }
+    let empty: Vec<str> = Vec.new()
+    empty.push("".clone())
+    assert normalize_keywords(empty).is_err()
+    let comma: Vec<str> = Vec.new()
+    comma.push("two, words".clone())
+    assert normalize_keywords(comma).is_err()
+    let newline: Vec<str> = Vec.new()
+    newline.push("line\nbreak".clone())
+    assert normalize_keywords(newline).is_err()
+    let long = ""
+    for _ in 0..41 {
+        long.push("x")
+    }
+    let long_input: Vec<str> = Vec.new()
+    long_input.push(long)
+    assert normalize_keywords(long_input).is_err()
+    let too_many: Vec<str> = Vec.new()
+    for n in 0..33 {
+        too_many.push("tag-$n")
+    }
+    assert normalize_keywords(too_many).is_err()
+
+    let extra: Map<str, str> = Map.new()
+    extra.insert(WIDEVIDEO_FAVORITE_PROPERTY.clone(), "0".clone())
+    extra.insert(WIDEVIDEO_KEYWORDS_PROPERTY.clone(), "  a , , A , b ".clone())
+    let parsed = metadata_from_extra(extra)
+    assert !parsed.favorite
+    assert parsed.keywords.len() == 2
+    assert parsed.keywords[0] == "a"
+    assert parsed.keywords[1] == "b"
+    assert encode_keywords(parsed.keywords) == "a, b"
+}
