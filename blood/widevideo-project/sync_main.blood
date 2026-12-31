@@ -1,0 +1,839 @@
+namespace widevideo.project
+
+
+fn sync_profile(mut root: XmlElement, profile: widevideo.core.Profile) {
+    let first_profile: Option<u64> = .None
+    let pi: u64 = 0
+    while pi < root.children.len() {
+        match root.children[pi].clone() {
+            .Element(e) => {
+                if e.name == "profile" {
+                    first_profile = .Some(pi)
+                    break
+                }
+            },
+            _ => (),
+        }
+        pi += 1
+    }
+    if first_profile.is_none() {
+        sync_root_insert(mut root, 0, XmlElement.new("profile"))
+    }
+    let idx_opt: Option<u64> = .None
+    let qi: u64 = 0
+    while qi < root.children.len() {
+        match root.children[qi].clone() {
+            .Element(e) => {
+                if e.name == "profile" {
+                    idx_opt = .Some(qi)
+                    break
+                }
+            },
+            _ => (),
+        }
+        qi += 1
+    }
+    let idx = match idx_opt {
+        .Some(v) => v,
+        .None => return,
+    }
+    let el = match root.children[idx].clone() {
+        .Element(e) => e,
+        _ => return,
+    }
+    XmlElement.set_attr(mut el, "width".clone(), "${profile.width}".clone())
+    XmlElement.set_attr(mut el, "height".clone(), "${profile.height}".clone())
+    XmlElement.set_attr(
+        mut el,
+        "frame_rate_num".clone(),
+        "${profile.frame_rate.num}".clone(),
+    )
+    XmlElement.set_attr(
+        mut el,
+        "frame_rate_den".clone(),
+        "${profile.frame_rate.den}".clone(),
+    )
+    XmlElement.set_attr(
+        mut el,
+        "progressive".clone(),
+        if profile.progressive { "1".clone() } else { "0".clone() },
+    )
+    XmlElement.set_attr(
+        mut el,
+        "sample_aspect_num".clone(),
+        "${profile.sample_aspect_num}".clone(),
+    )
+    XmlElement.set_attr(
+        mut el,
+        "sample_aspect_den".clone(),
+        "${profile.sample_aspect_den}".clone(),
+    )
+    XmlElement.set_attr(
+        mut el,
+        "display_aspect_num".clone(),
+        "${profile.display_aspect_num}".clone(),
+    )
+    XmlElement.set_attr(
+        mut el,
+        "display_aspect_den".clone(),
+        "${profile.display_aspect_den}".clone(),
+    )
+    XmlElement.set_attr(mut el, "colorspace".clone(), "${profile.colorspace}".clone())
+    match profile.description.clone() {
+        .Some(description) => {
+            XmlElement.set_attr(mut el, "description".clone(), description.clone())
+        },
+        .None => {
+            let _ = XmlElement.remove_attr(mut el, "description".clone())
+        },
+    }
+    sync_root_put(mut root, idx, el)
+}
+
+fn sync_project_duration(project: widevideo.core.Project) -> widevideo.core.Frame {
+    let end = widevideo.core.FRAME_ZERO
+    let ti: u64 = 0
+    while ti < project.sequence.tracks.len() {
+        let track = project.sequence.tracks[ti].clone()
+        ti += 1
+        let ci: u64 = 0
+        while ci < track.clips.len() {
+            let clip = track.clips[ci].clone()
+            ci += 1
+            let c_end = widevideo.core.Clip.end(clip)
+            if c_end > end {
+                end = c_end
+            }
+        }
+    }
+    end
+}
+
+fn sync_pair_playlists(a: str, b: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push(a.clone())
+    out.push(b.clone())
+    out
+}
+
+fn sync_track_name(
+    track: widevideo.core.Track,
+    audio_ordinal: u64,
+    video_ordinal: u64,
+) -> str {
+    match track.kind {
+        .Audio => "Audio $audio_ordinal",
+        .Video => "Video $video_ordinal",
+    }
+}
+
+fn sync_stabilize_ids(
+    root: XmlElement,
+    project: widevideo.core.Project,
+) -> Result<XmlElement, ProjectError> {
+    let doc = XmlDocument {
+        declaration: .None,
+        prolog: Vec.new(),
+        root: root.clone(),
+        epilog: Vec.new(),
+    }
+    let analysis = analyze_document(doc)?
+    let layout = analysis.layout.clone()
+    let root = root.clone()
+    if layout.tracks.len() != project.sequence.tracks.len() {
+        return .Err(ProjectError.Bridge(
+            "internal sync error: document has ${layout.tracks.len()} timeline tracks after sync, model has ${project.sequence.tracks.len()}",
+        ))
+    }
+    let tractor_updates: Vec<(str, str)> = Vec.new()
+    let clip_updates: Vec<(str, Vec<(u64, str)>)> = Vec.new()
+
+    let ti: u64 = 0
+    while ti < project.sequence.tracks.len() {
+        let track = project.sequence.tracks[ti].clone()
+        ti += 1
+        let tl = layout.tracks[ti - 1].clone()
+        if tl.model_id != track.id {
+            tractor_updates.push((tl.mlt_tractor.clone(), track.id.clone()))
+        }
+        let clip_layouts: Vec<ClipLayout> = Vec.new()
+        let clip_values = layout.clips.values()
+        let cvi: u64 = 0
+        while cvi < clip_values.len() {
+            if clip_values[cvi].track_id == tl.model_id {
+                clip_layouts.push(clip_values[cvi].clone())
+            }
+            cvi += 1
+        }
+        let cln = clip_layouts.len()
+        let cli: u64 = 1
+        while cli < cln {
+            let current = clip_layouts[cli].clone()
+            let j = cli
+            while j > 0 && clip_layouts[j - 1].entry_index > current.entry_index {
+                clip_layouts[j] = clip_layouts[j - 1].clone()
+                j -= 1
+            }
+            clip_layouts[j] = current.clone()
+            cli += 1
+        }
+        let model_clips: Vec<widevideo.core.Clip> = track.clips.clone()
+        let mcn = model_clips.len()
+        let mci: u64 = 1
+        while mci < mcn {
+            let current = model_clips[mci].clone()
+            let j = mci
+            while j > 0 && model_clips[j - 1].start > current.start {
+                model_clips[j] = model_clips[j - 1].clone()
+                j -= 1
+            }
+            model_clips[j] = current.clone()
+            mci += 1
+        }
+        if clip_layouts.len() != model_clips.len() {
+            return .Err(ProjectError.Bridge(
+                "internal sync error: track ${track.id} has ${clip_layouts.len()} playlist entries after sync, model has ${model_clips.len()} clips",
+            ))
+        }
+        let updates: Vec<(u64, str)> = Vec.new()
+        let k: u64 = 0
+        while k < model_clips.len() {
+            if clip_layouts[k].clip_id != model_clips[k].id {
+                updates.push((clip_layouts[k].entry_index, model_clips[k].id.clone()))
+            }
+            k += 1
+        }
+        if updates.len() > 0 {
+            clip_updates.push((tl.primary_playlist.clone(), updates))
+        }
+    }
+
+    let tu: u64 = 0
+    while tu < tractor_updates.len() {
+        let tractor_id = tractor_updates[tu].0.clone()
+        let model_id = tractor_updates[tu].1.clone()
+        tu += 1
+        match sync_root_index(root.clone(), "tractor".clone(), tractor_id.clone()) {
+            .Some(idx) => {
+                let tractor = match root.children[idx].clone() {
+                    .Element(e) => e,
+                    _ => continue,
+                }
+                XmlElement.set_property(mut tractor, WIDEVIDEO_ID_PROPERTY.clone(), model_id.clone())
+                sync_root_put(mut root, idx, tractor)
+            },
+            .None => (),
+        }
+    }
+    let cu: u64 = 0
+    while cu < clip_updates.len() {
+        let playlist_id = clip_updates[cu].0.clone()
+        let updates = clip_updates[cu].1.clone()
+        cu += 1
+        match sync_root_index(root.clone(), "playlist".clone(), playlist_id.clone()) {
+            .Some(idx) => {
+                let playlist = match root.children[idx].clone() {
+                    .Element(e) => e,
+                    _ => continue,
+                }
+                let ui: u64 = 0
+                while ui < updates.len() {
+                    let entry_index = updates[ui].0
+                    let model_id = updates[ui].1.clone()
+                    ui += 1
+                    let seen: u64 = 0
+                    let found: Option<u64> = .None
+                    let ci: u64 = 0
+                    while ci < playlist.children.len() {
+                        match playlist.children[ci].clone() {
+                            .Element(e) => {
+                                if e.name == "entry" {
+                                    if seen == entry_index {
+                                        found = .Some(ci)
+                                        break
+                                    }
+                                    seen += 1
+                                }
+                            },
+                            _ => (),
+                        }
+                        ci += 1
+                    }
+                    match found {
+                        .Some(ci) => {
+                            match playlist.children[ci].clone() {
+                                .Element(el) => {
+                                    let entry = el
+                                    XmlElement.set_property(
+                                        mut entry,
+                                        WIDEVIDEO_ID_PROPERTY.clone(),
+                                        model_id.clone(),
+                                    )
+                                    playlist.children[ci] = XmlNode.Element(entry.clone())
+                                },
+                                _ => (),
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+                sync_root_put(mut root, idx, playlist)
+            },
+            .None => (),
+        }
+    }
+
+    if project.revision > 0 {
+        match sync_root_index(root.clone(), "tractor".clone(), layout.sequence_tractor.clone()) {
+            .Some(idx) => {
+                let seq = match root.children[idx].clone() {
+                    .Element(e) => e,
+                    _ => return .Ok(root),
+                }
+                XmlElement.set_property(
+                    mut seq,
+                    WIDEVIDEO_REVISION_PROPERTY.clone(),
+                    "${project.revision}".clone(),
+                )
+                sync_root_put(mut root, idx, seq)
+            },
+            .None => (),
+        }
+    }
+    .Ok(root)
+}
+
+/// Apply `project` to a Kdenlive XML document that was imported from the same
+/// document (see [`import_kdenlive`]).
+pub fn sync_kdenlive(
+    mut doc: XmlDocument,
+    project: widevideo.core.Project,
+) -> Result<SyncReport, ProjectError> {
+    if doc.root.name != "mlt" {
+        return .Err(ProjectError.UnexpectedRoot(doc.root.name.clone()))
+    }
+    if project.guides.len() > 0 {
+        return .Err(ProjectError.Bridge(
+            "project.guides is not backed by Kdenlive; timeline markers are stored in project.markers",
+        ))
+    }
+    match widevideo.core.Project.validate(project.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(ProjectError.Model(e)),
+    }
+
+    let before = analyze_document(doc.clone())?
+    let previous_bin = before.project.bin.clone()
+    let layout = before.layout.clone()
+    let rate = project.profile.frame_rate.clone()
+    let report = SyncReport.default()
+    let root = doc.root.clone()
+
+    sync_profile(mut root, project.profile.clone())
+
+    let source_producer: Map<str, str> = Map.new()
+    let bi: u64 = 0
+    while bi < project.bin.len() {
+        let source = project.bin[bi].clone()
+        bi += 1
+        match source.extra.lookup_str(WIDEVIDEO_SOURCE_PROPERTY.clone()) {
+            .Some(p) => source_producer.put(source.id.clone(), p),
+            .None => (),
+        }
+    }
+
+    let timeline_playlists: Set<str> = Set.new()
+    let lti: u64 = 0
+    while lti < layout.tracks.len() {
+        let tl = layout.tracks[lti].clone()
+        lti += 1
+        let pi: u64 = 0
+        while pi < tl.playlists.len() {
+            timeline_playlists.insert(tl.playlists[pi].clone())
+            pi += 1
+        }
+    }
+    sync_bin_sources(
+        mut root,
+        project.clone(),
+        previous_bin,
+        rate.clone(),
+        timeline_playlists,
+        mut source_producer,
+        mut report,
+    )?
+
+    let timewarp_producer = sync_timewarp_producers(
+        mut root,
+        project.clone(),
+        rate.clone(),
+        source_producer.clone(),
+        mut report,
+    )?
+
+    let seq_id = layout.sequence_tractor.clone()
+    let seq_idx_opt = sync_root_index(root.clone(), "tractor".clone(), seq_id.clone())
+    let seq_idx = match seq_idx_opt {
+        .Some(i) => i,
+        .None => {
+            return .Err(ProjectError.Bridge("timeline tractor $seq_id is missing"))
+        },
+    }
+    let seq_snapshot = match root.children[seq_idx].clone() {
+        .Element(e) => e,
+        _ => return .Err(ProjectError.Bridge("timeline tractor $seq_id is missing")),
+    }
+    let old_ref_producers: Vec<str> = Vec.new()
+    let old_ref_elements: Map<str, XmlElement> = Map.new()
+    let tracks_now = XmlElement.children_named(seq_snapshot.clone(), "track".clone())
+    let rti: u64 = 0
+    while rti < tracks_now.len() {
+        let t = tracks_now[rti].clone()
+        rti += 1
+        match XmlElement.attr(t.clone(), "producer".clone()) {
+            .Some(p) => {
+                old_ref_producers.push(p.clone())
+                old_ref_elements.put(p, t.clone())
+            },
+            .None => (),
+        }
+    }
+
+    // Snapshot every existing clip entry by model clip id.
+    let entry_pool: Map<str, (str, XmlElement)> = Map.new()
+    let primary_by_track: Map<str, str> = Map.new()
+    let pti: u64 = 0
+    while pti < layout.tracks.len() {
+        let tl = layout.tracks[pti].clone()
+        pti += 1
+        primary_by_track.put(tl.model_id.clone(), tl.primary_playlist.clone())
+    }
+    let entries_by_playlist: Map<str, Vec<XmlElement>> = Map.new()
+    let clip_values = layout.clips.values()
+    let cvi: u64 = 0
+    while cvi < clip_values.len() {
+        let cl = clip_values[cvi].clone()
+        cvi += 1
+        let playlist_id = match primary_by_track.lookup_str(cl.track_id.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if !entries_by_playlist.contains_str(playlist_id.clone()) {
+            let entries: Vec<XmlElement> = match sync_root_get(
+                root.clone(),
+                "playlist".clone(),
+                playlist_id.clone(),
+            ) {
+                .Some(pl) => XmlElement.children_named(pl, "entry".clone()),
+                .None => Vec.new(),
+            }
+            entries_by_playlist.put(playlist_id.clone(), entries)
+        }
+        let entries = match entries_by_playlist.lookup_str(playlist_id.clone()) {
+            .Some(v) => v,
+            .None => Vec.new(),
+        }
+        if cl.entry_index < entries.len() {
+            entry_pool.put(
+                cl.clip_id.clone(),
+                (cl.track_id.clone(), entries[cl.entry_index].clone()),
+            )
+        }
+    }
+
+    // Reconcile tracks (existing, new, removed).
+    let existing: Map<str, TrackLayout> = Map.new()
+    let eti: u64 = 0
+    while eti < layout.tracks.len() {
+        let tl = layout.tracks[eti].clone()
+        eti += 1
+        existing.put(tl.model_id.clone(), tl)
+    }
+    let cursors = SyncCursors.default()
+    cursors.next_tractor = sync_max_suffix(root.clone(), "tractor".clone()) + 1
+    cursors.next_playlist = sync_max_suffix(root.clone(), "playlist".clone()) + 1
+    cursors.next_kdenlive_id = layout.next_kdenlive_id
+    cursors.next_filter = sync_max_id_suffix(root.clone(), "filter".clone()) + 1
+    let audio_ordinal: u64 = 0
+    let video_ordinal: u64 = 0
+    let model_tractors: Vec<str> = Vec.new()
+    let model_kinds: Vec<widevideo.core.TrackKind> = Vec.new()
+    let model_is_new: Vec<bool> = Vec.new()
+
+    let track_i: u64 = 0
+    while track_i < project.sequence.tracks.len() {
+        let track = project.sequence.tracks[track_i].clone()
+        track_i += 1
+        match track.kind {
+            .Audio => {
+                audio_ordinal += 1
+            },
+            .Video => {
+                video_ordinal += 1
+            },
+        }
+        let default_name = sync_track_name(track.clone(), audio_ordinal, video_ordinal)
+        let mix = match project.track_mix.lookup_str(track.id.clone()) {
+            .Some(m) => m,
+            .None => widevideo.core.TrackMix { gain_db: 0.0, pan: 0.0 },
+        }
+        match existing.remove(track.id.clone()) {
+            .Some(tl) => {
+                sync_track_contents(
+                    mut root,
+                    tl.clone(),
+                    track.clone(),
+                    default_name.clone(),
+                    rate.clone(),
+                    entry_pool.clone(),
+                    source_producer.clone(),
+                    timewarp_producer.clone(),
+                    mut cursors,
+                    mut report,
+                    mix,
+                )?
+                model_tractors.push(tl.mlt_tractor.clone())
+                model_kinds.push(track.kind.clone())
+                model_is_new.push(false)
+                report.tracks_updated += 1
+            },
+            .None => {
+                let (tractor_id, playlist_a, playlist_b) = sync_create_track(
+                    mut root,
+                    seq_id.clone(),
+                    track.clone(),
+                    default_name.clone(),
+                    mut cursors,
+                )?
+                let tl = TrackLayout {
+                    model_id: track.id.clone(),
+                    mlt_tractor: tractor_id.clone(),
+                    playlists: sync_pair_playlists(playlist_a.clone(), playlist_b.clone()),
+                    primary_playlist: playlist_a.clone(),
+                }
+                sync_track_contents(
+                    mut root,
+                    tl.clone(),
+                    track.clone(),
+                    default_name.clone(),
+                    rate.clone(),
+                    entry_pool.clone(),
+                    source_producer.clone(),
+                    timewarp_producer.clone(),
+                    mut cursors,
+                    mut report,
+                    mix,
+                )?
+                model_tractors.push(tractor_id)
+                model_kinds.push(track.kind.clone())
+                model_is_new.push(true)
+                report.tracks_added += 1
+            },
+        }
+    }
+
+    let remaining = existing.values()
+    let ri: u64 = 0
+    while ri < remaining.len() {
+        let tl = remaining[ri].clone()
+        ri += 1
+        let pi: u64 = 0
+        while pi < tl.playlists.len() {
+            sync_remove_root_id(mut root, tl.playlists[pi].clone())
+            pi += 1
+        }
+        sync_remove_root_id(mut root, tl.mlt_tractor.clone())
+        report.tracks_removed += 1
+    }
+
+    let duration = sync_project_duration(project.clone())
+
+    // Rebuild track references, remap transitions, add internal ones.
+    let original_tractors: Set<str> = Set.new()
+    let oti: u64 = 0
+    while oti < layout.tracks.len() {
+        original_tractors.insert(layout.tracks[oti].mlt_tractor.clone())
+        oti += 1
+    }
+    let black_producers: Vec<str> = Vec.new()
+    let bpi: u64 = 0
+    while bpi < old_ref_producers.len() {
+        if !original_tractors.contains_str(old_ref_producers[bpi].clone()) {
+            black_producers.push(old_ref_producers[bpi].clone())
+        }
+        bpi += 1
+    }
+    cursors.next_transition = sync_max_suffix(root.clone(), "transition".clone()) + 1
+
+    let seq_cur_idx = match sync_root_index(root.clone(), "tractor".clone(), seq_id.clone()) {
+        .Some(i) => i,
+        .None => {
+            return .Err(ProjectError.Bridge("timeline tractor $seq_id is missing"))
+        },
+    }
+    let seq = match root.children[seq_cur_idx].clone() {
+        .Element(e) => e,
+        _ => return .Err(ProjectError.Bridge("timeline tractor $seq_id is missing")),
+    }
+    sync_rebuild_track_refs(
+        mut seq,
+        old_ref_producers.clone(),
+        old_ref_elements.clone(),
+        black_producers.clone(),
+        model_tractors.clone(),
+        model_is_new.clone(),
+        model_kinds.clone(),
+        mut cursors,
+        mut report,
+    )
+    sync_transitions(
+        mut seq,
+        project.clone(),
+        black_producers.len(),
+        mut cursors,
+        mut report,
+    )
+    let duration_prop = XmlElement.property(seq.clone(), "kdenlive:duration".clone())
+    if duration.raw > 0 {
+        let last = widevideo.core.FrameRate.frame_to_mlt_clock(
+            rate.clone(),
+            widevideo.core.Frame { raw: duration.raw - 1 },
+        )
+        XmlElement.set_attr(mut seq, "out".clone(), last.clone())
+        match duration_prop.clone() {
+            .Some(existing) => {
+                XmlElement.set_property(
+                    mut seq,
+                    "kdenlive:duration".clone(),
+                    sync_format_duration_property(
+                        existing,
+                        duration.clone(),
+                        rate.clone(),
+                    ),
+                )
+            },
+            .None => (),
+        }
+        if XmlElement.property(seq.clone(), "kdenlive:maxduration".clone()).is_some() {
+            XmlElement.set_property(
+                mut seq,
+                "kdenlive:maxduration".clone(),
+                "${duration.get()}".clone(),
+            )
+        }
+    } else {
+        let _ = XmlElement.remove_attr(mut seq, "out".clone())
+        match duration_prop.clone() {
+            .Some(existing) => {
+                XmlElement.set_property(
+                    mut seq,
+                    "kdenlive:duration".clone(),
+                    sync_format_duration_property(
+                        existing,
+                        widevideo.core.FRAME_ZERO,
+                        rate.clone(),
+                    ),
+                )
+            },
+            .None => (),
+        }
+        if XmlElement.property(seq.clone(), "kdenlive:maxduration".clone()).is_some() {
+            XmlElement.set_property(mut seq, "kdenlive:maxduration".clone(), "0".clone())
+        }
+    }
+    if XmlElement.property(
+        seq.clone(),
+        "kdenlive:sequenceproperties.tracksCount".clone(),
+    )
+    .is_some()
+    {
+        XmlElement.set_property(
+            mut seq,
+            "kdenlive:sequenceproperties.tracksCount".clone(),
+            "${project.sequence.tracks.len()}".clone(),
+        )
+    }
+    sync_root_put(mut root, seq_cur_idx, seq)
+
+    // Wrapper project tractor (newer Kdenlive files).
+    match layout.wrapper_tractor.clone() {
+        .Some(wrapper_id) => {
+            match sync_root_index(root.clone(), "tractor".clone(), wrapper_id.clone()) {
+                .Some(widx) => {
+                    let wrapper = match root.children[widx].clone() {
+                        .Element(e) => e,
+                        _ => XmlElement.new("tractor"),
+                    }
+                    if duration.raw > 0 {
+                        let last = widevideo.core.FrameRate.frame_to_mlt_clock(
+                            rate.clone(),
+                            widevideo.core.Frame { raw: duration.raw - 1 },
+                        )
+                        XmlElement.set_attr(mut wrapper, "out".clone(), last.clone())
+                        let wi: u64 = 0
+                        while wi < wrapper.children.len() {
+                            match wrapper.children[wi].clone() {
+                                .Element(el) => {
+                                    if el.name == "track"
+                                        && XmlElement.attr(el.clone(), "producer".clone())
+                                            == .Some(seq_id.clone())
+                                        && XmlElement.attr(el.clone(), "out".clone()).is_some()
+                                    {
+                                        let new_el = el
+                                        XmlElement.set_attr(
+                                            mut new_el,
+                                            "out".clone(),
+                                            last.clone(),
+                                        )
+                                        wrapper.children[wi] = XmlNode.Element(new_el.clone())
+                                    }
+                                },
+                                _ => (),
+                            }
+                            wi += 1
+                        }
+                    } else {
+                        let _ = XmlElement.remove_attr(mut wrapper, "out".clone())
+                    }
+                    sync_root_put(mut root, widx, wrapper)
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+
+    // Zone: update whichever property location the document already uses.
+    match project.zone.clone() {
+        .Some(zone) => {
+            let zi = zone.start.get()
+            let zo = zone.start.get() + zone.duration.get() - 1
+            let seq_has_zone = false
+            match sync_root_get(root.clone(), "tractor".clone(), seq_id.clone()) {
+                .Some(s) => {
+                    if XmlElement.property(
+                        s.clone(),
+                        "kdenlive:sequenceproperties.zonein".clone(),
+                    )
+                    .is_some()
+                        || XmlElement.property(
+                            s.clone(),
+                            "kdenlive:sequenceproperties.zoneout".clone(),
+                        )
+                        .is_some()
+                    {
+                        seq_has_zone = true
+                    }
+                },
+                .None => (),
+            }
+            let main_bin_has_zone = false
+            match sync_main_bin_get(root.clone()) {
+                .Some(b) => {
+                    if XmlElement.property(
+                        b.clone(),
+                        "kdenlive:docproperties.zonein".clone(),
+                    )
+                    .is_some()
+                        || XmlElement.property(
+                            b.clone(),
+                            "kdenlive:docproperties.zoneout".clone(),
+                        )
+                        .is_some()
+                    {
+                        main_bin_has_zone = true
+                    }
+                },
+                .None => (),
+            }
+            if seq_has_zone || !main_bin_has_zone {
+                match sync_root_index(root.clone(), "tractor".clone(), seq_id.clone()) {
+                    .Some(idx) => {
+                        let s = match root.children[idx].clone() {
+                            .Element(e) => e,
+                            _ => XmlElement.new("tractor"),
+                        }
+                        XmlElement.set_property(
+                            mut s,
+                            "kdenlive:sequenceproperties.zonein".clone(),
+                            "$zi".clone(),
+                        )
+                        XmlElement.set_property(
+                            mut s,
+                            "kdenlive:sequenceproperties.zoneout".clone(),
+                            "$zo".clone(),
+                        )
+                        sync_root_put(mut root, idx, s)
+                    },
+                    .None => (),
+                }
+            } else {
+                match sync_main_bin_index(root.clone()) {
+                    .Some(idx) => {
+                        let b = match root.children[idx].clone() {
+                            .Element(e) => e,
+                            _ => XmlElement.new("playlist"),
+                        }
+                        XmlElement.set_property(
+                            mut b,
+                            "kdenlive:docproperties.zonein".clone(),
+                            "$zi".clone(),
+                        )
+                        XmlElement.set_property(
+                            mut b,
+                            "kdenlive:docproperties.zoneout".clone(),
+                            "$zo".clone(),
+                        )
+                        sync_root_put(mut root, idx, b)
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => {
+            match sync_root_index(root.clone(), "tractor".clone(), seq_id.clone()) {
+                .Some(idx) => {
+                    let s = match root.children[idx].clone() {
+                        .Element(e) => e,
+                        _ => XmlElement.new("tractor"),
+                    }
+                    let _ = XmlElement.remove_property(
+                        mut s,
+                        "kdenlive:sequenceproperties.zonein".clone(),
+                    )
+                    let _ = XmlElement.remove_property(
+                        mut s,
+                        "kdenlive:sequenceproperties.zoneout".clone(),
+                    )
+                    sync_root_put(mut root, idx, s)
+                },
+                .None => (),
+            }
+            match sync_main_bin_index(root.clone()) {
+                .Some(idx) => {
+                    let b = match root.children[idx].clone() {
+                        .Element(e) => e,
+                        _ => XmlElement.new("playlist"),
+                    }
+                    let _ = XmlElement.remove_property(
+                        mut b,
+                        "kdenlive:docproperties.zonein".clone(),
+                    )
+                    let _ = XmlElement.remove_property(
+                        mut b,
+                        "kdenlive:docproperties.zoneout".clone(),
+                    )
+                    sync_root_put(mut root, idx, b)
+                },
+                .None => (),
+            }
+        },
+    }
+
+    sync_markers(mut root, seq_id.clone(), project.clone(), mut report)
+
+    let root = sync_stabilize_ids(root, project.clone())?
+    doc.root = root
+    report.duration_frames = duration.get()
+    .Ok(report)
+}

@@ -1,0 +1,406 @@
+namespace widevideo.project
+
+// Timeline guides (markers) and guide categories JSON. Port of sync.rs
+// `categories_json`, `parse_categories_property`, `marker_type_index` and
+// `sync_markers`.
+
+fn sync_categories_json(categories: Vec<widevideo.core.MarkerCategory>) -> str {
+    let items: Vec<std.json.Value> = Vec.new()
+    let i: u64 = 0
+    while i < categories.len() {
+        let c = categories[i].clone()
+        i += 1
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("color".clone(), std.json.Value.Str { value: c.color.clone() }))
+        entries.push(("comment".clone(), std.json.Value.Str { value: c.name.clone() }))
+        entries.push(("index".clone(), std.json.Value.from_i64(c.index)))
+        items.push(sync_json_object_from_entries(mut entries))
+    }
+    let list = sync_json_list_from_values(items)
+    std.json.encode_pretty(list)
+}
+
+fn sync_parse_categories_property(raw: str) -> Option<Vec<widevideo.core.MarkerCategory>> {
+    let parsed = sync_json_parse(raw)
+    let v = match parsed {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let items = match sync_json_list_items(v) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let categories: Vec<widevideo.core.MarkerCategory> = Vec.new()
+    let seen: Set<i64> = Set.new()
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items[i].clone()
+        i += 1
+        if !item.is_object() {
+            continue
+        }
+        let index = match sync_json_get(item.clone(), "index".clone()) {
+            .Some(v) => match v.as_i64() {
+                .Some(n) => n,
+                .None => continue,
+            },
+            .None => continue,
+        }
+        if !seen.insert(index) {
+            continue
+        }
+        let name = "Category ${index + 1}"
+        match sync_json_get(item.clone(), "comment".clone()) {
+            .Some(v) => {
+                match v.as_str() {
+                    .Some(s) => {
+                        let trimmed = std.text.trim(s)
+                        if trimmed.len() > 0 {
+                            name = trimmed.clone()
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        let color = "#9b59b6".clone()
+        let have_color = false
+        match sync_json_get(item.clone(), "color".clone()) {
+            .Some(v) => {
+                match v.as_str() {
+                    .Some(s) => {
+                        let trimmed = std.text.trim(s)
+                        if trimmed.len() > 0 {
+                            color = trimmed.clone()
+                            have_color = true
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        if !have_color {
+            match widevideo.core.MarkerCategory.default_at(index) {
+                .Some(c) => {
+                    color = c.color.clone()
+                },
+                .None => (),
+            }
+        }
+        categories.push(widevideo.core.MarkerCategory {
+            index: index,
+            name: name.clone(),
+            color: color.clone(),
+        })
+    }
+    .Some(categories)
+}
+
+fn sync_marker_type_index(
+    categories: Vec<widevideo.core.MarkerCategory>,
+    marker: widevideo.core.Marker,
+) -> i64 {
+    let name: Option<str> = .None
+    match marker.category.clone() {
+        .Some(v) => {
+            let trimmed = std.text.trim(v)
+            if trimmed.len() > 0 {
+                name = .Some(trimmed.clone())
+            }
+        },
+        .None => (),
+    }
+    let color: Option<str> = .None
+    match marker.color.clone() {
+        .Some(v) => {
+            let trimmed = std.text.trim(v)
+            if trimmed.len() > 0 {
+                color = .Some(trimmed.clone())
+            }
+        },
+        .None => (),
+    }
+    match name.clone() {
+        .Some(want) => {
+            let i: u64 = 0
+            while i < categories.len() {
+                if categories[i].name == want {
+                    return categories[i].index
+                }
+                i += 1
+            }
+            let defaults = widevideo.core.MarkerCategory.defaults()
+            let di: u64 = 0
+            while di < defaults.len() {
+                if defaults[di].name == want {
+                    let present: bool = false
+                    let ci: u64 = 0
+                    while ci < categories.len() {
+                        if categories[ci].index == defaults[di].index {
+                            present = true
+                            break
+                        }
+                        ci += 1
+                    }
+                    if !present {
+                        return defaults[di].index
+                    }
+                }
+                di += 1
+            }
+        },
+        .None => (),
+    }
+    match color.clone() {
+        .Some(want) => {
+            let i: u64 = 0
+            while i < categories.len() {
+                if std.text.eq_ignore_ascii_case(categories[i].color.clone(), want.clone()) {
+                    return categories[i].index
+                }
+                i += 1
+            }
+            let defaults = widevideo.core.MarkerCategory.defaults()
+            let di: u64 = 0
+            while di < defaults.len() {
+                if std.text.eq_ignore_ascii_case(defaults[di].color.clone(), want.clone()) {
+                    let present: bool = false
+                    let ci: u64 = 0
+                    while ci < categories.len() {
+                        if categories[ci].index == defaults[di].index {
+                            present = true
+                            break
+                        }
+                        ci += 1
+                    }
+                    if !present {
+                        return defaults[di].index
+                    }
+                }
+                di += 1
+            }
+        },
+        .None => (),
+    }
+    let min_index: Option<i64> = .None
+    let mi: u64 = 0
+    while mi < categories.len() {
+        match min_index {
+            .Some(cur) => {
+                if categories[mi].index < cur {
+                    min_index = .Some(categories[mi].index)
+                }
+            },
+            .None => {
+                min_index = .Some(categories[mi].index)
+            },
+        }
+        mi += 1
+    }
+    match min_index {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+fn sync_markers(
+    mut root: XmlElement,
+    seq_id: str,
+    project: widevideo.core.Project,
+    mut report: SyncReport,
+) {
+    let existing_categories: Option<str> = match sync_main_bin_get(root.clone()) {
+        .Some(bin) => XmlElement.property_owned(bin, GUIDE_CATEGORIES_PROPERTY.clone()),
+        .None => .None,
+    }
+    let defaults = widevideo.core.MarkerCategory.defaults()
+    let categories_same: bool = match existing_categories.clone() {
+        .Some(raw) => {
+            let parsed = match sync_parse_categories_property(raw) {
+                .Some(v) => v,
+                .None => defaults.clone(),
+            }
+            parsed == project.marker_categories
+        },
+        .None => project.marker_categories == defaults && project.markers.len() == 0,
+    }
+    if !categories_same {
+        match sync_main_bin_index(root.clone()) {
+            .Some(bin_idx) => {
+                let bin = match root.children[bin_idx].clone() {
+                    .Element(e) => e,
+                    _ => XmlElement.new("playlist"),
+                }
+                XmlElement.set_property(
+                    mut bin,
+                    GUIDE_CATEGORIES_PROPERTY.clone(),
+                    sync_categories_json(project.marker_categories.clone()),
+                )
+                sync_root_put(mut root, bin_idx, bin)
+            },
+            .None => {
+                report
+                    .warnings
+                    .push("document has no main_bin playlist; marker categories were not written")
+            },
+        }
+    }
+
+    let seq_idx = match sync_root_index(root.clone(), "tractor".clone(), seq_id.clone()) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let seq = match root.children[seq_idx].clone() {
+        .Element(e) => e,
+        _ => return,
+    }
+    let existing_raw = XmlElement.property_owned(seq.clone(), GUIDES_PROPERTY.clone())
+    let existing_parsed: Option<std.json.Value> = match existing_raw.clone() {
+        .Some(raw) => sync_json_parse(raw),
+        .None => .None,
+    }
+    let existing_items: Vec<Vec<(str, std.json.Value)>> = Vec.new()
+    match existing_parsed.clone() {
+        .Some(parsed) => {
+            match sync_json_list_items(parsed) {
+                .Some(items) => {
+                    let i: u64 = 0
+                    while i < items.len() {
+                        if items[i].clone().is_object() {
+                            existing_items.push(sync_json_object_entries(items[i].clone()))
+                        }
+                        i += 1
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let by_id: Map<str, u64> = Map.new()
+    let by_pos: Map<i64, u64> = Map.new()
+    let ii: u64 = 0
+    while ii < existing_items.len() {
+        let obj = existing_items[ii].clone()
+        match sync_json_entries_get(obj.clone(), "widevideo:id".clone()) {
+            .Some(v) => {
+                match v.as_str() {
+                    .Some(id) => {
+                        if !by_id.contains_str(id.clone()) {
+                            by_id.put(id.clone(), ii)
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        match sync_json_entries_get(obj.clone(), "pos".clone()) {
+            .Some(v) => {
+                match v.as_i64() {
+                    .Some(pos) => {
+                        if !by_pos.contains(pos) {
+                            by_pos.put(pos, ii)
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        ii += 1
+    }
+    let claimed: Set<u64> = Set.new()
+    let desired: Vec<Vec<(str, std.json.Value)>> = Vec.new()
+    let mi: u64 = 0
+    while mi < project.markers.len() {
+        let marker = project.markers[mi].clone()
+        mi += 1
+        let picked: Option<u64> = .None
+        match by_id.lookup_str(marker.id.clone()) {
+            .Some(i) => {
+                if !claimed.contains(i) {
+                    picked = .Some(i)
+                }
+            },
+            .None => (),
+        }
+        if picked.is_none() {
+            match by_pos.lookup(marker.frame.get()) {
+                .Some(i) => {
+                    if !claimed.contains(i) {
+                        picked = .Some(i)
+                    }
+                },
+                .None => (),
+            }
+        }
+        let obj: Vec<(str, std.json.Value)> = match picked {
+            .Some(i) => {
+                claimed.insert(i)
+                existing_items[i].clone()
+            },
+            .None => Vec.new(),
+        }
+        let type_index = sync_marker_type_index(
+            project.marker_categories.clone(),
+            marker.clone(),
+        )
+        sync_json_entries_set(
+            mut obj,
+            "pos".clone(),
+            std.json.Value.from_i64(marker.frame.get()),
+        )
+        sync_json_entries_set(
+            mut obj,
+            "comment".clone(),
+            std.json.Value.Str { value: marker.text.clone() },
+        )
+        sync_json_entries_set(
+            mut obj,
+            "type".clone(),
+            std.json.Value.from_i64(type_index),
+        )
+        let duration_frames: i64 = match marker.duration.clone() {
+            .Some(d) => d.get(),
+            .None => 0,
+        }
+        sync_json_entries_set(
+            mut obj,
+            "duration".clone(),
+            std.json.Value.from_i64(duration_frames),
+        )
+        let natural = "marker-${marker.frame.get()}"
+        if marker.id == natural && !sync_json_entries_has(obj.clone(), "widevideo:id".clone()) {
+            // Natural id: no extra key needed.
+        } else {
+            sync_json_entries_set(
+                mut obj,
+                "widevideo:id".clone(),
+                std.json.Value.Str { value: marker.id.clone() },
+            )
+        }
+        desired.push(obj)
+    }
+    report.markers_synced = project.markers.len()
+    let desired_values: Vec<std.json.Value> = Vec.new()
+    let di: u64 = 0
+    while di < desired.len() {
+        let entries = desired[di].clone()
+        desired_values.push(sync_json_object_from_entries(mut entries))
+        di += 1
+    }
+    let desired_value = sync_json_list_from_values(desired_values)
+    let unchanged: bool = match (existing_raw.clone(), existing_parsed.clone()) {
+        (None, _) => project.markers.len() == 0,
+        (Some(_), Some(parsed)) => sync_json_value_equal(parsed, desired_value.clone()),
+        (Some(_), None) => project.markers.len() == 0,
+    }
+    if !unchanged {
+        let encoded = std.json.encode_pretty(desired_value.clone())
+        XmlElement.set_property(mut seq, GUIDES_PROPERTY.clone(), encoded)
+        sync_root_put(mut root, seq_idx, seq)
+    }
+}

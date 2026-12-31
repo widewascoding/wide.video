@@ -1,0 +1,526 @@
+namespace widevideo.project
+
+// Timeline transition and effect reconciliation. Port of sync.rs
+// `sync_transitions`, `apply_transition`, `param_value_text`, `sync_effects`
+// and `apply_effect`.
+
+fn sync_remove_child_at(mut v: Vec<XmlNode>, idx: u64) {
+    let out: Option<XmlNode> = try {
+        .Some(v.remove(idx)?)
+    } catch {
+        _ => .None
+    }
+}
+
+fn sync_param_value_text(value: widevideo.core.ParamValue) -> str {
+    match value {
+        .Text(text) => text.clone(),
+        .Number(number) => canonical_number_text(number),
+        .Bool(flag) => {
+            if flag {
+                "1".clone()
+            } else {
+                "0".clone()
+            }
+        },
+    }
+}
+
+fn sync_sorted_param_entries(params: Map<str, widevideo.core.ParamValue>) -> Vec<(str, widevideo.core.ParamValue)> {
+    let entries = params.entries()
+    let n = entries.len()
+    let i: u64 = 1
+    while i < n {
+        let current = entries[i].clone()
+        let j = i
+        while j > 0 && std.text.cmp(entries[j - 1].0.clone(), current.0.clone()) == std.Ordering.Greater {
+            entries[j] = entries[j - 1].clone()
+            j -= 1
+        }
+        entries[j] = current.clone()
+        i += 1
+    }
+    entries
+}
+
+fn sync_managed_transition_property(name: str) -> bool {
+    let i: u64 = 0
+    while i < MANAGED_TRANSITION_PROPERTIES.len() {
+        if MANAGED_TRANSITION_PROPERTIES[i] == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn sync_apply_transition(
+    mut el: XmlElement,
+    transition: widevideo.core.Transition,
+    a_track: u64,
+    b_track: u64,
+) {
+    XmlElement.set_property(mut el, "a_track".clone(), "$a_track".clone())
+    XmlElement.set_property(mut el, "b_track".clone(), "$b_track".clone())
+    XmlElement.set_property(mut el, "mlt_service".clone(), transition.service.clone())
+    if transition.disabled {
+        XmlElement.set_property(mut el, "disable".clone(), "1".clone())
+    } else {
+        XmlElement.remove_property(mut el, "disable".clone())
+    }
+    let props = XmlElement.children_named(el.clone(), "property".clone())
+    let stale: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < props.len() {
+        match XmlElement.attr(props[i].clone(), "name".clone()) {
+            .Some(name) => {
+                if !sync_managed_transition_property(name.clone())
+                    && !transition.params.contains_str(name.clone())
+                {
+                    stale.push(name.clone())
+                }
+            },
+            .None => (),
+        }
+        i += 1
+    }
+    let si: u64 = 0
+    while si < stale.len() {
+        XmlElement.remove_property(mut el, stale[si].clone())
+        si += 1
+    }
+    let entries = sync_sorted_param_entries(transition.params.clone())
+    let ei: u64 = 0
+    while ei < entries.len() {
+        XmlElement.set_property(
+            mut el,
+            entries[ei].0.clone(),
+            sync_param_value_text(entries[ei].1.clone()),
+        )
+        ei += 1
+    }
+}
+
+fn sync_transitions(
+    mut seq: XmlElement,
+    project: widevideo.core.Project,
+    black_count: u64,
+    mut cursors: SyncCursors,
+    mut report: SyncReport,
+) {
+    let matched: Set<str> = Set.new()
+    let to_remove: Vec<u64> = Vec.new()
+    let ci: u64 = 0
+    while ci < seq.children.len() {
+        let is_user_transition_node = false
+        let el_opt: Option<XmlElement> = .None
+        match seq.children[ci].clone() {
+            .Element(el) => {
+                if el.name == "transition" && !is_internal_transition(el.clone()) {
+                    is_user_transition_node = true
+                    el_opt = .Some(el)
+                }
+            },
+            _ => (),
+        }
+        if !is_user_transition_node {
+            ci += 1
+            continue
+        }
+        let el = match el_opt {
+            .Some(v) => v,
+            .None => {
+                ci += 1
+                continue
+            },
+        }
+        let model_id: Option<str> = .None
+        match XmlElement.property(el.clone(), WIDEVIDEO_ID_PROPERTY.clone()) {
+            .Some(raw) => {
+                let trimmed = std.text.trim(raw)
+                if trimmed.len() > 0 {
+                    model_id = .Some(trimmed.clone())
+                }
+            },
+            .None => (),
+        }
+        if model_id.is_none() {
+            model_id = XmlElement.attr(el.clone(), "id".clone())
+        }
+        let matched_transition: Option<widevideo.core.Transition> = .None
+        match model_id.clone() {
+            .Some(id) => {
+                let ti: u64 = 0
+                while ti < project.sequence.transitions.len() {
+                    let cand = project.sequence.transitions[ti].clone()
+                    if cand.id == id && !matched.contains_str(cand.id.clone()) {
+                        matched_transition = .Some(cand)
+                        break
+                    }
+                    ti += 1
+                }
+            },
+            .None => (),
+        }
+        let transition = match matched_transition {
+            .Some(v) => v,
+            .None => {
+                to_remove.push(ci)
+                ci += 1
+                continue
+            },
+        }
+        matched.insert(transition.id.clone())
+        let b_index: Option<u64> = match widevideo.core.Sequence.track_index(
+            project.sequence.clone(),
+            transition.to_track.clone(),
+        ) {
+            .Some(pos) => .Some(black_count + pos),
+            .None => .None,
+        }
+        match b_index {
+            .Some(b) => {
+                let a_index: u64 = match transition.from_track.clone() {
+                    .Some(from) => match widevideo.core.Sequence.track_index(
+                        project.sequence.clone(),
+                        from,
+                    ) {
+                        .Some(pos) => black_count + pos,
+                        .None => 0,
+                    },
+                    .None => 0,
+                }
+                sync_apply_transition(mut el, transition.clone(), a_index, b)
+                seq.children[ci] = XmlNode.Element(el.clone())
+            },
+            .None => {
+                to_remove.push(ci)
+            },
+        }
+        ci += 1
+    }
+    let rk = to_remove.len()
+    while rk > 0 {
+        rk -= 1
+        let idx = to_remove[rk]
+        sync_remove_child_at(mut seq.children, idx)
+        report.warnings.push("removed a transition node that is no longer in the model")
+    }
+
+    let ti2: u64 = 0
+    while ti2 < project.sequence.transitions.len() {
+        let transition = project.sequence.transitions[ti2].clone()
+        ti2 += 1
+        if matched.contains_str(transition.id.clone()) {
+            continue
+        }
+        let b_index: Option<u64> = match widevideo.core.Sequence.track_index(
+            project.sequence.clone(),
+            transition.to_track.clone(),
+        ) {
+            .Some(pos) => .Some(black_count + pos),
+            .None => .None,
+        }
+        let b = match b_index {
+            .Some(v) => v,
+            .None => continue,
+        };
+        let xml_id = "transition${cursors.next_transition}"
+        cursors.next_transition += 1
+        let el = XmlElement.new("transition")
+        XmlElement.set_attr(mut el, "id".clone(), xml_id.clone())
+        let a_index: u64 = match transition.from_track.clone() {
+            .Some(from) => match widevideo.core.Sequence.track_index(
+                project.sequence.clone(),
+                from,
+            ) {
+                .Some(pos) => black_count + pos,
+                .None => 0,
+            },
+            .None => 0,
+        }
+        sync_apply_transition(mut el, transition.clone(), a_index, b)
+        if transition.id != xml_id {
+            XmlElement.set_property(mut el, WIDEVIDEO_ID_PROPERTY.clone(), transition.id.clone())
+        }
+        let at: Option<u64> = .None
+        let ri = seq.children.len()
+        while ri > 0 && at.is_none() {
+            ri -= 1
+            match seq.children[ri].clone() {
+                .Element(e) => {
+                    if e.name == "transition" {
+                        at = .Some(ri + 1)
+                    }
+                },
+                _ => (),
+            }
+        }
+        if at.is_none() {
+            let rj = seq.children.len()
+            while rj > 0 && at.is_none() {
+                rj -= 1
+                match seq.children[rj].clone() {
+                    .Element(e) => {
+                        if e.name == "track" {
+                            at = .Some(rj + 1)
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        }
+        let insert_at = match at {
+            .Some(v) => v,
+            .None => seq.children.len(),
+        }
+        seq.children.insert(insert_at, XmlNode.Element(el.clone())) ?? ()
+    }
+
+    report.transitions_synced = project.sequence.transitions.len()
+}
+
+fn sync_apply_effect(
+    mut el: XmlElement,
+    effect: widevideo.core.Effect,
+    base_frame: widevideo.core.Frame,
+    rate: widevideo.core.FrameRate,
+) {
+    let same_service = XmlElement.property(el.clone(), "kdenlive_id".clone())
+        == .Some(effect.service.clone())
+    if !same_service {
+        XmlElement.set_property(mut el, "kdenlive_id".clone(), effect.service.clone())
+        XmlElement.set_property(mut el, "mlt_service".clone(), effect.service.clone())
+    } else if XmlElement.property(el.clone(), "mlt_service".clone()).is_none() {
+        XmlElement.set_property(mut el, "mlt_service".clone(), effect.service.clone())
+    }
+
+    let existing_disabled: bool = match XmlElement.property(el.clone(), "disable".clone()) {
+        .Some(v) => {
+            let t = std.text.trim(v)
+            !(t == "" || t == "0")
+        },
+        .None => false,
+    }
+    if existing_disabled != effect.disabled {
+        if effect.disabled {
+            XmlElement.set_property(mut el, "disable".clone(), "1".clone())
+        } else {
+            XmlElement.remove_property(mut el, "disable".clone())
+        }
+    }
+
+    let existing_range = parse_filter_range(el.clone(), rate.clone(), base_frame.clone())
+    if existing_range != effect.in_range {
+        match effect.in_range.clone() {
+            .Some(range) => {
+                let start_abs = widevideo.core.Frame {
+                    raw: base_frame.raw + range.start.raw,
+                }
+                let end_abs = widevideo.core.Frame {
+                    raw: start_abs.raw + range.duration.raw - 1,
+                }
+                if range.start.raw == 0 {
+                    XmlElement.remove_attr(mut el, "in".clone())
+                } else {
+                    XmlElement.set_attr(
+                        mut el,
+                        "in".clone(),
+                        widevideo.core.FrameRate.frame_to_mlt_clock(rate.clone(), start_abs),
+                    )
+                }
+                XmlElement.set_attr(
+                    mut el,
+                    "out".clone(),
+                    widevideo.core.FrameRate.frame_to_mlt_clock(rate.clone(), end_abs),
+                )
+            },
+            .None => {
+                XmlElement.remove_attr(mut el, "in".clone())
+                XmlElement.remove_attr(mut el, "out".clone())
+            },
+        }
+    }
+
+    let kf_param = effect.keyframe_param.clone()
+    let props = XmlElement.children_named(el.clone(), "property".clone())
+    let stale: Vec<str> = Vec.new()
+    let pi: u64 = 0
+    while pi < props.len() {
+        match XmlElement.attr(props[pi].clone(), "name".clone()) {
+            .Some(name) => {
+                let is_kf = match kf_param.clone() {
+                    .Some(p) => name == p,
+                    .None => false,
+                }
+                if !is_effect_metadata_property(name.clone())
+                    && !is_kf
+                    && !effect.params.contains_str(name.clone())
+                {
+                    stale.push(name.clone())
+                }
+            },
+            .None => (),
+        }
+        pi += 1
+    }
+    let si: u64 = 0
+    while si < stale.len() {
+        XmlElement.remove_property(mut el, stale[si].clone())
+        si += 1
+    }
+
+    match kf_param.clone() {
+        .Some(param) => {
+            let existing = XmlElement.property(el.clone(), param.clone())
+            let use_clock: bool = match existing.clone() {
+                .Some(text) => std.text.contains(text.clone(), ":"),
+                .None => true,
+            }
+            let formatted = widevideo.core.format_keyframe_string(
+                effect.keyframes.clone(),
+                rate.clone(),
+                base_frame.clone(),
+                use_clock,
+            )
+            if existing != .Some(formatted.clone()) {
+                XmlElement.set_property(mut el, param.clone(), formatted.clone())
+            }
+        },
+        .None => (),
+    }
+
+    let entries = sync_sorted_param_entries(effect.params.clone())
+    let ei: u64 = 0
+    while ei < entries.len() {
+        let name = entries[ei].0.clone()
+        let skip: bool = match kf_param.clone() {
+            .Some(p) => name == p,
+            .None => false,
+        }
+        if !skip {
+            let text = sync_param_value_text(entries[ei].1.clone())
+            if XmlElement.property(el.clone(), name.clone()) != .Some(text.clone()) {
+                XmlElement.set_property(mut el, name.clone(), text.clone())
+            }
+        }
+        ei += 1
+    }
+}
+
+fn sync_effects(
+    mut parent: XmlElement,
+    effects: Vec<widevideo.core.Effect>,
+    base_frame: widevideo.core.Frame,
+    rate: widevideo.core.FrameRate,
+    mut cursors: SyncCursors,
+    mut report: SyncReport,
+) {
+    let matched: Set<str> = Set.new()
+    let to_remove: Vec<u64> = Vec.new()
+    let ci: u64 = 0
+    while ci < parent.children.len() {
+        let is_filter_node = false
+        let el_opt: Option<XmlElement> = .None
+        match parent.children[ci].clone() {
+            .Element(el) => {
+                if el.name == "filter" {
+                    is_filter_node = true
+                    el_opt = .Some(el)
+                }
+            },
+            _ => (),
+        }
+        if !is_filter_node {
+            ci += 1
+            continue
+        }
+        let el = match el_opt {
+            .Some(v) => v,
+            .None => {
+                ci += 1
+                continue
+            },
+        }
+        let managed = is_user_filter(el.clone())
+        if !managed {
+            match XmlElement.property(el.clone(), WIDEVIDEO_ID_PROPERTY.clone()) {
+                .Some(v) => {
+                    if std.text.trim(v).len() > 0 {
+                        managed = true
+                    }
+                },
+                .None => (),
+            }
+        }
+        if !managed {
+            ci += 1
+            continue
+        }
+        let model_id: Option<str> = .None
+        match XmlElement.property(el.clone(), WIDEVIDEO_ID_PROPERTY.clone()) {
+            .Some(raw) => {
+                let trimmed = std.text.trim(raw)
+                if trimmed.len() > 0 {
+                    model_id = .Some(trimmed.clone())
+                }
+            },
+            .None => (),
+        }
+        if model_id.is_none() {
+            model_id = XmlElement.attr(el.clone(), "id".clone())
+        }
+        let found_effect: Option<widevideo.core.Effect> = .None
+        match model_id.clone() {
+            .Some(id) => {
+                let ei: u64 = 0
+                while ei < effects.len() {
+                    let cand = effects[ei].clone()
+                    if cand.id == id && !matched.contains_str(cand.id.clone()) {
+                        found_effect = .Some(cand)
+                        break
+                    }
+                    ei += 1
+                }
+            },
+            .None => (),
+        }
+        let effect = match found_effect {
+            .Some(v) => v,
+            .None => {
+                to_remove.push(ci)
+                ci += 1
+                continue
+            },
+        }
+        matched.insert(effect.id.clone())
+        sync_apply_effect(mut el, effect.clone(), base_frame.clone(), rate.clone())
+        parent.children[ci] = XmlNode.Element(el.clone())
+        ci += 1
+    }
+    let rk = to_remove.len()
+    while rk > 0 {
+        rk -= 1
+        let idx = to_remove[rk]
+        sync_remove_child_at(mut parent.children, idx)
+        report.warnings.push("removed an effect filter that is no longer in the model")
+    }
+    let ai: u64 = 0
+    while ai < effects.len() {
+        let effect = effects[ai].clone()
+        ai += 1
+        if matched.contains_str(effect.id.clone()) {
+            continue
+        }
+        let xml_id = "filter${cursors.next_filter}"
+        cursors.next_filter += 1
+        let el = XmlElement.new("filter")
+        XmlElement.set_attr(mut el, "id".clone(), xml_id.clone())
+        sync_apply_effect(mut el, effect.clone(), base_frame.clone(), rate.clone())
+        if effect.id != xml_id {
+            XmlElement.set_property(mut el, WIDEVIDEO_ID_PROPERTY.clone(), effect.id.clone())
+        }
+        parent.children.push(XmlNode.Element(el.clone()))
+    }
+    report.effects_synced += effects.len()
+}

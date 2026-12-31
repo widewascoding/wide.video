@@ -1,0 +1,980 @@
+namespace widevideo.project
+
+// Bin source and timewarp reconciliation. Port of sync.rs sections.
+
+fn sync_apply_library_metadata_properties(
+    mut el: XmlElement,
+    source: widevideo.core.Source,
+) -> bool {
+    let metadata = widevideo.core.source_metadata(source.clone())
+    let changed: bool = false
+    if metadata.favorite {
+        if XmlElement.property(el.clone(), WIDEVIDEO_FAVORITE_PROPERTY.clone()) != .Some("1".clone()) {
+            XmlElement.set_property(mut el, WIDEVIDEO_FAVORITE_PROPERTY.clone(), "1".clone())
+            changed = true
+        }
+    } else if XmlElement.property(el.clone(), WIDEVIDEO_FAVORITE_PROPERTY.clone()).is_some() {
+        XmlElement.remove_property(mut el, WIDEVIDEO_FAVORITE_PROPERTY.clone())
+        changed = true
+    }
+    if metadata.keywords.len() == 0 {
+        if XmlElement.property(el.clone(), WIDEVIDEO_KEYWORDS_PROPERTY.clone()).is_some() {
+            XmlElement.remove_property(mut el, WIDEVIDEO_KEYWORDS_PROPERTY.clone())
+            changed = true
+        }
+    } else {
+        let encoded = widevideo.core.encode_keywords(metadata.keywords.clone())
+        if XmlElement.property(el.clone(), WIDEVIDEO_KEYWORDS_PROPERTY.clone()) != .Some(encoded.clone()) {
+            XmlElement.set_property(mut el, WIDEVIDEO_KEYWORDS_PROPERTY.clone(), encoded.clone())
+            changed = true
+        }
+    }
+    let added_value: Option<str> = match source.extra.lookup_str(WIDEVIDEO_ADDED_PROPERTY.clone()) {
+        .Some(raw) => {
+            let trimmed = std.text.trim(raw)
+            if trimmed.len() > 0 {
+                .Some(trimmed.clone())
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    match added_value {
+        .Some(value) => {
+            if XmlElement.property(el.clone(), WIDEVIDEO_ADDED_PROPERTY.clone()) != .Some(value.clone()) {
+                XmlElement.set_property(mut el, WIDEVIDEO_ADDED_PROPERTY.clone(), value.clone())
+                changed = true
+            }
+        },
+        .None => {
+            if XmlElement.property(el.clone(), WIDEVIDEO_ADDED_PROPERTY.clone()).is_some() {
+                XmlElement.remove_property(mut el, WIDEVIDEO_ADDED_PROPERTY.clone())
+                changed = true
+            }
+        },
+    }
+    changed
+}
+
+fn sync_el_has_any_id(root: XmlElement, id: str) -> bool {
+    sync_root_child_index_by_id(root, id).is_some()
+}
+
+fn sync_bin_sources(
+    mut root: XmlElement,
+    project: widevideo.core.Project,
+    previous: Vec<widevideo.core.Source>,
+    rate: widevideo.core.FrameRate,
+    timeline_playlists: Set<str>,
+    mut source_producer: Map<str, str>,
+    mut report: SyncReport,
+) -> Result<(), ProjectError> {
+    // Removed sources: drop their producer node and main_bin entry.
+    let pi: u64 = 0
+    while pi < previous.len() {
+        let old = previous[pi].clone()
+        pi += 1
+        let present: bool = false
+        let bi: u64 = 0
+        while bi < project.bin.len() {
+            if project.bin[bi].id == old.id {
+                present = true
+                break
+            }
+            bi += 1
+        }
+        if present {
+            continue
+        }
+        let mlt_id: Option<str> = old.extra.lookup_str(WIDEVIDEO_SOURCE_PROPERTY.clone())
+        let mlt_id = match mlt_id {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let referenced: bool = false
+        let ti: u64 = 0
+        while ti < project.sequence.tracks.len() && !referenced {
+            let track = project.sequence.tracks[ti].clone()
+            let ci: u64 = 0
+            while ci < track.clips.len() {
+                if track.clips[ci].source_id == .Some(old.id.clone()) {
+                    referenced = true
+                    break
+                }
+                ci += 1
+            }
+            ti += 1
+        }
+        if referenced {
+            continue
+        }
+        let is_media: bool = false
+        let ri: u64 = 0
+        while ri < root.children.len() {
+            match root.children[ri].clone() {
+                .Element(e) => {
+                    if (e.name == "producer" || e.name == "chain")
+                        && XmlElement.attr(e, "id") == .Some(mlt_id.clone())
+                    {
+                        is_media = true
+                    }
+                },
+                _ => (),
+            }
+            ri += 1
+        }
+        if !is_media {
+            source_producer.remove(old.id.clone())
+            continue
+        }
+        let still_named: bool = false
+        let rj: u64 = 0
+        while rj < root.children.len() && !still_named {
+            match root.children[rj].clone() {
+                .Element(e) => {
+                    if e.name == "playlist" {
+                        let id = match XmlElement.attr(e.clone(), "id") {
+                            .Some(v) => v,
+                            .None => "",
+                        }
+                        if id != "main_bin" && !timeline_playlists.contains_str(id.clone()) {
+                            let entries = XmlElement.children_named(e.clone(), "entry")
+                            let ei: u64 = 0
+                            while ei < entries.len() {
+                                if XmlElement.attr(entries[ei].clone(), "producer") == .Some(mlt_id.clone()) {
+                                    still_named = true
+                                    break
+                                }
+                                ei += 1
+                            }
+                        }
+                    } else if e.name == "tractor" {
+                        let tracks = XmlElement.children_named(e.clone(), "track")
+                        let ti2: u64 = 0
+                        while ti2 < tracks.len() {
+                            if XmlElement.attr(tracks[ti2].clone(), "producer") == .Some(mlt_id.clone()) {
+                                still_named = true
+                                break
+                            }
+                            ti2 += 1
+                        }
+                    }
+                },
+                _ => (),
+            }
+            rj += 1
+        }
+        if still_named {
+            continue
+        }
+        sync_remove_root_id(mut root, mlt_id.clone())
+        match sync_main_bin_index(root.clone()) {
+            .Some(bin_idx) => {
+                let bin = match root.children[bin_idx].clone() {
+                    .Element(e) => e,
+                    _ => XmlElement.new("playlist"),
+                }
+                let kept: Vec<XmlNode> = Vec.new()
+                let ci: u64 = 0
+                while ci < bin.children.len() {
+                    let node = bin.children[ci].clone()
+                    let drop = false
+                    match node.clone() {
+                        .Element(e) => {
+                            if e.name == "entry"
+                                && XmlElement.attr(e, "producer") == .Some(mlt_id.clone())
+                            {
+                                drop = true
+                            }
+                        },
+                        _ => (),
+                    }
+                    if !drop {
+                        kept.push(node.clone())
+                    }
+                    ci += 1
+                }
+                bin.children = kept
+                sync_root_put(mut root, bin_idx, bin)
+            },
+            .None => (),
+        }
+        source_producer.remove(old.id.clone())
+        report.sources_removed += 1
+    }
+
+    // Existing title sources whose authored fields changed.
+    let bi2: u64 = 0
+    while bi2 < project.bin.len() {
+        let source = project.bin[bi2].clone()
+        bi2 += 1
+        let old_opt: Option<widevideo.core.Source> = .None
+        let pj: u64 = 0
+        while pj < previous.len() {
+            if previous[pj].id == source.id {
+                old_opt = .Some(previous[pj].clone())
+                break
+            }
+            pj += 1
+        }
+        let old = match old_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if source.title == old.title {
+            continue
+        }
+        let title = match source.title.clone() {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if source.service != widevideo.core.MLT_TITLE_SERVICE {
+            continue
+        }
+        let mlt_id_opt = source.extra.lookup_str(WIDEVIDEO_SOURCE_PROPERTY.clone())
+        let mlt_id = match mlt_id_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let producer_idx: Option<u64> = .None
+        let ri: u64 = 0
+        while ri < root.children.len() {
+            match root.children[ri].clone() {
+                .Element(el) => {
+                    if el.name == "producer" && XmlElement.attr(el, "id") == .Some(mlt_id.clone()) {
+                        producer_idx = .Some(ri)
+                        break
+                    }
+                },
+                _ => (),
+            }
+            ri += 1
+        }
+        match producer_idx {
+            .Some(idx) => {
+                let producer = match root.children[idx].clone() {
+                    .Element(e) => e,
+                    _ => continue,
+                }
+                let duration = widevideo.core.Frame.new(125)
+                let have_duration = false
+                match XmlElement.property(producer.clone(), "length".clone()) {
+                    .Some(raw) => match sync_parse_i64_trim(raw) {
+                        .Some(n) => {
+                            duration = widevideo.core.Frame.new(n)
+                            have_duration = true
+                        },
+                        .None => (),
+                    },
+                    .None => (),
+                }
+                if !have_duration {
+                    match source.length {
+                        .Some(l) => {
+                            duration = l
+                            have_duration = true
+                        },
+                        .None => (),
+                    }
+                }
+                let xmldata = title_xmldata(
+                    title.clone(),
+                    project.profile.width,
+                    project.profile.height,
+                    duration.get(),
+                )
+                if XmlElement.property_owned(producer.clone(), "xmldata".clone()) != .Some(xmldata.clone()) {
+                    XmlElement.set_property(mut producer, "xmldata".clone(), xmldata.clone())
+                    report.sources_updated += 1
+                }
+                sync_root_put(mut root, idx, producer)
+            },
+            .None => {
+                report.warnings.push("title source ${source.id} has no producer $mlt_id to update")
+            },
+        }
+    }
+
+    // Library metadata changes on existing bin sources.
+    let bi3: u64 = 0
+    while bi3 < project.bin.len() {
+        let source = project.bin[bi3].clone()
+        bi3 += 1
+        let old_opt: Option<widevideo.core.Source> = .None
+        let pj: u64 = 0
+        while pj < previous.len() {
+            if previous[pj].id == source.id {
+                old_opt = .Some(previous[pj].clone())
+                break
+            }
+            pj += 1
+        }
+        let old = match old_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if widevideo.core.source_metadata(old.clone()) == widevideo.core.source_metadata(source.clone())
+            && old.extra.lookup_str(WIDEVIDEO_ADDED_PROPERTY.clone())
+                == source.extra.lookup_str(WIDEVIDEO_ADDED_PROPERTY.clone())
+        {
+            continue
+        }
+        let mlt_id_opt = old.extra.lookup_str(WIDEVIDEO_SOURCE_PROPERTY.clone())
+        let mlt_id = match mlt_id_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let producer_idx: Option<u64> = .None
+        let ri: u64 = 0
+        while ri < root.children.len() {
+            match root.children[ri].clone() {
+                .Element(el) => {
+                    if (el.name == "producer" || el.name == "chain")
+                        && XmlElement.attr(el, "id") == .Some(mlt_id.clone())
+                    {
+                        producer_idx = .Some(ri)
+                        break
+                    }
+                },
+                _ => (),
+            }
+            ri += 1
+        }
+        match producer_idx {
+            .Some(idx) => {
+                let producer = match root.children[idx].clone() {
+                    .Element(e) => e,
+                    _ => continue,
+                }
+                let changed = sync_apply_library_metadata_properties(mut producer, source.clone())
+                if changed {
+                    report.sources_updated += 1
+                }
+                sync_root_put(mut root, idx, producer)
+            },
+            .None => {
+                report.warnings.push("source ${source.id} has no producer $mlt_id to update metadata")
+            },
+        }
+    }
+
+    let used_kdenlive: Set<u64> = Set.new()
+    let ri2: u64 = 0
+    while ri2 < root.children.len() {
+        match root.children[ri2].clone() {
+            .Element(e) => {
+                if e.name == "producer" || e.name == "chain" {
+                    match XmlElement.property(e, "kdenlive:id".clone()) {
+                        .Some(v) => match sync_parse_u64_trim(v) {
+                            .Some(n) => {
+                                used_kdenlive.insert(n)
+                            },
+                            .None => (),
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            _ => (),
+        }
+        ri2 += 1
+    }
+
+    let bi4: u64 = 0
+    while bi4 < project.bin.len() {
+        let source = project.bin[bi4].clone()
+        bi4 += 1
+        let already: bool = false
+        let pj: u64 = 0
+        while pj < previous.len() {
+            if previous[pj].id == source.id {
+                already = true
+                break
+            }
+            pj += 1
+        }
+        if already {
+            continue
+        }
+        let is_title = widevideo.core.Source.is_title(source.clone())
+        if std.text.trim(source.resource.clone()).len() == 0 && !is_title {
+            report.warnings.push("source ${source.id} has no resource and was not written to the document")
+            continue
+        }
+        let pinned: Option<str> = match source.extra.lookup_str(WIDEVIDEO_SOURCE_PROPERTY.clone()) {
+            .Some(id) => {
+                if sync_el_has_any_id(root.clone(), id.clone()) {
+                    .Some(id)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+        let mlt_id = match pinned {
+            .Some(id) => id,
+            .None => {
+                let prefix = if std.text.starts_with(source.service.clone(), "avformat") {
+                    "chain"
+                } else {
+                    "producer"
+                }
+                let n = sync_max_suffix(root.clone(), prefix.clone()) + 1
+                loop {
+                    let candidate = "$prefix$n"
+                    if sync_root_index(root.clone(), "producer", candidate.clone()).is_none()
+                        && sync_root_index(root.clone(), "chain", candidate.clone()).is_none()
+                    {
+                        break candidate
+                    }
+                    n += 1
+                }
+            },
+        }
+        let is_avformat = std.text.starts_with(source.service.clone(), "avformat")
+        let el = XmlElement.new(if is_avformat { "chain" } else { "producer" })
+        XmlElement.set_attr(mut el, "id".clone(), mlt_id.clone())
+        let positive_length: Option<widevideo.core.Frame> = match source.length {
+            .Some(l) => {
+                if l > widevideo.core.FRAME_ZERO {
+                    .Some(l)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+        match positive_length {
+            .Some(length) => {
+                XmlElement.set_attr(mut el, "in".clone(), "00:00:00.000".clone())
+                XmlElement.set_attr(
+                    mut el,
+                    "out".clone(),
+                    widevideo.core.FrameRate.frame_to_mlt_clock(rate, widevideo.core.Frame.new(length.get() - 1)),
+                )
+                let len_raw = length.raw
+                let len_text = "$len_raw"
+                XmlElement.set_property(mut el, "length".clone(), len_text.clone())
+                XmlElement.set_property(mut el, "eof".clone(), "pause".clone())
+            },
+            .None => (),
+        }
+        XmlElement.set_property(mut el, "resource".clone(), source.resource.clone())
+        XmlElement.set_property(mut el, "mlt_service".clone(), source.service.clone())
+        if is_title {
+            match source.title.clone() {
+                .Some(title) => {
+                    let duration = match positive_length {
+                        .Some(l) => l,
+                        .None => widevideo.core.Frame.new(125),
+                    }
+                    let xmldata = title_xmldata(
+                        title.clone(),
+                        project.profile.width,
+                        project.profile.height,
+                        duration.get(),
+                    )
+                    XmlElement.set_property(mut el, "xmldata".clone(), xmldata.clone())
+                    XmlElement.set_property(mut el, "kdenlive:clip_type".clone(), "2".clone())
+                },
+                .None => (),
+            }
+        }
+        match source.caption.clone() {
+            .Some(caption) => {
+                XmlElement.set_property(mut el, "kdenlive:clipname".clone(), caption.clone())
+            },
+            .None => (),
+        }
+        let _meta_changed = sync_apply_library_metadata_properties(mut el, source.clone())
+        let numeric: u64 = 0
+        let parsed_id: Option<u64> = .None
+        if std.text.starts_with(source.id.clone(), "s") {
+            parsed_id = sync_parse_u64_strict(source.id[1..].clone())
+        }
+        let have_numeric = false
+        match parsed_id {
+            .Some(n) => {
+                if n > 0 && !used_kdenlive.contains(n) {
+                    numeric = n
+                    have_numeric = true
+                }
+            },
+            .None => (),
+        }
+        if !have_numeric {
+            let max_used: u64 = 0
+            let items = used_kdenlive.items()
+            let ui: u64 = 0
+            while ui < items.len() {
+                if items[ui] > max_used {
+                    max_used = items[ui]
+                }
+                ui += 1
+            }
+            let n = if max_used == 0 { 2 } else { max_used + 1 }
+            loop {
+                if !used_kdenlive.contains(n) {
+                    numeric = n
+                    break
+                }
+                n += 1
+            }
+        }
+        used_kdenlive.insert(numeric)
+        let numeric_text = "$numeric"
+        XmlElement.set_property(mut el, "kdenlive:id".clone(), numeric_text.clone())
+        XmlElement.set_property(mut el, WIDEVIDEO_ID_PROPERTY.clone(), source.id.clone())
+        sync_insert_media_node(mut root, el.clone())
+
+        match sync_main_bin_index(root.clone()) {
+            .Some(bin_idx) => {
+                let bin = match root.children[bin_idx].clone() {
+                    .Element(e) => e,
+                    _ => XmlElement.new("playlist"),
+                }
+                let entry = XmlElement.new("entry")
+                XmlElement.set_attr(mut entry, "producer".clone(), mlt_id.clone())
+                XmlElement.set_attr(mut entry, "in".clone(), "00:00:00.000".clone())
+                match positive_length {
+                    .Some(length) => {
+                        XmlElement.set_attr(
+                            mut entry,
+                            "out".clone(),
+                            widevideo.core.FrameRate.frame_to_mlt_clock(
+                                rate,
+                                widevideo.core.Frame.new(length.get() - 1),
+                            ),
+                        )
+                    },
+                    .None => (),
+                }
+                XmlElement.push_element(mut bin, entry.clone())
+                sync_root_put(mut root, bin_idx, bin)
+            },
+            .None => {
+                report.warnings.push("document has no main_bin playlist; new source ${source.id} was written without a bin entry")
+            },
+        }
+        source_producer.put(source.id.clone(), mlt_id)
+        report.sources_added += 1
+    }
+    .Ok(())
+}
+
+fn sync_parse_timewarp_speed(value: str) -> Option<f64> {
+    match sync_parse_f64_trim(value.clone()) {
+        .Some(v) => {
+            if std.f64.is_finite(v) && v >= 0.01 && v <= 20.0 {
+                .Some(v)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+fn sync_timewarp_producers(
+    mut root: XmlElement,
+    project: widevideo.core.Project,
+    rate: widevideo.core.FrameRate,
+    source_producer: Map<str, str>,
+    mut report: SyncReport,
+) -> Result<Map<str, str>, ProjectError> {
+    let desired: Vec<(str, str, f64)> = Vec.new()
+    let ti: u64 = 0
+    while ti < project.sequence.tracks.len() {
+        let track = project.sequence.tracks[ti].clone()
+        ti += 1
+        let ci: u64 = 0
+        while ci < track.clips.len() {
+            let clip = track.clips[ci].clone()
+            ci += 1
+            if std.f64.abs(clip.speed - 1.0) < 1e-9 {
+                continue
+            }
+            let source_id = match clip.source_id.clone() {
+                .Some(v) => v,
+                .None => continue,
+            }
+            let source_opt: Option<widevideo.core.Source> = .None
+            let bi: u64 = 0
+            while bi < project.bin.len() {
+                if project.bin[bi].id == source_id {
+                    source_opt = .Some(project.bin[bi].clone())
+                    break
+                }
+                bi += 1
+            }
+            let source = match source_opt {
+                .Some(v) => v,
+                .None => continue,
+            }
+            if !source_producer.contains_str(source_id.clone())
+                || widevideo.core.Source.is_title(source.clone())
+                || std.text.trim(source.resource.clone()).len() == 0
+            {
+                report.warnings.push("clip ${clip.id} runs at speed ${sync_f64_text(clip.speed)} but source $source_id cannot be wrapped in a timewarp producer")
+                continue
+            }
+            desired.push((clip.id.clone(), source_id.clone(), clip.speed))
+        }
+    }
+
+    let owned: Map<str, str> = Map.new()
+    let ri: u64 = 0
+    while ri < root.children.len() {
+        match root.children[ri].clone() {
+            .Element(el) => {
+                if el.name == "producer" || el.name == "chain" {
+                    let is_tw = false
+                    match XmlElement.property(el.clone(), "mlt_service".clone()) {
+                        .Some(s) => {
+                            if std.text.trim(s) == "timewarp" {
+                                is_tw = true
+                            }
+                        },
+                        .None => (),
+                    }
+                    if is_tw {
+                        match (
+                            XmlElement.property(el.clone(), WIDEVIDEO_TIMEWARP_PROPERTY.clone()),
+                            XmlElement.attr(el.clone(), "id".clone()),
+                        ) {
+                            (.Some(clip_id), .Some(mlt_id)) => {
+                                owned.put(clip_id, mlt_id)
+                            },
+                            _ => (),
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+        ri += 1
+    }
+    let wanted_clips: Set<str> = Set.new()
+    let di: u64 = 0
+    while di < desired.len() {
+        wanted_clips.insert(desired[di].0.clone())
+        di += 1
+    }
+    let obsolete: Set<str> = Set.new()
+    let owned_entries = owned.entries()
+    let oi: u64 = 0
+    while oi < owned_entries.len() {
+        if !wanted_clips.contains_str(owned_entries[oi].0.clone()) {
+            obsolete.insert(owned_entries[oi].1.clone())
+        }
+        oi += 1
+    }
+    let owned = owned
+    if obsolete.len() > 0 {
+        let kept: Vec<XmlNode> = Vec.new()
+        let rk: u64 = 0
+        while rk < root.children.len() {
+            let node = root.children[rk].clone()
+            let drop = false
+            match node.clone() {
+                .Element(el) => {
+                    if el.name != "tractor" {
+                        let id = match XmlElement.attr(el, "id") {
+                            .Some(v) => v,
+                            .None => "",
+                        }
+                        if obsolete.contains_str(id) {
+                            drop = true
+                        }
+                    }
+                },
+                _ => (),
+            }
+            if !drop {
+                kept.push(node.clone())
+            }
+            rk += 1
+        }
+        root.children = kept
+        let new_owned: Map<str, str> = Map.new()
+        let oe = owned.entries()
+        let oj: u64 = 0
+        while oj < oe.len() {
+            if !obsolete.contains_str(oe[oj].1.clone()) {
+                new_owned.put(oe[oj].0.clone(), oe[oj].1.clone())
+            }
+            oj += 1
+        }
+        owned = new_owned
+    }
+
+    let claimed: Set<str> = Set.new()
+    let ovals = owned.values()
+    let vi: u64 = 0
+    while vi < ovals.len() {
+        claimed.insert(ovals[vi].clone())
+        vi += 1
+    }
+    let result: Map<str, str> = Map.new()
+    let d2: u64 = 0
+    while d2 < desired.len() {
+        let clip_id = desired[d2].0.clone()
+        let source_id = desired[d2].1.clone()
+        let speed = desired[d2].2
+        d2 += 1
+        let source_opt: Option<widevideo.core.Source> = .None
+        let bi: u64 = 0
+        while bi < project.bin.len() {
+            if project.bin[bi].id == source_id {
+                source_opt = .Some(project.bin[bi].clone())
+                break
+            }
+            bi += 1
+        }
+        let source = match source_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let source_mlt = match source_producer.lookup_str(source_id.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let kdenlive_id: Option<str> = .None
+        match sync_root_child_by_id(root.clone(), source_mlt.clone()) {
+            .Some(el) => {
+                kdenlive_id = XmlElement.property(el, "kdenlive:id".clone())
+            },
+            .None => (),
+        }
+        let length_val: Option<widevideo.core.Frame> = match source.length {
+            .Some(l) => {
+                if l > widevideo.core.FRAME_ZERO {
+                    let scaled = std.f64.round(l.get().to_f64() / speed)
+                    let frames = if scaled < 1.0 { 1 } else { scaled.to_i64() }
+                    .Some(widevideo.core.Frame.new(frames))
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+        let resource = source.resource.clone()
+        let speed_text = sync_f64_text(speed)
+        let composed = "$speed_text:$resource"
+
+        let target_id: Option<str> = owned.lookup_str(clip_id.clone())
+        if target_id.is_none() {
+            let fallback: Option<str> = .None
+            let rj: u64 = 0
+            while rj < root.children.len() {
+                let is_tw = false
+                let has_tag = false
+                let el_opt: Option<XmlElement> = .None
+                match root.children[rj].clone() {
+                    .Element(el) => {
+                        if el.name == "producer" || el.name == "chain" {
+                            match XmlElement.property(el.clone(), "mlt_service".clone()) {
+                                .Some(s) => {
+                                    if std.text.trim(s) == "timewarp" {
+                                        is_tw = true
+                                    }
+                                },
+                                .None => (),
+                            }
+                            if XmlElement.property(el.clone(), WIDEVIDEO_TIMEWARP_PROPERTY.clone()).is_some() {
+                                has_tag = true
+                            }
+                            el_opt = .Some(el)
+                        }
+                    },
+                    _ => (),
+                }
+                rj += 1
+                if !is_tw || has_tag {
+                    continue
+                }
+                let el = match el_opt {
+                    .Some(v) => v,
+                    .None => continue,
+                }
+                let mlt_id = match XmlElement.attr(el.clone(), "id".clone()) {
+                    .Some(v) => v,
+                    .None => continue,
+                }
+                if claimed.contains_str(mlt_id.clone()) {
+                    continue
+                }
+                let same_speed = false
+                match XmlElement.property(el.clone(), "warp_speed".clone()) {
+                    .Some(raw_speed) => match sync_parse_timewarp_speed(raw_speed) {
+                        .Some(s) => {
+                            if std.f64.abs(s - speed) < 1e-9 {
+                                same_speed = true
+                            }
+                        },
+                        .None => (),
+                    },
+                    .None => (),
+                }
+                if !same_speed {
+                    continue
+                }
+                if XmlElement.property(el.clone(), WIDEVIDEO_TIMEWARP_SOURCE_PROPERTY.clone())
+                    == .Some(source_mlt.clone())
+                {
+                    target_id = .Some(mlt_id.clone())
+                    break
+                }
+                let same_resource = false
+                match XmlElement.property(el.clone(), "warp_resource".clone()) {
+                    .Some(r) => {
+                        if r == resource || std.text.eq_ignore_ascii_case(r.clone(), resource.clone()) {
+                            same_resource = true
+                        }
+                    },
+                    .None => (),
+                }
+                if same_resource && fallback.is_none() {
+                    fallback = .Some(mlt_id.clone())
+                }
+            }
+            if target_id.is_none() {
+                target_id = fallback
+            }
+        }
+
+        let mlt_id = ""
+        match target_id {
+            .Some(id) => {
+                let idx_opt = sync_root_child_index_by_id(root.clone(), id.clone())
+                let idx = match idx_opt {
+                    .Some(v) => v,
+                    .None => {
+                        return .Err(ProjectError.Bridge("timewarp producer $id disappeared during sync"))
+                    },
+                }
+                let el = match root.children[idx].clone() {
+                    .Element(e) => e,
+                    _ => {
+                        return .Err(ProjectError.Bridge("timewarp producer $id disappeared during sync"))
+                    },
+                }
+                if XmlElement.property(el.clone(), "resource".clone()) != .Some(composed.clone()) {
+                    XmlElement.set_property(mut el, "resource".clone(), composed.clone())
+                }
+                let mlt_ok = false
+                match XmlElement.property(el.clone(), "mlt_service".clone()) {
+                    .Some(s) => {
+                        if std.text.trim(s) == "timewarp" {
+                            mlt_ok = true
+                        }
+                    },
+                    .None => (),
+                }
+                if !mlt_ok {
+                    XmlElement.set_property(mut el, "mlt_service".clone(), "timewarp".clone())
+                }
+                if XmlElement.property(el.clone(), "warp_speed".clone()) != .Some(speed_text.clone()) {
+                    XmlElement.set_property(mut el, "warp_speed".clone(), speed_text.clone())
+                }
+                if XmlElement.property(el.clone(), "warp_resource".clone()) != .Some(resource.clone()) {
+                    XmlElement.set_property(mut el, "warp_resource".clone(), resource.clone())
+                }
+                if XmlElement.property(el.clone(), "warp_pitch".clone()).is_none() {
+                    XmlElement.set_property(mut el, "warp_pitch".clone(), "0".clone())
+                }
+                if XmlElement.property(el.clone(), "eof".clone()).is_none() {
+                    XmlElement.set_property(mut el, "eof".clone(), "pause".clone())
+                }
+                match length_val {
+                    .Some(len) => {
+                        let len_raw = len.get()
+                        let len_text = "$len_raw"
+                        if XmlElement.property(el.clone(), "length".clone()) != .Some(len_text.clone()) {
+                            XmlElement.set_property(mut el, "length".clone(), len_text.clone())
+                        }
+                        if XmlElement.attr(el.clone(), "in".clone()) != .Some("00:00:00.000".clone()) {
+                            XmlElement.set_attr(mut el, "in".clone(), "00:00:00.000".clone())
+                        }
+                        let out_clock = widevideo.core.FrameRate.frame_to_mlt_clock(
+                            rate,
+                            widevideo.core.Frame.new(len.get() - 1),
+                        )
+                        if XmlElement.attr(el.clone(), "out".clone()) != .Some(out_clock.clone()) {
+                            XmlElement.set_attr(mut el, "out".clone(), out_clock.clone())
+                        }
+                    },
+                    .None => (),
+                }
+                match kdenlive_id.clone() {
+                    .Some(kid) => {
+                        if XmlElement.property(el.clone(), "kdenlive:id".clone()) != .Some(kid.clone()) {
+                            XmlElement.set_property(mut el, "kdenlive:id".clone(), kid.clone())
+                        }
+                    },
+                    .None => (),
+                }
+                if XmlElement.property(el.clone(), WIDEVIDEO_TIMEWARP_PROPERTY.clone()) != .Some(clip_id.clone()) {
+                    XmlElement.set_property(mut el, WIDEVIDEO_TIMEWARP_PROPERTY.clone(), clip_id.clone())
+                }
+                if XmlElement.property(el.clone(), WIDEVIDEO_TIMEWARP_SOURCE_PROPERTY.clone())
+                    != .Some(source_mlt.clone())
+                {
+                    XmlElement.set_property(
+                        mut el,
+                        WIDEVIDEO_TIMEWARP_SOURCE_PROPERTY.clone(),
+                        source_mlt.clone(),
+                    )
+                }
+                sync_root_put(mut root, idx, el)
+                mlt_id = id.clone()
+            },
+            .None => {
+                let id = sync_allocate_media_id(root.clone(), "producer".clone())
+                let el = XmlElement.new("producer")
+                XmlElement.set_attr(mut el, "id".clone(), id.clone())
+                match length_val {
+                    .Some(len) => {
+                        XmlElement.set_attr(mut el, "in".clone(), "00:00:00.000".clone())
+                        XmlElement.set_attr(
+                            mut el,
+                            "out".clone(),
+                            widevideo.core.FrameRate.frame_to_mlt_clock(
+                                rate,
+                                widevideo.core.Frame.new(len.get() - 1),
+                            ),
+                        )
+                        let len_raw = len.get()
+                        let len_text = "$len_raw"
+                        XmlElement.set_property(mut el, "length".clone(), len_text.clone())
+                    },
+                    .None => (),
+                }
+                XmlElement.set_property(mut el, "eof".clone(), "pause".clone())
+                XmlElement.set_property(mut el, "resource".clone(), composed.clone())
+                XmlElement.set_property(mut el, "mlt_service".clone(), "timewarp".clone())
+                XmlElement.set_property(mut el, "warp_speed".clone(), speed_text.clone())
+                XmlElement.set_property(mut el, "warp_resource".clone(), resource.clone())
+                XmlElement.set_property(mut el, "warp_pitch".clone(), "0".clone())
+                match kdenlive_id.clone() {
+                    .Some(kid) => {
+                        XmlElement.set_property(mut el, "kdenlive:id".clone(), kid.clone())
+                    },
+                    .None => (),
+                }
+                XmlElement.set_property(mut el, WIDEVIDEO_TIMEWARP_PROPERTY.clone(), clip_id.clone())
+                XmlElement.set_property(
+                    mut el,
+                    WIDEVIDEO_TIMEWARP_SOURCE_PROPERTY.clone(),
+                    source_mlt.clone(),
+                )
+                sync_insert_media_node(mut root, el.clone())
+                mlt_id = id.clone()
+            },
+        }
+        claimed.insert(mlt_id.clone())
+        result.put(clip_id, mlt_id)
+    }
+    .Ok(result)
+}

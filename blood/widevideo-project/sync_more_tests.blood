@@ -1,0 +1,356 @@
+namespace widevideo.project
+
+// Additional sync tests ported from crates/widevideo-project/src/sync.rs.
+
+test "transitions_add_update_remove_and_follow_track_reorder" {
+    provide { std.sys.Host } {
+        let xml = std.sys.Fs.read_text("tests/corpus/kdenlive-dataset/av.kdenlive")?
+        let imported = import_kdenlive(xml.clone())?
+        let engine = widevideo.core.Engine.new(imported.project.clone()).value()?
+        let params: Map<str, widevideo.core.ParamValue> = Map.new()
+        params.put("kdenlive_id".clone(), widevideo.core.ParamValue.Text("luma".clone()))
+        params.put("alpha_over".clone(), widevideo.core.ParamValue.Number(1.0))
+        let dissolve = widevideo.core.Transition {
+            id: "dissolve".clone(),
+            service: "luma".clone(),
+            from_track: .Some("v1".clone()),
+            to_track: "v2".clone(),
+            params: params.clone(),
+            disabled: false,
+        }
+        let ops: Vec<widevideo.core.Operation> = Vec.new()
+        ops.push(widevideo.core.Operation.AddTransition(dissolve.clone()))
+        let _ = sync_expect_apply(mut engine, widevideo.core.Transaction.new("add dissolve".clone(), "test".clone(), ops))?
+        let res = sync_test_engine(xml.clone(), engine.clone())?
+        let out = res.0.clone()
+        let report = res.1.clone()
+        assert report.transitions_synced == 1
+        let re = import_kdenlive(out.clone())?.project.clone()
+        assert re.sequence.transitions.len() == 1
+        assert re.sequence.transitions[0].id == dissolve.id
+        assert re.sequence.transitions[0].service == dissolve.service
+        assert re.sequence.transitions[0].from_track == dissolve.from_track
+        assert re.sequence.transitions[0].to_track == dissolve.to_track
+        let doc = XmlDocument.parse(out.clone())?
+        let seq = st_find_root_child_by_id(doc.root.clone(), "tractor".clone(), "tractor4".clone()).get()?
+        let node = st_find_child_with_property(seq.clone(), "transition".clone(), "widevideo:id".clone(), "dissolve".clone()).get()?
+        assert XmlElement.property(node.clone(), "a_track".clone()) == .Some("3".clone())
+        assert XmlElement.property(node.clone(), "b_track".clone()) == .Some("4".clone())
+        assert XmlElement.property(node.clone(), "mlt_service".clone()) == .Some("luma".clone())
+        assert XmlElement.property(node.clone(), "alpha_over".clone()) == .Some("1".clone())
+        assert XmlElement.property(node.clone(), "disable".clone()) == .None
+        assert XmlElement.attr(node.clone(), "id".clone()).is_some()
+        assert st_count_transitions_with_property(seq.clone(), "internal_added".clone(), "237".clone()) == 4
+
+        let engine2 = widevideo.core.Engine.new(re.clone()).value()?
+        let res2 = sync_test_engine(out.clone(), engine2.clone())?
+        let out2 = res2.0.clone()
+        let report2 = res2.1.clone()
+        assert report2.transitions_synced == 1
+        assert out2 == out
+        assert engine2.project().sequence.transitions.len() == 1
+        assert engine2.project().sequence.transitions[0].id == dissolve.id
+
+        let disabled = widevideo.core.Transition {
+            id: dissolve.id.clone(),
+            service: dissolve.service.clone(),
+            from_track: dissolve.from_track,
+            to_track: dissolve.to_track.clone(),
+            params: dissolve.params.clone(),
+            disabled: true,
+        }
+        let ops2: Vec<widevideo.core.Operation> = Vec.new()
+        ops2.push(widevideo.core.Operation.RemoveTransition("dissolve".clone()))
+        ops2.push(widevideo.core.Operation.AddTransition(disabled.clone()))
+        let _ = sync_expect_apply(mut engine2, widevideo.core.Transaction.new("disable dissolve".clone(), "test".clone(), ops2))?
+        let res3 = sync_test_engine(out.clone(), engine2.clone())?
+        let out3 = res3.0.clone()
+        let re3 = import_kdenlive(out3.clone())?.project.clone()
+        assert re3.sequence.transitions[0].disabled
+        assert re3.sequence.transitions[0].id == "dissolve"
+
+        let ops3: Vec<widevideo.core.Operation> = Vec.new()
+        ops3.push(widevideo.core.Operation.ReorderTrack {
+            track_id: "v2".clone(),
+            to_index: 2,
+        })
+        let _ = sync_expect_apply(mut engine2, widevideo.core.Transaction.new("reorder v2".clone(), "test".clone(), ops3))?
+        let res4 = sync_test_engine(out3.clone(), engine2.clone())?
+        let out4 = res4.0.clone()
+        let re4 = import_kdenlive(out4.clone())?.project.clone()
+        assert re4.sequence.tracks[2].id == "v2"
+        let tr4 = re4.sequence.transitions[0].clone()
+        assert tr4.from_track == .Some("v1".clone())
+        assert tr4.to_track == "v2"
+        let doc4 = XmlDocument.parse(out4.clone())?
+        let seq4 = st_find_root_child_by_id(doc4.root.clone(), "tractor".clone(), "tractor4".clone()).get()?
+        let node4 = st_find_child_with_property(seq4.clone(), "transition".clone(), "widevideo:id".clone(), "dissolve".clone()).get()?
+        assert XmlElement.property(node4.clone(), "a_track".clone()) == .Some("4".clone())
+        assert XmlElement.property(node4.clone(), "b_track".clone()) == .Some("3".clone())
+
+        let ops4: Vec<widevideo.core.Operation> = Vec.new()
+        ops4.push(widevideo.core.Operation.RemoveTransition("dissolve".clone()))
+        let _ = sync_expect_apply(mut engine2, widevideo.core.Transaction.new("remove dissolve".clone(), "test".clone(), ops4))?
+        let res5 = sync_test_engine(out4.clone(), engine2)?
+        let out5 = res5.0.clone()
+        let report5 = res5.1.clone()
+        assert report5.transitions_synced == 0
+        let re5 = import_kdenlive(out5.clone())?.project.clone()
+        assert re5.sequence.transitions.len() == 0
+        assert std.text.contains(out5, "internal_added".clone())
+    }
+}
+
+test "track_mute_hide_lock_sync_and_reimport" {
+    provide { std.sys.Host } {
+        let xml = std.sys.Fs.read_text("tests/corpus/kdenlive-dataset/av.kdenlive")?
+        let imported = import_kdenlive(xml.clone())?
+        let engine = widevideo.core.Engine.new(imported.project.clone()).value()?
+        let ops: Vec<widevideo.core.Operation> = Vec.new()
+        ops.push(widevideo.core.Operation.SetTrackState {
+            track_id: "a1".clone(),
+            muted: .Some(true),
+            hidden: .None,
+            locked: .None,
+        })
+        ops.push(widevideo.core.Operation.SetTrackState {
+            track_id: "v1".clone(),
+            muted: .None,
+            hidden: .Some(true),
+            locked: .None,
+        })
+        ops.push(widevideo.core.Operation.SetTrackState {
+            track_id: "v2".clone(),
+            muted: .None,
+            hidden: .None,
+            locked: .Some(true),
+        })
+        let _ = sync_expect_apply(mut engine, widevideo.core.Transaction.new("track state".clone(), "test".clone(), ops))?
+        let res = sync_test_engine(xml.clone(), engine)?
+        let out = res.0.clone()
+        let re = import_kdenlive(out.clone())?.project.clone()
+        let a1 = re.sequence.track("a1".clone()).get()?
+        let a2 = re.sequence.track("a2".clone()).get()?
+        let v1 = re.sequence.track("v1".clone()).get()?
+        let v2 = re.sequence.track("v2".clone()).get()?
+        assert a1.muted && !a1.hidden && !a1.locked
+        assert !a2.muted && !a2.hidden && !a2.locked
+        assert v1.hidden && !v1.muted
+        assert !v2.hidden && v2.locked
+
+        let doc = XmlDocument.parse(out.clone())?
+        let tractor0 = st_find_root_child_by_id(doc.root.clone(), "tractor".clone(), "tractor0".clone()).get()?
+        let tractor1 = st_find_root_child_by_id(doc.root.clone(), "tractor".clone(), "tractor1".clone()).get()?
+        let tractor2 = st_find_root_child_by_id(doc.root.clone(), "tractor".clone(), "tractor2".clone()).get()?
+        let tractor3 = st_find_root_child_by_id(doc.root.clone(), "tractor".clone(), "tractor3".clone()).get()?
+        let playlist0 = st_find_root_child_by_id(doc.root.clone(), "playlist".clone(), "playlist0".clone()).get()?
+        let playlist1 = st_find_root_child_by_id(doc.root.clone(), "playlist".clone(), "playlist1".clone()).get()?
+        let playlist4 = st_find_root_child_by_id(doc.root.clone(), "playlist".clone(), "playlist4".clone()).get()?
+        let playlist5 = st_find_root_child_by_id(doc.root.clone(), "playlist".clone(), "playlist5".clone()).get()?
+        let playlist6 = st_find_root_child_by_id(doc.root.clone(), "playlist".clone(), "playlist6".clone()).get()?
+        assert XmlElement.property(tractor0.clone(), "hide".clone()) == .Some("3".clone())
+        assert XmlElement.property(playlist0.clone(), "hide".clone()) == .Some("3".clone())
+        assert XmlElement.property(playlist1.clone(), "hide".clone()) == .Some("3".clone())
+        assert XmlElement.property(tractor1.clone(), "hide".clone()) == .None
+        assert XmlElement.property(tractor2.clone(), "hide".clone()) == .Some("3".clone())
+        assert XmlElement.property(playlist4.clone(), "hide".clone()) == .Some("3".clone())
+        assert XmlElement.property(playlist5.clone(), "hide".clone()) == .Some("3".clone())
+        assert XmlElement.property(tractor3.clone(), "kdenlive:locked_track".clone()) == .Some("1".clone())
+        assert XmlElement.property(playlist6.clone(), "kdenlive:locked_track".clone()) == .None
+
+        let engine2 = widevideo.core.Engine.new(re.clone()).value()?
+        let res2 = sync_test_engine(out.clone(), engine2)?
+        let out2 = res2.0.clone()
+        assert canonicalize(out.clone())? == canonicalize(out2.clone())?
+
+        let engine3 = widevideo.core.Engine.new(re.clone()).value()?
+        let ops3: Vec<widevideo.core.Operation> = Vec.new()
+        ops3.push(widevideo.core.Operation.SetTrackState {
+            track_id: "a1".clone(),
+            muted: .Some(false),
+            hidden: .None,
+            locked: .None,
+        })
+        ops3.push(widevideo.core.Operation.SetTrackState {
+            track_id: "v1".clone(),
+            muted: .None,
+            hidden: .Some(false),
+            locked: .None,
+        })
+        ops3.push(widevideo.core.Operation.SetTrackState {
+            track_id: "v2".clone(),
+            muted: .None,
+            hidden: .Some(false),
+            locked: .Some(false),
+        })
+        let _ = sync_expect_apply(mut engine3, widevideo.core.Transaction.new("clear state".clone(), "test".clone(), ops3))?
+        let res3 = sync_test_engine(out.clone(), engine3)?
+        let out3 = res3.0.clone()
+        assert !std.text.contains(out3.clone(), "name=\"hide\"".clone())
+        assert !std.text.contains(out3.clone(), "kdenlive:locked_track".clone())
+        let re3 = import_kdenlive(out3)?.project.clone()
+        let ti: u64 = 0
+        while ti < re3.sequence.tracks.len() {
+            let t = re3.sequence.tracks[ti].clone()
+            ti += 1
+            assert !t.muted && !t.hidden && !t.locked
+        }
+    }
+}
+
+test "cross_track_clip_move_keeps_its_original_entry_and_kdenlive_id" {
+    provide { std.sys.Host } {
+        let xml = std.sys.Fs.read_text("tests/corpus/kdenlive-dataset/av.kdenlive")?
+        let imported = import_kdenlive(xml.clone())?
+        let engine = widevideo.core.Engine.new(imported.project.clone()).value()?
+        let moved = engine.project().sequence.track("a2".clone()).get()?.clips[0].clone()
+        let ops: Vec<widevideo.core.Operation> = Vec.new()
+        ops.push(widevideo.core.Operation.MoveClip {
+            from_track: "a2".clone(),
+            clip_id: moved.id.clone(),
+            to_track: "a1".clone(),
+            start: widevideo.core.Frame.new(10),
+        })
+        let _ = sync_expect_apply(mut engine, widevideo.core.Transaction.new("move a2 clip".clone(), "test".clone(), ops))?
+        let res = sync_test_engine(xml.clone(), engine)?
+        let out = res.0.clone()
+        let report = res.1.clone()
+        assert report.clips_added == 0
+        assert report.clips_removed == 1
+        assert report.clips_updated == 2
+
+        let doc = XmlDocument.parse(out.clone())?
+        let playlist0 = st_find_root_child_by_id(doc.root.clone(), "playlist".clone(), "playlist0".clone()).get()?
+        let playlist2 = st_find_root_child_by_id(doc.root.clone(), "playlist".clone(), "playlist2".clone()).get()?
+        let a1_entries = XmlElement.children_named(playlist0, "entry".clone())
+        assert a1_entries.len() == 1
+        assert XmlElement.property(a1_entries[0].clone(), "kdenlive:id".clone()) == .Some("2".clone())
+        assert XmlElement.children_named(playlist2, "entry".clone()).len() == 0
+
+        let playlists = XmlElement.children_named(doc.root.clone(), "playlist".clone())
+        let max_id: Option<i64> = .None
+        let pi: u64 = 0
+        while pi < playlists.len() {
+            let entries = XmlElement.children_named(playlists[pi].clone(), "entry".clone())
+            let ei: u64 = 0
+            while ei < entries.len() {
+                match XmlElement.property(entries[ei].clone(), "kdenlive:id".clone()) {
+                    .Some(v) => {
+                        let parsed: Option<i64> = try { .Some(std.num.parse_i64(v.clone())?) } catch { _ => .None }
+                        match parsed {
+                            .Some(n) => {
+                                match max_id {
+                                    .Some(cur) => {
+                                        if n > cur {
+                                            max_id = .Some(n)
+                                        }
+                                    },
+                                    .None => max_id = .Some(n),
+                                }
+                            },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+                ei += 1
+            }
+            pi += 1
+        }
+        assert max_id == .Some(2)
+
+        let re = import_kdenlive(out.clone())?.project.clone()
+        let a1 = re.sequence.track("a1".clone()).get()?
+        let found: bool = false
+        let ci: u64 = 0
+        while ci < a1.clips.len() {
+            let c = a1.clips[ci].clone()
+            ci += 1
+            if c.id == moved.id && c.start == widevideo.core.Frame.new(10) && c.duration == moved.duration {
+                found = true
+            }
+        }
+        assert found
+        let a2 = re.sequence.track("a2".clone()).get()?
+        assert a2.clips.len() == 0
+        let engine2 = widevideo.core.Engine.new(re.clone()).value()?
+        let res2 = sync_test_engine(out.clone(), engine2)?
+        let out2 = res2.0.clone()
+        assert out2 == out
+    }
+}
+
+test "clip_labels_roundtrip_through_entries" {
+    provide { std.sys.Host } {
+        let xml = std.sys.Fs.read_text("tests/corpus/kdenlive-dataset/av.kdenlive")?
+        let imported = import_kdenlive(xml.clone())?
+        let engine = widevideo.core.Engine.new(imported.project.clone()).value()?
+        let clip = engine.project().sequence.track("a2".clone()).get()?.clips[0].clone()
+        clip.id = "labelled-clip".clone()
+        clip.start = widevideo.core.Frame.new(10)
+        clip.label = .Some("My Shot".clone())
+        let ops: Vec<widevideo.core.Operation> = Vec.new()
+        ops.push(widevideo.core.Operation.AddClip {
+            track_id: "a1".clone(),
+            clip: clip.clone(),
+        })
+        let _ = sync_expect_apply(mut engine, widevideo.core.Transaction.new("add labelled clip".clone(), "test".clone(), ops))?
+        let res = sync_test_engine(xml.clone(), engine)?
+        let out = res.0.clone()
+        let doc = XmlDocument.parse(out.clone())?
+        let playlist0 = st_find_root_child_by_id(doc.root.clone(), "playlist".clone(), "playlist0".clone()).get()?
+        let entries = XmlElement.children_named(playlist0, "entry".clone())
+        let entry_opt: Option<XmlElement> = .None
+        let ei: u64 = 0
+        while ei < entries.len() {
+            if XmlElement.property(entries[ei].clone(), "widevideo:id".clone()) == .Some("labelled-clip".clone()) {
+                entry_opt = .Some(entries[ei].clone())
+                break
+            }
+            ei += 1
+        }
+        let entry = entry_opt.get()?
+        assert XmlElement.property(entry.clone(), "widevideo:label".clone()) == .Some("My Shot".clone())
+
+        let re = import_kdenlive(out.clone())?.project.clone()
+        let restored = re.sequence.track("a1".clone()).get()?.clips[0].clone()
+        assert restored.id == "labelled-clip"
+        assert restored.label == .Some("My Shot".clone())
+        let engine2 = widevideo.core.Engine.new(re.clone()).value()?
+        let res2 = sync_test_engine(out.clone(), engine2)?
+        let out2 = res2.0.clone()
+        assert out2 == out
+
+        let cleared = clip.clone()
+        cleared.label = .None
+        let engine3 = widevideo.core.Engine.new(re.clone()).value()?
+        let ops3: Vec<widevideo.core.Operation> = Vec.new()
+        ops3.push(widevideo.core.Operation.RemoveClip {
+            track_id: "a1".clone(),
+            clip_id: "labelled-clip".clone(),
+        })
+        ops3.push(widevideo.core.Operation.AddClip {
+            track_id: "a1".clone(),
+            clip: cleared.clone(),
+        })
+        let _ = sync_expect_apply(mut engine3, widevideo.core.Transaction.new("clear label".clone(), "test".clone(), ops3))?
+        let res3 = sync_test_engine(out.clone(), engine3)?
+        let out3 = res3.0.clone()
+        let doc3 = XmlDocument.parse(out3.clone())?
+        let playlist0b = st_find_root_child_by_id(doc3.root.clone(), "playlist".clone(), "playlist0".clone()).get()?
+        let entries3 = XmlElement.children_named(playlist0b, "entry".clone())
+        let entry3_opt: Option<XmlElement> = .None
+        let ei3: u64 = 0
+        while ei3 < entries3.len() {
+            if XmlElement.property(entries3[ei3].clone(), "widevideo:id".clone()) == .Some("labelled-clip".clone()) {
+                entry3_opt = .Some(entries3[ei3].clone())
+                break
+            }
+            ei3 += 1
+        }
+        let entry3 = entry3_opt.get()?
+        assert XmlElement.property(entry3.clone(), "widevideo:label".clone()) == .None
+        let re3 = import_kdenlive(out3)?.project.clone()
+        assert re3.sequence.track("a1".clone()).get()?.clips[0].label == .None
+    }
+}

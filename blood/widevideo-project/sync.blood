@@ -1,0 +1,71 @@
+namespace widevideo.project
+
+// Sync the typed model back into a `.kdenlive` XML document. Port of
+// crates/widevideo-project/src/sync.rs.
+
+@derive(Eq)
+pub struct SyncReport {
+    pub tracks_added: u64 = 0
+    pub tracks_removed: u64 = 0
+    pub tracks_updated: u64 = 0
+    pub clips_added: u64 = 0
+    pub clips_updated: u64 = 0
+    pub clips_removed: u64 = 0
+    pub duration_frames: i64 = 0
+    pub markers_synced: u64 = 0
+    pub transitions_synced: u64 = 0
+    pub effects_synced: u64 = 0
+    pub sources_added: u64 = 0
+    pub sources_updated: u64 = 0
+    pub sources_removed: u64 = 0
+    pub warnings: Vec<str> = Vec.new()
+}
+
+pub fn SyncReport.default() -> SyncReport {
+    SyncReport {
+        tracks_added: 0,
+        tracks_removed: 0,
+        tracks_updated: 0,
+        clips_added: 0,
+        clips_updated: 0,
+        clips_removed: 0,
+        duration_frames: 0,
+        markers_synced: 0,
+        transitions_synced: 0,
+        effects_synced: 0,
+        sources_added: 0,
+        sources_updated: 0,
+        sources_removed: 0,
+        warnings: Vec.new(),
+    }
+}
+
+struct SyncCursors {
+    next_tractor: u64 = 0
+    next_playlist: u64 = 0
+    next_kdenlive_id: i64 = 0
+    next_filter: u64 = 0
+    next_transition: u64 = 0
+}
+
+fn SyncCursors.default() -> SyncCursors {
+    SyncCursors {
+        next_tractor: 0,
+        next_playlist: 0,
+        next_kdenlive_id: 0,
+        next_filter: 0,
+        next_transition: 0,
+    }
+}
+
+const GUIDE_CATEGORIES_PROPERTY: str = "kdenlive:docproperties.guidesCategories"
+const GUIDES_PROPERTY: str = "kdenlive:sequenceproperties.guides"
+
+const MANAGED_TRANSITION_PROPERTIES: [str; 6] = [
+    "a_track",
+    "b_track",
+    "mlt_service",
+    "disable",
+    "internal_added",
+    WIDEVIDEO_ID_PROPERTY,
+]

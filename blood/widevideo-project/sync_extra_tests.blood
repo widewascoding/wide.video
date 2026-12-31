@@ -1,0 +1,732 @@
+namespace widevideo.project
+
+// Additional sync tests ported from crates/widevideo-project/src/sync.rs.
+
+fn stx_count_filters(el: XmlElement) -> u64 {
+    let n: u64 = if el.name == "filter" { 1 } else { 0 }
+    let children = XmlElement.child_elements(el)
+    let i: u64 = 0
+    while i < children.len() {
+        n += stx_count_filters(children[i].clone())
+        i += 1
+    }
+    n
+}
+
+fn stx_title_only_project(xmldata: str) -> str {
+    let temp = std.text.replace(xmldata.clone(), "&".clone(), "&amp;".clone())
+    let temp = std.text.replace(temp, "<".clone(), "&lt;".clone())
+    let escaped = std.text.replace(temp, ">".clone(), "&gt;".clone())
+    let template = r#"<?xml version="1.0" encoding="utf-8"?>
+<mlt LC_NUMERIC="C" version="7.43.0" title="title-test" producer="main_bin">
+ <profile frame_rate_num="25" frame_rate_den="1" width="640" height="360" progressive="1" sample_aspect_num="1" sample_aspect_den="1" display_aspect_num="16" display_aspect_den="9" colorspace="709" description="640x360 25 fps"/>
+ <producer id="producer0" in="00:00:00.000" out="00:00:01.960">
+  <property name="length">50</property><property name="eof">pause</property><property name="resource"/><property name="mlt_service">kdenlivetitle</property><property name="xmldata">__XMLDATA__</property><property name="kdenlive:clipname">Rich title</property><property name="kdenlive:id">2</property><property name="kdenlive:clip_type">2</property>
+ </producer>
+ <playlist id="main_bin"><property name="xml_retain">1</property></playlist>
+ <playlist id="playlist0"><entry producer="producer0" in="00:00:00.000" out="00:00:01.960"/></playlist>
+ <tractor id="tractor0" in="00:00:00.000" out="00:00:01.960">
+  <property name="kdenlive:projectTractor">1</property><property name="kdenlive:sequenceproperties.tracksCount">1</property>
+  <track producer="playlist0"/>
+ </tractor>
+</mlt>
+"#
+    std.text.replace(template, "__XMLDATA__".clone(), escaped)
+}
+
+fn stx_metadata_target(root: XmlElement, bin: Vec<widevideo.core.Source>) -> Option<widevideo.core.Source> {
+    let i: u64 = 0
+    while i < bin.len() {
+        let source = bin[i].clone()
+        match source.extra.lookup_str(WIDEVIDEO_SOURCE_PROPERTY.clone()) {
+            .Some(mlt_id) => {
+                if sync_root_get(root.clone(), "producer".clone(), mlt_id.clone()).is_some()
+                    || sync_root_get(root.clone(), "chain".clone(), mlt_id.clone()).is_some() {
+                    return .Some(source.clone())
+                }
+            },
+            .None => (),
+        }
+        i += 1
+    }
+    .None
+}
+
+fn stx_metadata_node(root: XmlElement, mlt_id: str) -> Option<XmlElement> {
+    match sync_root_get(root.clone(), "producer".clone(), mlt_id.clone()) {
+        .Some(el) => .Some(el),
+        .None => sync_root_get(root, "chain".clone(), mlt_id),
+    }
+}
+
+fn stx_warning_with(warnings: Vec<str>, a: str, b: str) -> Option<str> {
+    let i: u64 = 0
+    while i < warnings.len() {
+        let w = warnings[i].clone()
+        if std.text.contains(w.clone(), a.clone()) && std.text.contains(w, b.clone()) {
+            return .Some(warnings[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+fn stx_main_bin_entry_count(root: XmlElement) -> u64 {
+    match sync_main_bin_get(root) {
+        .Some(bin) => XmlElement.children_named(bin, "entry".clone()).len(),
+        .None => 0,
+    }
+}
+
+test "syncs_effect_updates_additions_and_removals" {
+    provide { std.sys.Host } {
+        let xml = std.sys.Fs.read_text("tests/corpus/kdenlive-dataset/test-keyframes.kdenlive")?
+        let imported = import_kdenlive(xml.clone())?
+        assert imported.report.effects == 2
+        let engine = widevideo.core.Engine.new(imported.project.clone()).value()?
+        let res0 = sync_test_engine(xml.clone(), engine.clone())?
+        let out0 = res0.0.clone()
+        let report0 = res0.1.clone()
+        assert report0.effects_synced == 2
+        assert canonicalize(xml.clone())? == canonicalize(out0.clone())?
+
+        let clip_id = engine.project().sequence.track("v1".clone()).get()?.clips[0].id.clone()
+        let clip_fx = engine.project().sequence.track("v1".clone()).get()?.clips[0].effects[0].clone()
+        let clip_kfs: Vec<widevideo.core.Keyframe> = Vec.new()
+        clip_kfs.push(widevideo.core.Keyframe {
+            frame: widevideo.core.Frame.new(0),
+            value: 1.0,
+            interpolation: widevideo.core.Interpolation.Linear,
+        })
+        clip_kfs.push(widevideo.core.Keyframe {
+            frame: widevideo.core.Frame.new(2),
+            value: 3.0,
+            interpolation: widevideo.core.Interpolation.Linear,
+        })
+        clip_fx.keyframes = clip_kfs.clone()
+        clip_fx.params.put("opacity".clone(), widevideo.core.ParamValue.Number(0.5))
+        clip_fx.disabled = true
+        clip_fx.in_range = .Some(widevideo.core.TimeRange.new(widevideo.core.Frame.new(1), widevideo.core.Frame.new(5)))
+        let vignette_params: Map<str, widevideo.core.ParamValue> = Map.new()
+        vignette_params.put("start".clone(), widevideo.core.ParamValue.Number(1.0))
+        let vignette_kfs: Vec<widevideo.core.Keyframe> = Vec.new()
+        vignette_kfs.push(widevideo.core.Keyframe {
+            frame: widevideo.core.Frame.new(0),
+            value: 1.0,
+            interpolation: widevideo.core.Interpolation.Linear,
+        })
+        vignette_kfs.push(widevideo.core.Keyframe {
+            frame: widevideo.core.Frame.new(8),
+            value: 0.5,
+            interpolation: widevideo.core.Interpolation.Smooth,
+        })
+        let vignette = widevideo.core.Effect {
+            id: "vignette".clone(),
+            service: "brightness".clone(),
+            params: vignette_params.clone(),
+            keyframe_param: .Some("level".clone()),
+            keyframes: vignette_kfs.clone(),
+            disabled: false,
+            in_range: .Some(widevideo.core.TimeRange.new(widevideo.core.Frame.new(2), widevideo.core.Frame.new(10))),
+        }
+        let ops: Vec<widevideo.core.Operation> = Vec.new()
+        ops.push(widevideo.core.Operation.UpdateEffect {
+            track_id: "v1".clone(),
+            clip_id: .Some(clip_id.clone()),
+            effect: clip_fx.clone(),
+        })
+        ops.push(widevideo.core.Operation.AddEffect {
+            track_id: "v1".clone(),
+            clip_id: .None,
+            effect: vignette.clone(),
+        })
+        let _ = sync_expect_apply(mut engine, widevideo.core.Transaction.new("shape effects".clone(), "test".clone(), ops))?
+        let res = sync_test_engine(xml.clone(), engine.clone())?
+        let out = res.0.clone()
+        let report = res.1.clone()
+        assert report.effects_synced == 3
+        let doc = XmlDocument.parse(out.clone())?
+
+        let playlist4 = st_find_root_child_by_id(doc.root.clone(), "playlist".clone(), "playlist4".clone()).get()?
+        let entry = XmlElement.children_named(playlist4.clone(), "entry".clone())[0].clone()
+        let entry_filters = XmlElement.children_named(entry.clone(), "filter".clone())
+        let fx6_opt: Option<XmlElement> = .None
+        let fi: u64 = 0
+        while fi < entry_filters.len() {
+            if XmlElement.attr(entry_filters[fi].clone(), "id".clone()) == .Some("filter6".clone()) {
+                fx6_opt = .Some(entry_filters[fi].clone())
+                break
+            }
+            fi += 1
+        }
+        let fx6 = fx6_opt.get()?
+        assert XmlElement.property(fx6.clone(), "disable".clone()) == .Some("1".clone())
+        assert XmlElement.property(fx6.clone(), "level".clone()) == .Some("00:00:00.000=1;00:00:00.080=3".clone())
+        assert XmlElement.property(fx6.clone(), "opacity".clone()) == .Some("0.5".clone())
+        assert XmlElement.property(fx6.clone(), "start".clone()) == .Some("1".clone())
+        assert XmlElement.property(fx6.clone(), "kdenlive_id".clone()) == .Some("brightness".clone())
+        assert XmlElement.property(fx6.clone(), "kdenlive:collapsed".clone()) == .Some("0".clone())
+        assert XmlElement.attr(fx6.clone(), "in".clone()) == .Some("00:00:00.040".clone())
+        assert XmlElement.attr(fx6.clone(), "out".clone()) == .Some("00:00:00.200".clone())
+
+        let tractor2 = st_find_root_child_by_id(doc.root.clone(), "tractor".clone(), "tractor2".clone()).get()?
+        let t2_filters = XmlElement.children_named(tractor2.clone(), "filter".clone())
+        let ids: Vec<str> = Vec.new()
+        let ti: u64 = 0
+        while ti < t2_filters.len() {
+            ids.push(XmlElement.attr(t2_filters[ti].clone(), "id".clone()).get()?)
+            ti += 1
+        }
+        assert ids.len() == 2
+        assert ids[0] == "filter7"
+        assert ids[1] == "filter10"
+        let new_fx = st_find_child_with_property(tractor2.clone(), "filter".clone(), WIDEVIDEO_ID_PROPERTY.clone(), "vignette".clone()).get()?
+        assert XmlElement.property(new_fx.clone(), "widevideo:id".clone()) == .Some("vignette".clone())
+        assert XmlElement.property(new_fx.clone(), "kdenlive_id".clone()) == .Some("brightness".clone())
+        assert XmlElement.property(new_fx.clone(), "mlt_service".clone()) == .Some("brightness".clone())
+        assert XmlElement.property(new_fx.clone(), "start".clone()) == .Some("1".clone())
+        assert XmlElement.property(new_fx.clone(), "level".clone()) == .Some("00:00:00.000=1;00:00:00.320~=0.5".clone())
+        assert XmlElement.attr(new_fx.clone(), "in".clone()) == .Some("00:00:00.080".clone())
+        assert XmlElement.attr(new_fx.clone(), "out".clone()) == .Some("00:00:00.440".clone())
+        assert XmlElement.property(new_fx.clone(), "disable".clone()) == .None
+
+        let re = import_kdenlive(out.clone())?
+        let v1_re = re.project.sequence.track("v1".clone()).get()?
+        let v1_model = engine.project().sequence.track("v1".clone()).get()?
+        assert v1_re.effects == v1_model.effects
+        assert v1_re.clips[0].effects == v1_model.clips[0].effects
+        assert v1_re.effects[1].id == "vignette"
+        assert v1_re.effects[1].keyframes[1].interpolation == widevideo.core.Interpolation.Smooth
+
+        let engine2 = widevideo.core.Engine.new(re.project.clone()).value()?
+        let res2 = sync_test_engine(out.clone(), engine2.clone())?
+        let out2 = res2.0.clone()
+        let report2 = res2.1.clone()
+        assert out2 == out
+        assert report2.effects_synced == 3
+
+        let filters_before = stx_count_filters(doc.root.clone())
+        let ops2: Vec<widevideo.core.Operation> = Vec.new()
+        ops2.push(widevideo.core.Operation.RemoveEffect {
+            track_id: "v1".clone(),
+            clip_id: .Some(clip_id.clone()),
+            effect_id: "filter6".clone(),
+        })
+        let _ = sync_expect_apply(mut engine2, widevideo.core.Transaction.new("remove clip effect".clone(), "test".clone(), ops2))?
+        let res3 = sync_test_engine(out.clone(), engine2.clone())?
+        let out3 = res3.0.clone()
+        let report3 = res3.1.clone()
+        assert report3.effects_synced == 2
+        let doc3 = XmlDocument.parse(out3.clone())?
+        assert stx_count_filters(doc3.root.clone()) == filters_before - 1
+        let playlist4b = st_find_root_child_by_id(doc3.root.clone(), "playlist".clone(), "playlist4".clone()).get()?
+        let entry3 = XmlElement.children_named(playlist4b, "entry".clone())[0].clone()
+        assert XmlElement.children_named(entry3, "filter".clone()).len() == 0
+        let re3 = import_kdenlive(out3.clone())?.project.clone()
+        let v1_re3 = re3.sequence.track("v1".clone()).get()?
+        assert v1_re3.clips[0].effects.len() == 0
+        assert v1_re3.effects.len() == 2
+
+        let _ = widevideo.core.Engine.undo(mut engine2, "test".clone())?
+        let res4 = sync_test_engine(out3.clone(), engine2)?
+        let out4 = res4.0.clone()
+        let re4 = import_kdenlive(out4)?.project.clone()
+        let v1_re4 = re4.sequence.track("v1".clone()).get()?
+        assert v1_re4.clips[0].effects == v1_model.clips[0].effects
+        assert v1_re4.clips[0].effects[0].id == "filter6"
+    }
+}
+
+test "clearing_the_zone_removes_zone_properties_and_reimports_clean" {
+    provide { std.sys.Host } {
+        let xml = std.sys.Fs.read_text("tests/corpus/kdenlive-dataset/av.kdenlive")?
+        let imported = import_kdenlive(xml.clone())?
+        assert imported.project.zone.is_some()
+        let engine = widevideo.core.Engine.new(imported.project.clone()).value()?
+        let ops: Vec<widevideo.core.Operation> = Vec.new()
+        ops.push(widevideo.core.Operation.SetZone(.None))
+        let _ = sync_expect_apply(mut engine, widevideo.core.Transaction.new("cleared".clone(), "test".clone(), ops))?
+        let res = sync_test_engine(xml.clone(), engine)?
+        let out = res.0.clone()
+        assert !std.text.contains(out.clone(), "sequenceproperties.zonein".clone())
+        assert !std.text.contains(out.clone(), "sequenceproperties.zoneout".clone())
+        assert !std.text.contains(out.clone(), "docproperties.zonein".clone())
+        assert !std.text.contains(out.clone(), "docproperties.zoneout".clone())
+        let re = import_kdenlive(out.clone())?.project.clone()
+        assert re.zone.is_none()
+    }
+}
+
+test "imported_bin_sources_roundtrip_and_removed_ones_disappear" {
+    provide { std.sys.Host } {
+        let xml = std.sys.Fs.read_text("tests/corpus/kdenlive-dataset/av.kdenlive")?
+        let imported = import_kdenlive(xml.clone())?
+        assert imported.project.bin.len() == 3
+        let engine = widevideo.core.Engine.new(imported.project.clone()).value()?
+        let source = widevideo.core.Source {
+            id: "s40".clone(),
+            service: "avformat-novalidate".clone(),
+            resource: "media/clip.mp4".clone(),
+            length: .Some(widevideo.core.Frame.new(250)),
+            caption: .Some("clip".clone()),
+            hash: .None,
+            extra: Map.new(),
+            title: .None,
+        }
+        let clip = widevideo.core.Clip {
+            id: "clip-import".clone(),
+            source_id: .Some("s40".clone()),
+            resource: .None,
+            start: widevideo.core.Frame.new(0),
+            duration: widevideo.core.Frame.new(100),
+            source_in: widevideo.core.Frame.new(0),
+            speed: 1.0,
+            effects: Vec.new(),
+            label: .None,
+            color: .None,
+        }
+        let ops: Vec<widevideo.core.Operation> = Vec.new()
+        ops.push(widevideo.core.Operation.AddSource(source.clone()))
+        ops.push(widevideo.core.Operation.AddClip {
+            track_id: "v2".clone(),
+            clip: clip.clone(),
+        })
+        let _ = sync_expect_apply(mut engine, widevideo.core.Transaction.new("import".clone(), "test".clone(), ops))?
+        let res = sync_test_engine(xml.clone(), engine)?
+        let out = res.0.clone()
+        let report = res.1.clone()
+        assert report.sources_added == 1
+        assert std.text.contains(out.clone(), "media/clip.mp4".clone())
+        let re = import_kdenlive(out.clone())?.project.clone()
+        let re_source = st_find_source(re.clone(), "s40".clone()).get()?
+        assert re_source.service == "avformat-novalidate"
+        assert re_source.resource == "media/clip.mp4"
+        assert re_source.length == .Some(widevideo.core.Frame.new(250))
+        assert re_source.caption == .Some("clip".clone())
+        let v2 = re.sequence.track("v2".clone()).get()?
+        let placed_opt: Option<widevideo.core.Clip> = .None
+        let ci: u64 = 0
+        while ci < v2.clips.len() {
+            if v2.clips[ci].id == "clip-import" {
+                placed_opt = .Some(v2.clips[ci].clone())
+                break
+            }
+            ci += 1
+        }
+        let placed = placed_opt.get()?
+        assert placed.source_id == .Some("s40".clone())
+
+        let engine2 = widevideo.core.Engine.new(re.clone()).value()?
+        let res2 = sync_test_engine(out.clone(), engine2.clone())?
+        let out2 = res2.0.clone()
+        let report2 = res2.1.clone()
+        assert report2.sources_added == 0
+        assert report2.sources_removed == 0
+        assert canonicalize(out.clone())? == canonicalize(out2.clone())?
+
+        let ops3: Vec<widevideo.core.Operation> = Vec.new()
+        ops3.push(widevideo.core.Operation.RemoveClip {
+            track_id: "v2".clone(),
+            clip_id: "clip-import".clone(),
+        })
+        ops3.push(widevideo.core.Operation.RemoveSource("s40".clone()))
+        let _ = sync_expect_apply(mut engine2, widevideo.core.Transaction.new("remove".clone(), "test".clone(), ops3))?
+        let res3 = sync_test_engine(out2.clone(), engine2)?
+        let out3 = res3.0.clone()
+        let report3 = res3.1.clone()
+        assert report3.sources_removed == 1
+        assert !std.text.contains(out3.clone(), "media/clip.mp4".clone())
+        let re3 = import_kdenlive(out3.clone())?.project.clone()
+        let bi: u64 = 0
+        while bi < re3.bin.len() {
+            assert re3.bin[bi].id != "s40"
+            bi += 1
+        }
+        assert re3.bin.len() == 3
+    }
+}
+
+test "native_title_clips_roundtrip_and_edits_rewrite_xmldata_in_place" {
+    provide { std.sys.Host } {
+        let xml = std.sys.Fs.read_text("tests/corpus/kdenlive-dataset/av.kdenlive")?
+        let imported = import_kdenlive(xml.clone())?
+        let engine = widevideo.core.Engine.new(imported.project.clone()).value()?
+        let title = widevideo.core.Title {
+            text: "Título <1> & Ω 世界",
+            font_size: 56,
+            color: "#ffdc28",
+        }
+        let source = widevideo.core.Source {
+            id: "title-1".clone(),
+            service: "kdenlivetitle".clone(),
+            resource: "".clone(),
+            length: .Some(widevideo.core.Frame.new(50)),
+            caption: .Some("Título <1> & Ω 世界".clone()),
+            hash: .None,
+            extra: Map.new(),
+            title: .Some(title.clone()),
+        }
+        let clip = widevideo.core.Clip {
+            id: "title-clip-1".clone(),
+            source_id: .Some("title-1".clone()),
+            resource: .None,
+            start: widevideo.core.Frame.new(0),
+            duration: widevideo.core.Frame.new(50),
+            source_in: widevideo.core.Frame.new(0),
+            speed: 1.0,
+            effects: Vec.new(),
+            label: .None,
+            color: .None,
+        }
+        let ops: Vec<widevideo.core.Operation> = Vec.new()
+        ops.push(widevideo.core.Operation.AddSource(source.clone()))
+        ops.push(widevideo.core.Operation.AddClip {
+            track_id: "v2".clone(),
+            clip: clip.clone(),
+        })
+        let _ = sync_expect_apply(mut engine, widevideo.core.Transaction.new("add title".clone(), "test".clone(), ops))?
+        let res = sync_test_engine(xml.clone(), engine)?
+        let out = res.0.clone()
+        let report = res.1.clone()
+        assert report.sources_added == 1
+        assert report.sources_updated == 0
+        assert std.text.contains(out.clone(), "<property name=\"mlt_service\">kdenlivetitle</property>".clone())
+        assert std.text.contains(out.clone(), "<property name=\"resource\"/>".clone())
+        assert std.text.contains(out.clone(), "<property name=\"kdenlive:clip_type\">2</property>".clone())
+        assert std.text.contains(out.clone(), "<property name=\"xmldata\">".clone())
+        assert std.text.contains(out.clone(), "font-pixel-size=\"56\"".clone())
+        assert std.text.contains(out.clone(), "font-color=\"255,220,40,255\"".clone())
+        let parsed_doc = XmlDocument.parse(out.clone())?
+        let root_children = XmlElement.child_elements(parsed_doc.root.clone())
+        let title_producer_opt: Option<str> = .None
+        let ri: u64 = 0
+        while ri < root_children.len() {
+            let el = root_children[ri].clone()
+            if el.name == "producer" && XmlElement.property(el.clone(), "mlt_service".clone()) == .Some("kdenlivetitle".clone()) {
+                title_producer_opt = XmlElement.attr(el, "id".clone())
+                break
+            }
+            ri += 1
+        }
+        let title_producer_id = title_producer_opt.get()?
+
+        let playlists = XmlElement.children_named(parsed_doc.root.clone(), "playlist".clone())
+        let main_bin_opt: Option<XmlElement> = .None
+        let pi: u64 = 0
+        while pi < playlists.len() {
+            if XmlElement.attr(playlists[pi].clone(), "id".clone()) == .Some("main_bin".clone()) {
+                main_bin_opt = .Some(playlists[pi].clone())
+                break
+            }
+            pi += 1
+        }
+        let main_bin = main_bin_opt.get()?
+        let mb_entries = XmlElement.children_named(main_bin, "entry".clone())
+        let has_title_entry = false
+        let mi: u64 = 0
+        while mi < mb_entries.len() {
+            if XmlElement.attr(mb_entries[mi].clone(), "producer".clone()) == .Some(title_producer_id.clone()) {
+                has_title_entry = true
+            }
+            mi += 1
+        }
+        assert has_title_entry
+
+        let imported_title = import_kdenlive(out.clone())?
+        let wi: u64 = 0
+        while wi < imported_title.report.warnings.len() {
+            let w = imported_title.report.warnings[wi].clone()
+            assert !std.text.contains(w.clone(), "title-1".clone())
+            assert !std.text.contains(w, "not a media source".clone())
+            wi += 1
+        }
+        let re_source = st_find_source(imported_title.project.clone(), "title-1".clone()).get()?
+        assert re_source.service == "kdenlivetitle"
+        assert re_source.resource == ""
+        assert re_source.length == .Some(widevideo.core.Frame.new(50))
+        assert re_source.is_title()
+        assert re_source.title == .Some(title.clone())
+        let v2 = imported_title.project.sequence.track("v2".clone()).get()?
+        let placed_opt: Option<widevideo.core.Clip> = .None
+        let ci: u64 = 0
+        while ci < v2.clips.len() {
+            if v2.clips[ci].id == "title-clip-1" {
+                placed_opt = .Some(v2.clips[ci].clone())
+                break
+            }
+            ci += 1
+        }
+        let placed = placed_opt.get()?
+        assert placed.source_id == .Some("title-1".clone())
+        assert re_source.extra.lookup_str(WIDEVIDEO_SOURCE_PROPERTY.clone()) == .Some(title_producer_id.clone())
+
+        let engine2 = widevideo.core.Engine.new(imported_title.project.clone()).value()?
+        let res2 = sync_test_engine(out.clone(), engine2)?
+        let out2 = res2.0.clone()
+        let report2 = res2.1.clone()
+        assert report2.sources_added == 0
+        assert report2.sources_updated == 0
+        assert canonicalize(out.clone())? == canonicalize(out2.clone())?
+
+        let engine3 = widevideo.core.Engine.new(imported_title.project.clone()).value()?
+        let updated = widevideo.core.Title {
+            text: "Nuevo título Ω",
+            font_size: 72,
+            color: "#00ff88",
+        }
+        let ops3: Vec<widevideo.core.Operation> = Vec.new()
+        ops3.push(widevideo.core.Operation.UpdateTitle {
+            source_id: "title-1".clone(),
+            title: updated.clone(),
+        })
+        let _ = sync_expect_apply(mut engine3, widevideo.core.Transaction.new("edit title".clone(), "test".clone(), ops3))?
+        let res3 = sync_test_engine(out2.clone(), engine3.clone())?
+        let out3 = res3.0.clone()
+        let report3 = res3.1.clone()
+        assert report3.sources_updated == 1
+        assert report3.sources_added == 0
+        assert std.text.contains(out3.clone(), "font-pixel-size=\"72\"".clone())
+        assert std.text.contains(out3.clone(), "font-color=\"0,255,136,255\"".clone())
+        assert std.text.contains(out3.clone(), "Nuevo título Ω".clone())
+        assert !std.text.contains(out3.clone(), "255,220,40".clone())
+        let re3 = import_kdenlive(out3.clone())?.project.clone()
+        let re3_source = st_find_source(re3.clone(), "title-1".clone()).get()?
+        assert re3_source.title == .Some(updated.clone())
+        assert re3_source.extra.lookup_str(WIDEVIDEO_SOURCE_PROPERTY.clone()) == .Some(title_producer_id.clone())
+
+        let _ = widevideo.core.Engine.undo(mut engine3, "test".clone())?
+        let res4 = sync_test_engine(out3.clone(), engine3)?
+        let out4 = res4.0.clone()
+        let report4 = res4.1.clone()
+        assert report4.sources_updated == 1
+        let re4 = import_kdenlive(out4)?.project.clone()
+        let re4_source = st_find_source(re4.clone(), "title-1".clone()).get()?
+        assert re4_source.title == .Some(title.clone())
+    }
+}
+
+test "imported_multi_item_and_styled_titles_stay_opaque_and_are_never_flattened" {
+    provide { std.sys.Host } {
+        let rich_doc = r#"<kdenlivetitle width="640" height="360" out="49" LC_NUMERIC="C">
+ <item z-index="0" type="QGraphicsRectItem">
+  <position x="10" y="10"><transform>1,0,0,0,1,0,0,0,1</transform></position>
+  <content rect="0,0,600,80" brushcolor="255,0,0,255" brushstyle="solidPattern" pencolor="0,0,0,255" penwidth="0"/>
+ </item>
+ <item z-index="1" type="QGraphicsTextItem">
+  <position x="100" y="120"><transform>1,0,0,0,1,0,0,0,1</transform></position>
+  <content font-color="255,220,40,255" font-outline-color="0,0,0,255" font-pixel-size="56" font-italic="1" font-underline="0" font-weight="75" font="Arial" font-outline="2">Rich title</content>
+ </item>
+ <item z-index="2" type="QGraphicsTextItem">
+  <position x="20" y="200"><transform>1,0,0,0,1,0,0,0,1</transform></position>
+  <content font-color="255,255,255,255" font-pixel-size="24" font="DejaVu Sans" font-weight="50" font-italic="0" font-underline="0" font-outline="0">Subtitle</content>
+ </item>
+ <startviewport rect="0,0,640,360"/>
+ <endviewport rect="0,0,640,360"/>
+ <background color="0,40,120,255"/>
+</kdenlivetitle>"#
+        let xml = stx_title_only_project(rich_doc.clone())
+        let imported = import_kdenlive(xml.clone())?
+        let warning = stx_warning_with(imported.report.warnings.clone(), "producer0".clone(), "native title".clone()).get()?
+        assert std.text.contains(warning.clone(), "opaque".clone()) && std.text.contains(warning.clone(), "preserved untouched".clone()) && (std.text.contains(warning.clone(), "3 items".clone()) || std.text.contains(warning, "background".clone()))
+        let bi: u64 = 0
+        while bi < imported.project.bin.len() {
+            assert imported.project.bin[bi].title.is_none()
+            bi += 1
+        }
+        let track = imported.project.sequence.tracks[0].clone()
+        let clip = track.clips[0].clone()
+        assert clip.source_id.is_none()
+        assert clip.resource == .Some("mlt:producer0".clone())
+        assert clip.duration == widevideo.core.Frame.new(50)
+
+        let engine = widevideo.core.Engine.new(imported.project.clone()).value()?
+        let res = sync_test_engine(xml.clone(), engine)?
+        let out = res.0.clone()
+        let report = res.1.clone()
+        assert report.sources_updated == 0
+        assert report.clips_removed == 0
+        assert canonicalize(xml.clone())? == canonicalize(out.clone())?
+        assert std.text.contains(out.clone(), "Rich title".clone())
+        assert std.text.contains(out.clone(), "Arial".clone())
+        assert std.text.contains(out.clone(), "brushcolor".clone())
+
+        let engine2 = widevideo.core.Engine.new(imported.project.clone()).value()?
+        let ops: Vec<widevideo.core.Operation> = Vec.new()
+        ops.push(widevideo.core.Operation.AddMarker(widevideo.core.Marker {
+            id: "marker-10".clone(),
+            frame: widevideo.core.Frame.new(10),
+            text: "note".clone(),
+            color: .None,
+            category: .None,
+            duration: .None,
+        }))
+        let _ = sync_expect_apply(mut engine2, widevideo.core.Transaction.new("add marker".clone(), "test".clone(), ops))?
+        let res2 = sync_test_engine(out.clone(), engine2)?
+        let out2 = res2.0.clone()
+        let report2 = res2.1.clone()
+        assert report2.sources_updated == 0
+        assert report2.clips_removed == 0
+        assert std.text.contains(out2.clone(), "Rich title".clone())
+        assert std.text.contains(out2.clone(), "font=\"Arial\"".clone())
+        assert std.text.contains(out2.clone(), "brushcolor=\"255,0,0,255\"".clone())
+        assert std.text.contains(out2.clone(), "color=\"0,40,120,255\"".clone())
+        assert std.text.contains(out2.clone(), "producer=\"producer0\"".clone())
+        let out2_split = std.text.split(out2.clone(), "name=\"xmldata\">".clone())
+        let out2_rest = std.text.split(out2_split[1].clone(), "</property>".clone())
+        let rich_after = out2_rest[0].clone()
+        let xml_split = std.text.split(xml.clone(), "name=\"xmldata\">".clone())
+        let xml_rest = std.text.split(xml_split[1].clone(), "</property>".clone())
+        assert rich_after == xml_rest[0].clone()
+        let re = import_kdenlive(out2.clone())?
+        let ri: u64 = 0
+        while ri < re.project.bin.len() {
+            assert re.project.bin[ri].title.is_none()
+            ri += 1
+        }
+        let found_warning = stx_warning_with(re.report.warnings.clone(), "producer0".clone(), "native title".clone())
+        assert found_warning.is_some()
+
+        let plain = widevideo.core.Title {
+            text: "Plain",
+            font_size: 40,
+            color: "#ffdc28",
+        }
+        let plain_doc = title_xmldata(plain.clone(), 640, 360, 50)
+        let plain_xml = stx_title_only_project(plain_doc.clone())
+        let plain_imported = import_kdenlive(plain_xml.clone())?
+        let pwi: u64 = 0
+        while pwi < plain_imported.report.warnings.len() {
+            assert !std.text.contains(plain_imported.report.warnings[pwi].clone(), "producer0".clone())
+            pwi += 1
+        }
+        let source = plain_imported.project.bin[0].clone()
+        assert source.title == .Some(plain.clone())
+    }
+}
+
+test "library_metadata_roundtrips_updates_in_place_and_reads_legacy_values" {
+    provide { std.sys.Host } {
+        let xml = std.sys.Fs.read_text("tests/corpus/kdenlive-dataset/av.kdenlive")?
+        let imported = import_kdenlive(xml.clone())?
+        let base_doc = XmlDocument.parse(xml.clone())?
+        let target = stx_metadata_target(base_doc.root.clone(), imported.project.bin.clone()).get()?
+        let source_id = target.id.clone()
+        let mlt_id = target.extra.lookup_str(WIDEVIDEO_SOURCE_PROPERTY.clone()).get()?
+
+        let engine = widevideo.core.Engine.new(imported.project.clone()).value()?
+        let keywords: Vec<str> = Vec.new()
+        keywords.push(" Interview ".clone())
+        keywords.push("interview".clone())
+        keywords.push("B-Roll".clone())
+        let ops: Vec<widevideo.core.Operation> = Vec.new()
+        ops.push(widevideo.core.Operation.SetSourceMetadata {
+            source_id: source_id.clone(),
+            favorite: true,
+            keywords: keywords.clone(),
+        })
+        let _ = sync_expect_apply(mut engine, widevideo.core.Transaction.new("mark library source".clone(), "human".clone(), ops))?
+        let res = sync_test_engine(xml.clone(), engine)?
+        let out = res.0.clone()
+        let report = res.1.clone()
+        assert report.sources_updated >= 1
+        let doc = XmlDocument.parse(out.clone())?
+        let producer = stx_metadata_node(doc.root.clone(), mlt_id.clone()).get()?
+        assert XmlElement.property(producer.clone(), WIDEVIDEO_FAVORITE_PROPERTY.clone()) == .Some("1".clone())
+        assert XmlElement.property(producer.clone(), WIDEVIDEO_KEYWORDS_PROPERTY.clone()) == .Some("Interview, B-Roll".clone())
+        assert stx_main_bin_entry_count(base_doc.root.clone()) == stx_main_bin_entry_count(doc.root.clone())
+
+        let reimported = import_kdenlive(out.clone())?
+        let re_source = st_find_source(reimported.project.clone(), source_id.clone()).get()?
+        let metadata = widevideo.core.source_metadata(re_source.clone())
+        assert metadata.favorite
+        assert metadata.keywords.len() == 2
+        assert metadata.keywords[0] == "Interview"
+        assert metadata.keywords[1] == "B-Roll"
+
+        let engine2 = widevideo.core.Engine.new(reimported.project.clone()).value()?
+        let res2 = sync_test_engine(out.clone(), engine2.clone())?
+        let out2 = res2.0.clone()
+        let report2 = res2.1.clone()
+        assert report2.sources_updated == 0
+        assert canonicalize(out.clone())? == canonicalize(out2.clone())?
+
+        let keywords3: Vec<str> = Vec.new()
+        keywords3.push("Night".clone())
+        let ops3: Vec<widevideo.core.Operation> = Vec.new()
+        ops3.push(widevideo.core.Operation.SetSourceMetadata {
+            source_id: source_id.clone(),
+            favorite: false,
+            keywords: keywords3.clone(),
+        })
+        let _ = sync_expect_apply(mut engine2, widevideo.core.Transaction.new("change keywords".clone(), "human".clone(), ops3))?
+        let res3 = sync_test_engine(out.clone(), engine2.clone())?
+        let out3 = res3.0.clone()
+        let report3 = res3.1.clone()
+        assert report3.sources_updated >= 1
+        let doc3 = XmlDocument.parse(out3.clone())?
+        let producer3 = stx_metadata_node(doc3.root.clone(), mlt_id.clone()).get()?
+        assert XmlElement.property(producer3.clone(), WIDEVIDEO_FAVORITE_PROPERTY.clone()) == .None
+        assert XmlElement.property(producer3.clone(), WIDEVIDEO_KEYWORDS_PROPERTY.clone()) == .Some("Night".clone())
+        assert stx_main_bin_entry_count(doc.root.clone()) == stx_main_bin_entry_count(doc3.root.clone())
+
+        let _ = widevideo.core.Engine.undo(mut engine2, "human".clone())?
+        let res4 = sync_test_engine(out3.clone(), engine2.clone())?
+        let out4 = res4.0.clone()
+        let doc4 = XmlDocument.parse(out4.clone())?
+        let producer4 = stx_metadata_node(doc4.root.clone(), mlt_id.clone()).get()?
+        assert XmlElement.property(producer4.clone(), WIDEVIDEO_FAVORITE_PROPERTY.clone()) == .Some("1".clone())
+        assert XmlElement.property(producer4.clone(), WIDEVIDEO_KEYWORDS_PROPERTY.clone()) == .Some("Interview, B-Roll".clone())
+        let props4 = XmlElement.children_named(producer4.clone(), "property".clone())
+        let meta_props: u64 = 0
+        let pi4: u64 = 0
+        while pi4 < props4.len() {
+            let name = XmlElement.attr(props4[pi4].clone(), "name".clone())
+            if name == .Some(WIDEVIDEO_FAVORITE_PROPERTY.clone()) || name == .Some(WIDEVIDEO_KEYWORDS_PROPERTY.clone()) {
+                meta_props += 1
+            }
+            pi4 += 1
+        }
+        assert meta_props == 2
+
+        let ops5: Vec<widevideo.core.Operation> = Vec.new()
+        ops5.push(widevideo.core.Operation.SetSourceMetadata {
+            source_id: source_id.clone(),
+            favorite: false,
+            keywords: Vec.new(),
+        })
+        let _ = sync_expect_apply(mut engine2, widevideo.core.Transaction.new("clear metadata".clone(), "human".clone(), ops5))?
+        let res5 = sync_test_engine(out4.clone(), engine2)?
+        let out5 = res5.0.clone()
+        let doc5 = XmlDocument.parse(out5.clone())?
+        let producer5 = stx_metadata_node(doc5.root.clone(), mlt_id.clone()).get()?
+        assert XmlElement.property(producer5.clone(), WIDEVIDEO_FAVORITE_PROPERTY.clone()) == .None
+        assert XmlElement.property(producer5.clone(), WIDEVIDEO_KEYWORDS_PROPERTY.clone()) == .None
+
+        let legacy_temp = std.text.replace(
+            out.clone(),
+            "<property name=\"widevideo:favorite\">1</property>".clone(),
+            "<property name=\"widevideo:favorite\">true</property>".clone(),
+        )
+        let legacy = std.text.replace(
+            legacy_temp,
+            "<property name=\"widevideo:keywords\">Interview, B-Roll</property>".clone(),
+            "<property name=\"widevideo:keywords\"> interview ,INTERVIEW, b-roll </property>".clone(),
+        )
+        assert legacy != out
+        let legacy_import = import_kdenlive(legacy.clone())?
+        let legacy_source = st_find_source(legacy_import.project.clone(), source_id.clone()).get()?
+        let legacy_meta = widevideo.core.source_metadata(legacy_source.clone())
+        assert legacy_meta.favorite
+        assert legacy_meta.keywords.len() == 2
+        assert legacy_meta.keywords[0] == "interview"
+        assert legacy_meta.keywords[1] == "b-roll"
+        let legacy_engine = widevideo.core.Engine.new(legacy_import.project.clone()).value()?
+        let res6 = sync_test_engine(legacy.clone(), legacy_engine)?
+        let legacy_out = res6.0.clone()
+        let legacy_report = res6.1.clone()
+        assert legacy_report.sources_updated == 0
+        assert canonicalize(legacy.clone())? == canonicalize(legacy_out.clone())?
+        assert legacy_source.extra.lookup_str(WIDEVIDEO_FAVORITE_PROPERTY.clone()) == .Some("1".clone())
+        assert legacy_source.extra.lookup_str(WIDEVIDEO_KEYWORDS_PROPERTY.clone()) == .Some("interview, b-roll".clone())
+    }
+}

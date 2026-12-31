@@ -1,0 +1,843 @@
+namespace widevideo.project
+
+// Track contents, track mixer state, track creation and reference rebuilding.
+// Port of sync.rs `sync_track_contents`, `sync_track_mix`, `create_track`,
+// `rebuild_track_refs`, `internal_transition`, `clip_producer` and
+// `set_track_out`.
+
+fn sync_set_track_out(
+    mut tractor: XmlElement,
+    duration: widevideo.core.Frame,
+    rate: widevideo.core.FrameRate,
+) {
+    if duration.raw > 0 {
+        XmlElement.set_attr(
+            mut tractor,
+            "out".clone(),
+            widevideo.core.FrameRate.frame_to_mlt_clock(
+                rate,
+                widevideo.core.Frame { raw: duration.raw - 1 },
+            ),
+        )
+    } else {
+        let _ = XmlElement.remove_attr(mut tractor, "out".clone())
+    }
+}
+
+fn sync_clip_producer(
+    clip: widevideo.core.Clip,
+    source_producer: Map<str, str>,
+    timewarp_producer: Map<str, str>,
+) -> Result<str, ProjectError> {
+    match timewarp_producer.lookup_str(clip.id.clone()) {
+        .Some(tw) => return .Ok(tw),
+        .None => (),
+    }
+    match clip.source_id.clone() {
+        .Some(sid) => {
+            match source_producer.lookup_str(sid.clone()) {
+                .Some(mlt_id) => return .Ok(mlt_id),
+                .None => {
+                    return .Err(ProjectError.Bridge(
+                        "clip ${clip.id} references source $sid, which has no MLT producer mapping",
+                    ))
+                },
+            }
+        },
+        .None => (),
+    }
+    match clip.resource.clone() {
+        .Some(resource) => {
+            if std.text.starts_with(resource.clone(), "mlt:") {
+                return .Ok(resource[4..].clone())
+            }
+            return .Err(ProjectError.Bridge(
+                "clip ${clip.id} uses resource '$resource' directly; adding clips from un-binned resources is not supported yet (use a source_id from the project bin)",
+            ))
+        },
+        .None => (),
+    }
+    .Err(ProjectError.Bridge(
+        "clip ${clip.id} has neither source_id nor resource",
+    ))
+}
+
+fn sync_disable_prop_is_set(el: XmlElement) -> bool {
+    match XmlElement.property(el, "disable".clone()) {
+        .Some(v) => {
+            let t = std.text.trim(v)
+            t == "" || t == "0"
+        },
+        .None => false,
+    }
+}
+
+fn sync_track_mix(
+    mut tractor: XmlElement,
+    kind: widevideo.core.TrackKind,
+    mix: widevideo.core.TrackMix,
+    mut cursors: SyncCursors,
+) {
+    if kind != widevideo.core.TrackKind.Audio {
+        return
+    }
+    let volume_idx: Option<u64> = .None
+    let panner_idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < tractor.children.len() {
+        match tractor.children[i].clone() {
+            .Element(el) => {
+                if el.name == "filter"
+                    && XmlElement.property(el.clone(), "internal_added".clone()) == .Some("237".clone())
+                {
+                    match XmlElement.property(el.clone(), "mlt_service".clone()) {
+                        .Some(service) => {
+                            if service == "volume" && volume_idx.is_none() {
+                                volume_idx = .Some(i)
+                            } else if service == "panner" && panner_idx.is_none() {
+                                panner_idx = .Some(i)
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+
+    match volume_idx {
+        .Some(idx) => {
+            match tractor.children[idx].clone() {
+                .Element(el) => {
+                    let fel = el
+                    if mix.gain_db == 0.0 {
+                        XmlElement.remove_property(mut fel, "level".clone())
+                        if sync_disable_prop_is_set(fel.clone()) {
+                            XmlElement.set_property(mut fel, "disable".clone(), "1".clone())
+                        }
+                    } else {
+                        let level = sync_format_mix_number(mix.gain_db)
+                        if XmlElement.property(fel.clone(), "level".clone()) != .Some(level.clone()) {
+                            XmlElement.set_property(mut fel, "level".clone(), level.clone())
+                        }
+                        if XmlElement.property(fel.clone(), "disable".clone()) != .Some("0".clone()) {
+                            XmlElement.set_property(mut fel, "disable".clone(), "0".clone())
+                        }
+                    }
+                    tractor.children[idx] = XmlNode.Element(fel.clone())
+                },
+                _ => (),
+            }
+        },
+        .None => {
+            if mix.gain_db != 0.0 {
+                let filter_id = "filter${cursors.next_filter}"
+                cursors.next_filter += 1
+                let el = XmlElement.new("filter")
+                XmlElement.set_attr(mut el, "id".clone(), filter_id)
+                XmlElement.set_property(mut el, "window".clone(), "75".clone())
+                XmlElement.set_property(mut el, "max_gain".clone(), "20dB".clone())
+                XmlElement.set_property(mut el, "mlt_service".clone(), "volume".clone())
+                XmlElement.set_property(mut el, "internal_added".clone(), "237".clone())
+                XmlElement.set_property(
+                    mut el,
+                    "level".clone(),
+                    sync_format_mix_number(mix.gain_db),
+                )
+                XmlElement.set_property(mut el, "disable".clone(), "0".clone())
+                tractor.children.push(XmlNode.Element(el.clone()))
+            }
+        },
+    }
+
+    match panner_idx {
+        .Some(idx) => {
+            match tractor.children[idx].clone() {
+                .Element(el) => {
+                    let fel = el
+                    if mix.pan == 0.0 {
+                        let start_prop = XmlElement.property(fel.clone(), "start".clone())
+                        if start_prop.is_some() && start_prop != .Some("0.5".clone()) {
+                            XmlElement.set_property(mut fel, "start".clone(), "0.5".clone())
+                        }
+                        if sync_disable_prop_is_set(fel.clone()) {
+                            XmlElement.set_property(mut fel, "disable".clone(), "1".clone())
+                        }
+                    } else {
+                        let start = sync_format_mix_number(0.5 + mix.pan * 0.5)
+                        if XmlElement.property(fel.clone(), "start".clone()) != .Some(start.clone()) {
+                            XmlElement.set_property(mut fel, "start".clone(), start.clone())
+                        }
+                        if XmlElement.property(fel.clone(), "disable".clone()) != .Some("0".clone()) {
+                            XmlElement.set_property(mut fel, "disable".clone(), "0".clone())
+                        }
+                    }
+                    tractor.children[idx] = XmlNode.Element(fel.clone())
+                },
+                _ => (),
+            }
+        },
+        .None => {
+            if mix.pan != 0.0 {
+                let filter_id = "filter${cursors.next_filter}"
+                cursors.next_filter += 1
+                let el = XmlElement.new("filter")
+                XmlElement.set_attr(mut el, "id".clone(), filter_id)
+                XmlElement.set_property(mut el, "channel".clone(), "-1".clone())
+                XmlElement.set_property(mut el, "mlt_service".clone(), "panner".clone())
+                XmlElement.set_property(mut el, "internal_added".clone(), "237".clone())
+                XmlElement.set_property(
+                    mut el,
+                    "start".clone(),
+                    sync_format_mix_number(0.5 + mix.pan * 0.5),
+                )
+                XmlElement.set_property(mut el, "disable".clone(), "0".clone())
+                tractor.children.push(XmlNode.Element(el.clone()))
+            }
+        },
+    }
+}
+
+fn sync_track_contents(
+    mut root: XmlElement,
+    tl: TrackLayout,
+    track: widevideo.core.Track,
+    default_name: str,
+    rate: widevideo.core.FrameRate,
+    entry_pool: Map<str, (str, XmlElement)>,
+    source_producer: Map<str, str>,
+    timewarp_producer: Map<str, str>,
+    mut cursors: SyncCursors,
+    mut report: SyncReport,
+    mix: widevideo.core.TrackMix,
+) -> Result<(), ProjectError> {
+    let disabled = track.muted || track.hidden
+    let has_tractor = sync_root_get(root.clone(), "tractor".clone(), tl.mlt_tractor.clone()).is_some()
+
+    let playlist_id = tl.primary_playlist.clone()
+    let playlist_idx = match sync_root_index(root.clone(), "playlist".clone(), playlist_id.clone()) {
+        .Some(i) => i,
+        .None => {
+            return .Err(ProjectError.Bridge("playlist $playlist_id is missing"))
+        },
+    }
+    let playlist = match root.children[playlist_idx].clone() {
+        .Element(e) => e,
+        _ => {
+            return .Err(ProjectError.Bridge("playlist $playlist_id is missing"))
+        },
+    }
+    if disabled {
+        XmlElement.set_property(mut playlist, "hide".clone(), "3".clone())
+    } else {
+        XmlElement.remove_property(mut playlist, "hide".clone())
+    }
+    if !has_tractor {
+        if track.locked {
+            XmlElement.set_property(mut playlist, "kdenlive:locked_track".clone(), "1".clone())
+        } else {
+            XmlElement.remove_property(mut playlist, "kdenlive:locked_track".clone())
+        }
+    }
+
+    let kept: Vec<XmlNode> = Vec.new()
+    let old_entries: Vec<XmlElement> = Vec.new()
+    let pi: u64 = 0
+    while pi < playlist.children.len() {
+        let node = playlist.children[pi].clone()
+        match node.clone() {
+            .Element(el) => {
+                if el.name == "blank" {
+                    // drop
+                } else if el.name == "entry" {
+                    old_entries.push(el.clone())
+                } else {
+                    kept.push(node.clone())
+                }
+            },
+            _ => kept.push(node.clone()),
+        }
+        pi += 1
+    }
+    let old_entry_count = old_entries.len()
+
+    let clips: Vec<widevideo.core.Clip> = track.clips.clone()
+    let n = clips.len()
+    let ci: u64 = 1
+    while ci < n {
+        let current = clips[ci].clone()
+        let j = ci
+        while j > 0 && clips[j - 1].start > current.start {
+            clips[j] = clips[j - 1].clone()
+            j -= 1
+        }
+        clips[j] = current.clone()
+        ci += 1
+    }
+
+    let children = kept
+    let reused_here: u64 = 0
+    let position = widevideo.core.FRAME_ZERO
+    let k: u64 = 0
+    while k < clips.len() {
+        let clip = clips[k].clone()
+        k += 1
+        if clip.start > position {
+            let blank = XmlElement.new("blank")
+            let gap = widevideo.core.Frame {
+                raw: clip.start.raw - position.raw,
+            }
+            XmlElement.set_attr(
+                mut blank,
+                "length".clone(),
+                widevideo.core.FrameRate.frame_to_mlt_clock(rate.clone(), gap),
+            )
+            children.push(XmlNode.Element(blank.clone()))
+        }
+        let existing_entry: Option<XmlElement> = match entry_pool.lookup_str(clip.id.clone()) {
+            .Some(pair) => {
+                if pair.0 == tl.model_id {
+                    reused_here += 1
+                }
+                .Some(pair.1.clone())
+            },
+            .None => .None,
+        }
+        let producer = sync_clip_producer(
+            clip.clone(),
+            source_producer.clone(),
+            timewarp_producer.clone(),
+        )?
+        let entry = match existing_entry {
+            .Some(existing) => {
+                report.clips_updated += 1
+                existing
+            },
+            .None => {
+                report.clips_added += 1
+                let fresh = XmlElement.new("entry")
+                let kid_text = "${cursors.next_kdenlive_id}"
+                XmlElement.set_property(mut fresh, "kdenlive:id".clone(), kid_text)
+                cursors.next_kdenlive_id += 1
+                fresh
+            },
+        }
+        XmlElement.set_attr(mut entry, "producer".clone(), producer.clone())
+        XmlElement.set_attr(
+            mut entry,
+            "in".clone(),
+            widevideo.core.FrameRate.frame_to_mlt_clock(rate.clone(), clip.source_in.clone()),
+        )
+        let out_frame = widevideo.core.Frame {
+            raw: clip.source_in.raw + clip.duration.raw - 1,
+        }
+        XmlElement.set_attr(
+            mut entry,
+            "out".clone(),
+            widevideo.core.FrameRate.frame_to_mlt_clock(rate.clone(), out_frame),
+        )
+        let label_text: Option<str> = .None
+        match clip.label.clone() {
+            .Some(raw) => {
+                let trimmed = std.text.trim(raw)
+                if trimmed.len() > 0 {
+                    label_text = .Some(trimmed.clone())
+                }
+            },
+            .None => (),
+        }
+        match label_text {
+            .Some(label) => {
+                XmlElement.set_property(mut entry, WIDEVIDEO_LABEL_PROPERTY.clone(), label.clone())
+            },
+            .None => {
+                XmlElement.remove_property(mut entry, WIDEVIDEO_LABEL_PROPERTY.clone())
+            },
+        }
+        sync_effects(
+            mut entry,
+            clip.effects.clone(),
+            clip.source_in.clone(),
+            rate.clone(),
+            mut cursors,
+            mut report,
+        )
+        children.push(XmlNode.Element(entry.clone()))
+        position = widevideo.core.Frame {
+            raw: clip.start.raw + clip.duration.raw,
+        }
+    }
+    report.clips_removed += old_entry_count - reused_here
+    playlist.children = children
+    sync_root_put(mut root, playlist_idx, playlist)
+
+    let tractor_id = tl.mlt_tractor.clone()
+    match sync_root_index(root.clone(), "tractor".clone(), tractor_id.clone()) {
+        .Some(tidx) => {
+            let tractor = match root.children[tidx].clone() {
+                .Element(e) => e,
+                _ => XmlElement.new("tractor"),
+            }
+            let current_height: u32 = match XmlElement.property(
+                tractor.clone(),
+                "kdenlive:trackheight".clone(),
+            ) {
+                .Some(v) => match sync_parse_u64_trim(v.clone()) {
+                    .Some(n) => {
+                        if n <= 4294967295 {
+                            n.to_u32()
+                        } else {
+                            67
+                        }
+                    },
+                    .None => 67,
+                },
+                .None => 67,
+            }
+            if current_height != track.height {
+                XmlElement.set_property(
+                    mut tractor,
+                    "kdenlive:trackheight".clone(),
+                    "${track.height}",
+                )
+            }
+            let existing_name = XmlElement.property(tractor.clone(), "kdenlive:trackname".clone())
+            let has_name_prop = existing_name.is_some()
+            if existing_name != .Some(track.name.clone())
+                && (has_name_prop || track.name != default_name)
+            {
+                XmlElement.set_property(
+                    mut tractor,
+                    "kdenlive:trackname".clone(),
+                    track.name.clone(),
+                )
+            }
+            if disabled {
+                XmlElement.set_property(mut tractor, "hide".clone(), "3".clone())
+            } else {
+                XmlElement.remove_property(mut tractor, "hide".clone())
+            }
+            if track.locked {
+                XmlElement.set_property(mut tractor, "kdenlive:locked_track".clone(), "1".clone())
+            } else {
+                XmlElement.remove_property(mut tractor, "kdenlive:locked_track".clone())
+            }
+            sync_set_track_out(mut tractor, position.clone(), rate.clone())
+            sync_effects(
+                mut tractor,
+                track.effects.clone(),
+                widevideo.core.FRAME_ZERO,
+                rate.clone(),
+                mut cursors,
+                mut report,
+            )
+            sync_track_mix(
+                mut tractor,
+                track.kind.clone(),
+                mix.clone(),
+                mut cursors,
+            )
+            sync_root_put(mut root, tidx, tractor)
+        },
+        .None => (),
+    }
+
+    let pj: u64 = 0
+    while pj < tl.playlists.len() {
+        let pid = tl.playlists[pj].clone()
+        pj += 1
+        if pid == playlist_id {
+            continue
+        }
+        match sync_root_index(root.clone(), "playlist".clone(), pid.clone()) {
+            .Some(idx) => {
+                let other = match root.children[idx].clone() {
+                    .Element(e) => e,
+                    _ => XmlElement.new("playlist"),
+                }
+                if disabled {
+                    XmlElement.set_property(mut other, "hide".clone(), "3".clone())
+                } else {
+                    XmlElement.remove_property(mut other, "hide".clone())
+                }
+                if !has_tractor {
+                    if track.locked {
+                        XmlElement.set_property(
+                            mut other,
+                            "kdenlive:locked_track".clone(),
+                            "1".clone(),
+                        )
+                    } else {
+                        XmlElement.remove_property(mut other, "kdenlive:locked_track".clone())
+                    }
+                }
+                sync_root_put(mut root, idx, other)
+            },
+            .None => (),
+        }
+    }
+    .Ok(())
+}
+
+fn sync_create_track(
+    mut root: XmlElement,
+    seq_id: str,
+    track: widevideo.core.Track,
+    default_name: str,
+    mut cursors: SyncCursors,
+) -> Result<(str, str, str), ProjectError> {
+    let tractor_id = "tractor${cursors.next_tractor}"
+    cursors.next_tractor += 1
+    let pl_a_id = "playlist${cursors.next_playlist}"
+    cursors.next_playlist += 1
+    let pl_b_id = "playlist${cursors.next_playlist}"
+    cursors.next_playlist += 1
+    let audio = track.kind == widevideo.core.TrackKind.Audio
+
+    let pl_a = XmlElement.new("playlist")
+    XmlElement.set_attr(mut pl_a, "id".clone(), pl_a_id.clone())
+    let pl_b = XmlElement.new("playlist")
+    XmlElement.set_attr(mut pl_b, "id".clone(), pl_b_id.clone())
+    if audio {
+        XmlElement.set_property(mut pl_a, "kdenlive:audio_track".clone(), "1".clone())
+        XmlElement.set_property(mut pl_b, "kdenlive:audio_track".clone(), "1".clone())
+    }
+
+    let tractor = XmlElement.new("tractor")
+    XmlElement.set_attr(mut tractor, "id".clone(), tractor_id.clone())
+    XmlElement.set_attr(mut tractor, "in".clone(), "00:00:00.000".clone())
+    if audio {
+        XmlElement.set_property(mut tractor, "kdenlive:audio_track".clone(), "1".clone())
+    }
+    XmlElement.set_property(
+        mut tractor,
+        "kdenlive:trackheight".clone(),
+        "${track.height}",
+    )
+    XmlElement.set_property(mut tractor, "kdenlive:timeline_active".clone(), "1".clone())
+    XmlElement.set_property(mut tractor, "kdenlive:collapsed".clone(), "0".clone())
+    XmlElement.set_property(mut tractor, "kdenlive:thumbs_format".clone(), "".clone())
+    XmlElement.set_property(mut tractor, "kdenlive:audio_rec".clone(), "".clone())
+    if track.name != default_name {
+        XmlElement.set_property(
+            mut tractor,
+            "kdenlive:trackname".clone(),
+            track.name.clone(),
+        )
+    }
+    let hide = if audio { "video" } else { "audio" }
+    let tr_a = XmlElement.new("track")
+    XmlElement.set_attr(mut tr_a, "hide".clone(), hide.clone())
+    XmlElement.set_attr(mut tr_a, "producer".clone(), pl_a_id.clone())
+    let tr_b = XmlElement.new("track")
+    XmlElement.set_attr(mut tr_b, "hide".clone(), hide.clone())
+    XmlElement.set_attr(mut tr_b, "producer".clone(), pl_b_id.clone())
+    XmlElement.push_element(mut tractor, tr_a.clone())
+    XmlElement.push_element(mut tractor, tr_b.clone())
+
+    let seq_index = match sync_root_index(root.clone(), "tractor".clone(), seq_id.clone()) {
+        .Some(i) => i,
+        .None => {
+            return .Err(ProjectError.Bridge("timeline tractor $seq_id is missing"))
+        },
+    }
+    sync_root_insert(mut root, seq_index, pl_a.clone())
+    sync_root_insert(mut root, seq_index + 1, pl_b.clone())
+    sync_root_insert(mut root, seq_index + 2, tractor.clone())
+    .Ok((tractor_id, pl_a_id, pl_b_id))
+}
+
+fn sync_internal_transition(
+    id: str,
+    b_track: u64,
+    kind: widevideo.core.TrackKind,
+) -> XmlElement {
+    let tr = XmlElement.new("transition")
+    XmlElement.set_attr(mut tr, "id".clone(), id.clone())
+    XmlElement.set_property(mut tr, "a_track".clone(), "0".clone())
+    XmlElement.set_property(mut tr, "b_track".clone(), "$b_track".clone())
+    match kind {
+        .Audio => {
+            XmlElement.set_property(mut tr, "mlt_service".clone(), "mix".clone())
+            XmlElement.set_property(mut tr, "kdenlive_id".clone(), "mix".clone())
+            XmlElement.set_property(mut tr, "internal_added".clone(), "237".clone())
+            XmlElement.set_property(mut tr, "always_active".clone(), "1".clone())
+            XmlElement.set_property(mut tr, "accepts_blanks".clone(), "1".clone())
+            XmlElement.set_property(mut tr, "sum".clone(), "1".clone())
+        },
+        .Video => {
+            XmlElement.set_property(mut tr, "compositing".clone(), "0".clone())
+            XmlElement.set_property(mut tr, "distort".clone(), "0".clone())
+            XmlElement.set_property(mut tr, "rotate_center".clone(), "0".clone())
+            XmlElement.set_property(mut tr, "mlt_service".clone(), "qtblend".clone())
+            XmlElement.set_property(mut tr, "always_active".clone(), "1".clone())
+            XmlElement.set_property(mut tr, "internal_added".clone(), "237".clone())
+        },
+    }
+    tr
+}
+
+fn sync_rebuild_track_refs(
+    mut seq: XmlElement,
+    old_ref_producers: Vec<str>,
+    old_ref_elements: Map<str, XmlElement>,
+    black_producers: Vec<str>,
+    model_tractors: Vec<str>,
+    model_is_new: Vec<bool>,
+    model_kinds: Vec<widevideo.core.TrackKind>,
+    mut cursors: SyncCursors,
+    mut report: SyncReport,
+) {
+    let has_internal = false
+    let transitions_here = XmlElement.children_named(seq.clone(), "transition".clone())
+    let hi: u64 = 0
+    while hi < transitions_here.len() {
+        if is_internal_transition(transitions_here[hi].clone()) {
+            has_internal = true
+            break
+        }
+        hi += 1
+    }
+
+    let new_order: Vec<str> = Vec.new()
+    let bi: u64 = 0
+    while bi < black_producers.len() {
+        new_order.push(black_producers[bi].clone())
+        bi += 1
+    }
+    let mi: u64 = 0
+    while mi < model_tractors.len() {
+        new_order.push(model_tractors[mi].clone())
+        mi += 1
+    }
+
+    let first_track_pos: Option<u64> = .None
+    let ti: u64 = 0
+    while ti < seq.children.len() {
+        match seq.children[ti].clone() {
+            .Element(e) => {
+                if e.name == "track" {
+                    first_track_pos = .Some(ti)
+                    break
+                }
+            },
+            _ => (),
+        }
+        ti += 1
+    }
+    let insert_at: u64 = match first_track_pos.clone() {
+        .Some(pos) => {
+            let count: u64 = 0
+            let pi: u64 = 0
+            while pi < pos {
+                let is_track = false
+                match seq.children[pi].clone() {
+                    .Element(e) => {
+                        if e.name == "track" {
+                            is_track = true
+                        }
+                    },
+                    _ => (),
+                }
+                if !is_track {
+                    count += 1
+                }
+                pi += 1
+            }
+            count
+        },
+        .None => seq.children.len(),
+    }
+    let kept: Vec<XmlNode> = Vec.new()
+    let ki: u64 = 0
+    while ki < seq.children.len() {
+        let node = seq.children[ki].clone()
+        let is_track = false
+        match node.clone() {
+            .Element(e) => {
+                if e.name == "track" {
+                    is_track = true
+                }
+            },
+            _ => (),
+        }
+        if !is_track {
+            kept.push(node.clone())
+        }
+        ki += 1
+    }
+    seq.children = kept
+    let oi: u64 = 0
+    while oi < new_order.len() {
+        let producer = new_order[oi].clone()
+        let el = match old_ref_elements.lookup_str(producer.clone()) {
+            .Some(existing) => existing,
+            .None => {
+                let fresh = XmlElement.new("track")
+                XmlElement.set_attr(mut fresh, "producer".clone(), producer.clone())
+                fresh
+            },
+        }
+        XmlElement.set_attr(mut el, "producer".clone(), producer.clone())
+        seq.children.insert(insert_at + oi, XmlNode.Element(el.clone())) ?? ()
+        oi += 1
+    }
+
+    let to_remove: Vec<u64> = Vec.new()
+    let si: u64 = 0
+    while si < seq.children.len() {
+        let is_transition = false
+        let el_opt: Option<XmlElement> = .None
+        match seq.children[si].clone() {
+            .Element(el) => {
+                if el.name == "transition" {
+                    is_transition = true
+                    el_opt = .Some(el)
+                }
+            },
+            _ => (),
+        }
+        if !is_transition {
+            si += 1
+            continue
+        }
+        let el = match el_opt {
+            .Some(v) => v,
+            .None => {
+                si += 1
+                continue
+            },
+        }
+        let internal = is_internal_transition(el.clone())
+        let b_old: Option<u64> = match XmlElement.property(el.clone(), "b_track".clone()) {
+            .Some(v) => sync_parse_u64_trim(v.clone()),
+            .None => .None,
+        }
+        let b_old = match b_old {
+            .Some(v) => v,
+            .None => {
+                si += 1
+                continue
+            },
+        }
+        let a_old: Option<u64> = match XmlElement.property(el.clone(), "a_track".clone()) {
+            .Some(v) => sync_parse_u64_trim(v.clone()),
+            .None => .None,
+        }
+        let b_new: Option<u64> = if b_old < old_ref_producers.len() {
+            let producer = old_ref_producers[b_old].clone()
+            let pos: Option<u64> = .None
+            let ni: u64 = 0
+            while ni < new_order.len() {
+                if new_order[ni] == producer {
+                    pos = .Some(ni)
+                    break
+                }
+                ni += 1
+            }
+            pos
+        } else {
+            .None
+        }
+        match b_new {
+            .Some(bn) => {
+                XmlElement.set_property(mut el, "b_track".clone(), "$bn".clone())
+                match a_old {
+                    .Some(ao) => {
+                        let a_new: Option<u64> = if ao < old_ref_producers.len() {
+                            let producer = old_ref_producers[ao].clone()
+                            let pos: Option<u64> = .None
+                            let ni: u64 = 0
+                            while ni < new_order.len() {
+                                if new_order[ni] == producer {
+                                    pos = .Some(ni)
+                                    break
+                                }
+                                ni += 1
+                            }
+                            pos
+                        } else {
+                            .None
+                        }
+                        match a_new {
+                            .Some(an) => {
+                                XmlElement.set_property(mut el, "a_track".clone(), "$an".clone())
+                            },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+                seq.children[si] = XmlNode.Element(el.clone())
+            },
+            .None => {
+                to_remove.push(si)
+                if !internal {
+                    report
+                        .warnings
+                        .push("dropped a transition that referenced a removed track")
+                }
+            },
+        }
+        si += 1
+    }
+    let rk = to_remove.len()
+    while rk > 0 {
+        rk -= 1
+        let idx = to_remove[rk]
+        sync_remove_child_at(mut seq.children, idx)
+    }
+
+    if has_internal {
+        let ni2: u64 = 0
+        while ni2 < model_is_new.len() {
+            if !model_is_new[ni2] {
+                ni2 += 1
+                continue
+            }
+            let b_track = black_producers.len() + ni2
+            let tr_id = "transition${cursors.next_transition}"
+            cursors.next_transition += 1
+            let transition = sync_internal_transition(
+                tr_id,
+                b_track,
+                model_kinds[ni2].clone(),
+            )
+            let at: Option<u64> = .None
+            let ri = seq.children.len()
+            while ri > 0 && at.is_none() {
+                ri -= 1
+                match seq.children[ri].clone() {
+                    .Element(e) => {
+                        if e.name == "transition" {
+                            at = .Some(ri + 1)
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            if at.is_none() {
+                let rj = seq.children.len()
+                while rj > 0 && at.is_none() {
+                    rj -= 1
+                    match seq.children[rj].clone() {
+                        .Element(e) => {
+                            if e.name == "track" {
+                                at = .Some(rj + 1)
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            }
+            let insert_pos = match at {
+                .Some(v) => v,
+                .None => seq.children.len(),
+            }
+            seq.children.insert(insert_pos, XmlNode.Element(transition.clone())) ?? ()
+            ni2 += 1
+        }
+    }
+}

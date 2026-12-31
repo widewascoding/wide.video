@@ -1,0 +1,552 @@
+namespace widevideo.project
+
+// Shared XML/JSON/number helpers for the sync port of
+// crates/widevideo-project/src/sync.rs.
+
+fn sync_parse_u64_trim(raw: str) -> Option<u64> {
+    let out: Option<u64> = try {
+        .Some(std.num.parse_u64(std.text.trim(raw))?)
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+fn sync_parse_i64_trim(raw: str) -> Option<i64> {
+    let out: Option<i64> = try {
+        .Some(std.num.parse_i64(std.text.trim(raw))?)
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+fn sync_parse_f64_trim(raw: str) -> Option<f64> {
+    let out: Option<f64> = try {
+        .Some(std.num.parse_f64(std.text.trim(raw))?)
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+fn sync_parse_u64_strict(raw: str) -> Option<u64> {
+    if raw.len() == 0 {
+        return .None
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+    }
+    sync_parse_u64_trim(raw)
+}
+
+fn sync_f64_text(value: f64) -> str {
+    canonical_number_text(value)
+}
+
+fn sync_push_two(mut out: str, value: i64) {
+    if value < 10 {
+        out.push("0")
+    }
+    std.text.push_i64(mut out, value)
+}
+
+fn sync_timecode(frames: widevideo.core.Frame, rate: widevideo.core.FrameRate) -> str {
+    let fps_f = std.f64.round(widevideo.core.FrameRate.fps(rate))
+    let fps = if fps_f < 1.0 { 1 } else { fps_f.to_i64() }
+    let total = frames.get()
+    let total = if total < 0 { 0 } else { total }
+    let s = total / fps
+    let ff = total % fps
+    let out = ""
+    sync_push_two(mut out, s / 3600)
+    out.push(":")
+    sync_push_two(mut out, (s / 60) % 60)
+    out.push(":")
+    sync_push_two(mut out, s % 60)
+    out.push(":")
+    sync_push_two(mut out, ff)
+    out
+}
+
+fn sync_format_duration_property(
+    existing: str,
+    duration: widevideo.core.Frame,
+    rate: widevideo.core.FrameRate,
+) -> str {
+    if std.text.contains(existing, ".") {
+        widevideo.core.FrameRate.frame_to_mlt_clock(rate, duration)
+    } else {
+        sync_timecode(duration, rate)
+    }
+}
+
+fn sync_format_mix_number(value: f64) -> str {
+    let scaled = std.f64.round(value * 10000.0).to_i64()
+    if scaled == 0 {
+        return "0"
+    }
+    let neg = scaled < 0
+    let abs = if neg { -scaled } else { scaled }
+    let whole = abs / 10000
+    let frac = abs % 10000
+    let out = ""
+    if neg {
+        out.push("-")
+    }
+    std.text.push_i64(mut out, whole)
+    if frac != 0 {
+        out.push(".")
+        let d1 = (frac / 1000) % 10
+        let d2 = (frac / 100) % 10
+        let d3 = (frac / 10) % 10
+        let d4 = frac % 10
+        let digits = "$d1$d2$d3$d4"
+        let n: u64 = 4
+        while n > 0 && digits[n - 1..n].clone() == "0" {
+            n -= 1
+        }
+        out.push(digits[0..n].clone())
+    }
+    out
+}
+
+// --- root/XML helpers ---
+
+fn sync_root_index(root: XmlElement, name: str, id: str) -> Option<u64> {
+    for i in 0..root.children.len() {
+        match root.children[i].clone() {
+            .Element(e) => {
+                if e.name == name && XmlElement.attr(e, "id") == .Some(id.clone()) {
+                    return .Some(i)
+                }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+fn sync_root_get(root: XmlElement, name: str, id: str) -> Option<XmlElement> {
+    match sync_root_index(root, name.clone(), id) {
+        .Some(i) => match root.children[i].clone() {
+            .Element(e) => .Some(e),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn sync_root_put(mut root: XmlElement, idx: u64, el: XmlElement) {
+    root.children[idx] = XmlNode.Element(el.clone())
+}
+
+fn sync_root_remove(mut root: XmlElement, el: XmlElement) {
+    let kept: Vec<XmlNode> = Vec.new()
+    for i in 0..root.children.len() {
+        let node = root.children[i].clone()
+        match node.clone() {
+            .Element(e) => {
+                let id = XmlElement.attr(e.clone(), "id")
+                if id == XmlElement.attr(el.clone(), "id") && e.name == el.name {
+                    // drop exact element
+                } else {
+                    kept.push(node.clone())
+                }
+            },
+            _ => kept.push(node.clone()),
+        }
+    }
+    root.children = kept
+}
+
+fn sync_remove_root_id(mut root: XmlElement, id: str) {
+    let kept: Vec<XmlNode> = Vec.new()
+    for i in 0..root.children.len() {
+        let node = root.children[i].clone()
+        match node.clone() {
+            .Element(e) => {
+                if XmlElement.attr(e, "id") == .Some(id.clone()) {
+                    // drop
+                } else {
+                    kept.push(node.clone())
+                }
+            },
+            _ => kept.push(node.clone()),
+        }
+    }
+    root.children = kept
+}
+
+fn sync_main_bin_index(root: XmlElement) -> Option<u64> {
+    sync_root_index(root, "playlist", "main_bin")
+}
+
+fn sync_main_bin_get(root: XmlElement) -> Option<XmlElement> {
+    sync_root_get(root, "playlist", "main_bin")
+}
+
+fn sync_main_bin_put(mut root: XmlElement, el: XmlElement) {
+    match sync_main_bin_index(root.clone()) {
+        .Some(idx) => root.children[idx] = XmlNode.Element(el.clone()),
+        .None => (),
+    }
+}
+
+fn sync_root_remove_index(mut root: XmlElement, idx: u64) {
+    let n = root.children.len()
+    for j in idx + 1..n {
+        root.children[j - 1] = root.children[j].clone()
+    }
+    root.children.truncate(n - 1)
+}
+
+fn sync_root_insert(mut root: XmlElement, idx: u64, el: XmlElement) {
+    root.children.insert(idx, XmlNode.Element(el.clone())) ?? ()
+}
+
+// --- suffix/media id helpers ---
+
+fn sync_max_suffix(root: XmlElement, prefix: str) -> u64 {
+    let max: u64 = 0
+    for i in 0..root.children.len() {
+        match root.children[i].clone() {
+            .Element(el) => {
+                match XmlElement.attr(el, "id") {
+                    .Some(id) => {
+                        if std.text.starts_with(id.clone(), prefix.clone()) {
+                            let rest = id[prefix.len()..].clone()
+                            match sync_parse_u64_strict(rest.clone()) {
+                                .Some(n) => {
+                                    if n > max {
+                                        max = n
+                                    }
+                                },
+                                .None => (),
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            _ => (),
+        }
+    }
+    max
+}
+
+fn sync_max_id_suffix(el: XmlElement, prefix: str) -> u64 {
+    let max: u64 = 0
+    match XmlElement.attr(el.clone(), "id") {
+        .Some(id) => {
+            if std.text.starts_with(id.clone(), prefix.clone()) {
+                let rest = id[prefix.len()..].clone()
+                match sync_parse_u64_strict(rest.clone()) {
+                    .Some(n) => {
+                        if n > max {
+                            max = n
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    let children = XmlElement.child_elements(el)
+    let i: u64 = 0
+    while i < children.len() {
+        let child_max = sync_max_id_suffix(children[i].clone(), prefix.clone())
+        if child_max > max {
+            max = child_max
+        }
+        i += 1
+    }
+    max
+}
+
+fn sync_allocate_media_id(root: XmlElement, prefix: str) -> str {
+    let n = sync_max_suffix(root.clone(), prefix.clone()) + 1
+    loop {
+        let candidate = "$prefix$n"
+        if sync_root_index(root.clone(), "producer", candidate.clone()).is_none()
+            && sync_root_index(root.clone(), "chain", candidate.clone()).is_none()
+        {
+            return candidate
+        }
+        n += 1
+    }
+}
+
+fn sync_insert_media_node(mut root: XmlElement, el: XmlElement) {
+    let pos: Option<u64> = .None
+    let i: u64 = 0
+    while i < root.children.len() {
+        match root.children[i].clone() {
+            .Element(e) => {
+                if e.name == "producer" || e.name == "chain" {
+                    pos = .Some(i)
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    match pos {
+        .Some(index) => sync_root_insert(mut root, index + 1, el),
+        .None => {
+            let first: Option<u64> = .None
+            let j: u64 = 0
+            while j < root.children.len() {
+                match root.children[j].clone() {
+                    .Element(e) => {
+                        if e.name == "playlist" || e.name == "tractor" || e.name == "multitrack" {
+                            first = .Some(j)
+                            break
+                        }
+                    },
+                    _ => (),
+                }
+                j += 1
+            }
+            match first {
+                .Some(index) => sync_root_insert(mut root, index, el),
+                .None => root.children.push(XmlNode.Element(el.clone())),
+            }
+        },
+    }
+}
+
+fn sync_root_child_by_id(root: XmlElement, id: str) -> Option<XmlElement> {
+    for i in 0..root.children.len() {
+        match root.children[i].clone() {
+            .Element(e) => {
+                if XmlElement.attr(e.clone(), "id") == .Some(id.clone()) {
+                    return .Some(e)
+                }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+fn sync_root_child_index_by_id(root: XmlElement, id: str) -> Option<u64> {
+    for i in 0..root.children.len() {
+        match root.children[i].clone() {
+            .Element(e) => {
+                if XmlElement.attr(e, "id") == .Some(id.clone()) {
+                    return .Some(i)
+                }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+// --- JSON helpers ---
+
+fn sync_json_parse(raw: str) -> Option<std.json.Value> {
+    let out: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(raw.clone())?)
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+fn sync_json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let out: Option<std.json.Value> = try {
+        .Some(std.json.Value.get(v.clone(), key.clone())?)
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+fn sync_json_object_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                out.push((keys[i].clone(), values[i].clone()))
+                i += 1
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn sync_json_list_items(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.new()
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+fn sync_json_entries_get(entries: Vec<(str, std.json.Value)>, key: str) -> Option<std.json.Value> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].0 == key {
+            return .Some(entries[i].1.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+fn sync_json_entries_has(entries: Vec<(str, std.json.Value)>, key: str) -> bool {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].0 == key {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn sync_json_entries_set(
+    mut entries: Vec<(str, std.json.Value)>,
+    key: str,
+    value: std.json.Value,
+) {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].0 == key {
+            entries[i].1 = value.clone()
+            return
+        }
+        i += 1
+    }
+    entries.push((key.clone(), value.clone()))
+}
+
+fn sync_json_sort_entries(mut entries: Vec<(str, std.json.Value)>) {
+    let n = entries.len()
+    let i: u64 = 1
+    while i < n {
+        let current = entries[i].clone()
+        let j = i
+        while j > 0 && std.text.cmp(entries[j - 1].0.clone(), current.0.clone()) == std.Ordering.Greater {
+            entries[j] = entries[j - 1].clone()
+            j -= 1
+        }
+        entries[j] = current.clone()
+        i += 1
+    }
+}
+
+fn sync_json_object_from_entries(mut entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    sync_json_sort_entries(mut entries)
+    let out = std.json.object()
+    let i: u64 = 0
+    while i < entries.len() {
+        out.push(entries[i].0.clone(), entries[i].1.clone())
+        i += 1
+    }
+    out.finish()
+}
+
+fn sync_json_list_from_values(items: Vec<std.json.Value>) -> std.json.Value {
+    let buf_items: buf<std.json.Value> = std.buf.new()
+    let i: u64 = 0
+    while i < items.len() {
+        std.buf.push(mut buf_items, items[i].clone())
+        i += 1
+    }
+    std.json.Value.List { items: buf_items }
+}
+
+fn sync_json_value_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match a.clone() {
+        .Null => match b.clone() {
+            .Null => true,
+            _ => false,
+        },
+        .Bool { value: av } => match b.clone() {
+            .Bool { value: bv } => av == bv,
+            _ => false,
+        },
+        .Number { .. } => match b.clone() {
+            .Number { .. } => {
+                match a.as_i64() {
+                    .Some(ai) => match b.as_i64() {
+                        .Some(bi) => ai == bi,
+                        .None => false,
+                    },
+                    .None => match a.as_f64() {
+                        .Some(af) => match b.as_f64() {
+                            .Some(bf) => af == bf,
+                            .None => false,
+                        },
+                        .None => false,
+                    },
+                }
+            },
+            _ => false,
+        },
+        .Str { value: av } => match b.clone() {
+            .Str { value: bv } => av == bv,
+            _ => false,
+        },
+        .List { items: ai } => match b.clone() {
+            .List { items: bi } => {
+                if ai.len() != bi.len() {
+                    return false
+                }
+                let i: u64 = 0
+                while i < ai.len() {
+                    if !sync_json_value_equal(ai[i].clone(), bi[i].clone()) {
+                        return false
+                    }
+                    i += 1
+                }
+                true
+            },
+            _ => false,
+        },
+        .Object { keys: ak, values: av } => match b.clone() {
+            .Object { keys: bk, values: bv } => {
+                if ak.len() != bk.len() {
+                    return false
+                }
+                let i: u64 = 0
+                while i < ak.len() {
+                    let found = false
+                    let j: u64 = 0
+                    while j < bk.len() {
+                        if bk[j] == ak[i] {
+                            if !sync_json_value_equal(av[i].clone(), bv[j].clone()) {
+                                return false
+                            }
+                            found = true
+                            break
+                        }
+                        j += 1
+                    }
+                    if !found {
+                        return false
+                    }
+                    i += 1
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
