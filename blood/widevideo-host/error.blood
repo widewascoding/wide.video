@@ -1,0 +1,34 @@
+namespace widevideo.host
+
+// Host-level error type and Display-equivalent messages. Mirrors
+// crates/widevideo-host/src/error.rs.
+
+@derive(Eq)
+pub enum HostError {
+    Io { context: str, source: str }
+    Project(widevideo.project.ProjectError)
+    Engine(widevideo.core.EngineError)
+    Journal(str)
+    Session(str)
+    Render(str)
+    RenderCancelled(str)
+    Media(str)
+}
+
+/// Human-readable message matching the Rust HostError Display output.
+pub fn HostError.message(err: HostError) -> str {
+    match err {
+        .Io { context, source } => "I/O error ($context): $source",
+        .Project(inner) => widevideo.project.ProjectError.message(inner),
+        .Engine(inner) => widevideo.core.EngineError.message(inner),
+        .Journal(reason) => "journal error: $reason",
+        .Session(reason) => "session error: $reason",
+        .Render(reason) => "render error: $reason",
+        .RenderCancelled(reason) => "render cancelled: $reason",
+        .Media(reason) => "media error: $reason",
+    }
+}
+
+pub fn HostError.io(context: str, source: str) -> HostError {
+    HostError.Io { context: context.clone(), source: source.clone() }
+}

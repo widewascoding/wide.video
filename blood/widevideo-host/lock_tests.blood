@@ -1,0 +1,102 @@
+namespace widevideo.host.lock
+
+// Ports of the lock.rs unit tests. Blood guards are released explicitly
+// (release_lock) instead of Rust's Drop.
+
+test "exclusive_lock_blocks_other_holders_and_recovers_after_drop" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-lock-test-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let registry = LockRegistry.new()
+
+        let first = lock_operation(mut registry, dir.clone())?
+        let first_info = SessionLock.info(first)
+        assert first_info.role == "operation"
+        let status = lock_status(registry, dir.clone())
+        assert status.enforced
+        assert status.held
+        assert status.pid == Option.Some(std.sys.Process.pid())
+
+        let nested = match lock_operation(mut registry, dir.clone()) {
+            .Ok(g) => g,
+            .Err(e) => {
+                release_lock(mut registry, move first)
+                fail e
+            },
+        }
+        let nested_info = SessionLock.info(nested)
+        assert nested_info.label == Option.Some("reentrant".clone())
+        release_lock(mut registry, move nested)
+
+        let blocked_msg = match lock_exclusive(
+            dir.clone(),
+            "operation".clone(),
+            Option.None,
+            Option.None,
+            Option.None,
+        ) {
+            .Ok(guard) => {
+                release_lock(mut registry, move guard)
+                "".clone()
+            },
+            .Err(err) => widevideo.host.HostError.message(err.clone()),
+        }
+        assert std.text.contains(blocked_msg.clone(), "locked by")
+
+        release_lock(mut registry, move first)
+        let status2 = lock_status(registry, dir.clone())
+        assert !status2.held
+        assert status2.stale
+        let second = lock_operation(mut registry, dir.clone())?
+        let second_info = SessionLock.info(second)
+        assert second_info.role == "operation"
+        release_lock(mut registry, move second)
+    }
+}
+
+test "authority_lock_is_reentrant_only_inside_its_own_process" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-auth-lock-test-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let registry = LockRegistry.new()
+
+        let authority = acquire_authority(mut registry, dir.clone(), "test-server".clone())?
+        let authority_info = SessionLock.info(authority)
+        assert authority_info.role == "server"
+
+        let second_msg = match acquire_authority(mut registry, dir.clone(), "second-server".clone()) {
+            .Ok(guard) => {
+                release_lock(mut registry, move guard)
+                "".clone()
+            },
+            .Err(err) => widevideo.host.HostError.message(err.clone()),
+        }
+        assert std.text.contains(second_msg.clone(), "already being served")
+
+        let reentrant = match lock_operation(mut registry, dir.clone()) {
+            .Ok(g) => g,
+            .Err(e) => {
+                release_lock(mut registry, move authority)
+                fail e
+            },
+        }
+        let reentrant_info = SessionLock.info(reentrant)
+        assert reentrant_info.label == Option.Some("reentrant".clone())
+        release_lock(mut registry, move reentrant)
+
+        let status = lock_status(registry, dir.clone())
+        assert status.held
+        match status.label {
+            Option.Some(label) => assert label == "test-server",
+            Option.None => assert false,
+        }
+        release_lock(mut registry, move authority)
+
+        let next = lock_operation(mut registry, dir.clone())?
+        let next_info = SessionLock.info(next)
+        assert next_info.role == "operation"
+        release_lock(mut registry, move next)
+    }
+}

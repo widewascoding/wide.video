@@ -1,0 +1,72 @@
+namespace widevideo.host.journal
+
+// Port of the journal.rs unit test.
+
+fn test_ops() -> Vec<widevideo.core.Operation> {
+    let ops: Vec<widevideo.core.Operation> = Vec.new()
+    ops.push(widevideo.core.Operation.SetZone(Option.None))
+    ops
+}
+
+test "append_is_append_only_and_roundtrips" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let t = std.test.TempDir.with_prefix("widevideo-journal-test-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = std.test.TempDir.join(t, "journal.jsonl")?
+
+        let meta: Map<str, str> = Map.new()
+        let first = JournalEntry {
+            seq: 1,
+            kind: EntryKind.Apply,
+            timestamp: 0,
+            base_revision: 0,
+            applied_revision: 1,
+            label: "step 1",
+            actor: "test",
+            operations: test_ops(),
+            inverse_ops: test_ops(),
+            metadata: meta.clone(),
+            idempotency_key: Option.None,
+            transaction_id: "tx-000001",
+        }
+        append_entry(path.clone(), first).value()?
+        let after_first = std.sys.Fs.read_text(path.clone())?
+        let second = JournalEntry {
+            seq: 2,
+            kind: EntryKind.Apply,
+            timestamp: 0,
+            base_revision: 1,
+            applied_revision: 2,
+            label: "step 2",
+            actor: "test",
+            operations: test_ops(),
+            inverse_ops: test_ops(),
+            metadata: meta.clone(),
+            idempotency_key: Option.None,
+            transaction_id: "tx-000002",
+        }
+        append_entry(path.clone(), second).value()?
+        let after_second = std.sys.Fs.read_text(path.clone())?
+        assert std.text.starts_with(after_second.clone(), after_first.clone())
+        assert std.text.count(after_second.clone(), "\n") == 2
+
+        let entries = read_entries(path.clone()).value()?
+        assert entries.len() == 2
+        assert entries[0].seq == 1
+        assert entries[1].seq == 2
+        assert entries[0].kind == EntryKind.Apply
+        assert entries[0].label == "step 1"
+        assert entries[0].actor == "test"
+        assert entries[0].base_revision == 0
+        assert entries[0].applied_revision == 1
+        assert entries[0].operations.len() == 1
+        assert entries[0].operations[0] == widevideo.core.Operation.SetZone(Option.None)
+        assert entries[0].inverse_ops.len() == 1
+        assert entries[0].metadata.len() == 0
+        assert entries[0].idempotency_key == Option.None
+        assert entries[0].transaction_id == "tx-000001"
+        assert entries[1].label == "step 2"
+        assert entries[1].operations[0] == widevideo.core.Operation.SetZone(Option.None)
+        assert entries[1].transaction_id == "tx-000002"
+    }
+}

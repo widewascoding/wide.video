@@ -1,0 +1,400 @@
+namespace widevideo.host.events
+
+// Durable session event log. Mirrors crates/widevideo-host/src/events.rs.
+
+pub const EVENTS_FILE: str = "events.jsonl"
+pub const EVENTS_PREV_FILE: str = "events.1.jsonl"
+pub const ROTATE_AFTER: u64 = 1000
+
+pub struct EventRecord {
+    seq: u64
+    timestamp: u64
+    kind: str
+    revision: Option<u64>
+    actor: Option<str>
+    label: Option<str>
+    transaction_id: Option<str>
+    data: std.json.Value
+}
+
+pub struct EventFields {
+    revision: Option<u64> = .None
+    actor: Option<str> = .None
+    label: Option<str> = .None
+    transaction_id: Option<str> = .None
+    data: std.json.Value = std.json.Value.Null
+}
+
+pub fn EventFields.default() -> EventFields {
+    EventFields {
+        revision: .None,
+        actor: .None,
+        label: .None,
+        transaction_id: .None,
+        data: .Null,
+    }
+}
+
+pub fn events_path(dir: str) -> str {
+    std.path.join(dir, EVENTS_FILE)
+}
+
+fn prev_events_path(dir: str) -> str {
+    std.path.join(dir, EVENTS_PREV_FILE)
+}
+
+fn io_from(context: str, err: std.sys.IoError) -> widevideo.host.HostError {
+    widevideo.host.HostError.Io { context: context.clone(), source: "${err}" }
+}
+
+/// Create an empty event log if the session does not have one yet.
+pub fn ensure_events(dir: str) -> Result<(), widevideo.host.HostError> needs { std.sys.Fs } {
+    let path = events_path(dir)
+    let exists = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        err => return .Err(io_from("failed to create ${path}", err)),
+    }
+    if !exists {
+        try {
+            std.sys.Fs.write(path.clone(), b"")?
+        } catch {
+            err => return .Err(io_from("failed to create ${path}", err)),
+        }
+    }
+    .Ok(())
+}
+
+fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let out: Option<std.json.Value> = try {
+        .Some(std.json.Value.get(v.clone(), key.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    out
+}
+
+fn json_obj(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = std.json.object()
+    for i in 0..entries.len() {
+        out.push(entries[i].0.clone(), entries[i].1.clone())
+    }
+    out.finish()
+}
+
+fn parse_event_line(line: str) -> Option<EventRecord> {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(line.clone())?)
+    } catch {
+        _ => .None,
+    }
+    let v = match parsed {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let seq_val = match json_get(v.clone(), "seq") {
+        .Some(n) => n.clone(),
+        .None => return .None,
+    }
+    let seq = match seq_val.as_u64() {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let ts_val = match json_get(v.clone(), "timestamp") {
+        .Some(n) => n.clone(),
+        .None => return .None,
+    }
+    let timestamp = match ts_val.as_u64() {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let kind_val = match json_get(v.clone(), "kind") {
+        .Some(k) => k.clone(),
+        .None => return .None,
+    }
+    let kind = match kind_val.as_str() {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let revision: Option<u64> = match json_get(v.clone(), "revision") {
+        .Some(n) => {
+            match n.as_u64() {
+                .Some(x) => Option.Some(x),
+                .None => return .None,
+            }
+        },
+        .None => .None,
+    }
+    let actor: Option<str> = match json_get(v.clone(), "actor") {
+        .Some(n) => {
+            match n.as_str() {
+                .Some(x) => Option.Some(x),
+                .None => return .None,
+            }
+        },
+        .None => .None,
+    }
+    let label: Option<str> = match json_get(v.clone(), "label") {
+        .Some(n) => {
+            match n.as_str() {
+                .Some(x) => Option.Some(x),
+                .None => return .None,
+            }
+        },
+        .None => .None,
+    }
+    let transaction_id: Option<str> = match json_get(v.clone(), "transaction_id") {
+        .Some(n) => {
+            match n.as_str() {
+                .Some(x) => Option.Some(x),
+                .None => return .None,
+            }
+        },
+        .None => .None,
+    }
+    let data = match json_get(v.clone(), "data") {
+        .Some(d) => d.clone(),
+        .None => std.json.Value.Null,
+    }
+    .Some(EventRecord {
+        seq: seq,
+        timestamp: timestamp,
+        kind: kind.clone(),
+        revision: revision,
+        actor: actor,
+        label: label,
+        transaction_id: transaction_id,
+        data: data,
+    })
+}
+
+fn event_json(e: EventRecord) -> str {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("seq".clone(), std.json.Value.from_u64(e.seq)))
+    entries.push(("timestamp".clone(), std.json.Value.from_u64(e.timestamp)))
+    entries.push(("kind".clone(), std.json.Value.Str { value: e.kind.clone() }))
+    match e.revision {
+        .Some(r) => entries.push(("revision".clone(), std.json.Value.from_u64(r))),
+        .None => (),
+    }
+    match e.actor {
+        .Some(a) => entries.push(("actor".clone(), std.json.Value.Str { value: a.clone() })),
+        .None => (),
+    }
+    match e.label {
+        .Some(a) => entries.push(("label".clone(), std.json.Value.Str { value: a.clone() })),
+        .None => (),
+    }
+    match e.transaction_id {
+        .Some(a) => entries.push(("transaction_id".clone(), std.json.Value.Str { value: a.clone() })),
+        .None => (),
+    }
+    entries.push(("data".clone(), e.data.clone()))
+    std.json.encode(json_obj(entries))
+}
+
+fn read_text_or_missing(path: str) -> Result<str, widevideo.host.HostError> needs { std.sys.Fs } {
+    let loaded: Result<str, widevideo.host.HostError> = try {
+        .Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => .Ok(""),
+        std.sys.IoError { kind: _, path: _ } => .Err(widevideo.host.HostError.Io { context: "failed to read ${path}", source: "I/O error" }),
+        std.Malformed { .. } => .Err(widevideo.host.HostError.Io { context: "failed to read ${path}", source: "stream did not contain valid UTF-8" }),
+    }
+    loaded
+}
+
+fn read_log_file(path: str) -> Result<Vec<EventRecord>, widevideo.host.HostError> needs { std.sys.Fs } {
+    let text = read_text_or_missing(path.clone())?
+    let events: Vec<EventRecord> = Vec.new()
+    let lines: Vec<str> = std.text.split(text.clone(), "\n")
+    let line_count = lines.len()
+    let ends_with_newline = std.text.ends_with(text.clone(), "\n")
+    for index in 0..line_count {
+        let raw = lines[index].clone()
+        let line = if std.text.ends_with(raw.clone(), "\r") {
+            raw[0..raw.len() - 1].clone()
+        } else {
+            raw.clone()
+        }
+        if std.text.trim(line.clone()).len() == 0 {
+            continue
+        }
+        let parsed = parse_event_line(line.clone())
+        match parsed {
+            .Some(event) => events.push(event),
+            .None => {
+                if index + 1 == line_count && !ends_with_newline {
+                    break
+                }
+                return .Err(widevideo.host.HostError.Session("${path} line ${index + 1}: invalid event"))
+            },
+        }
+    }
+    .Ok(events)
+}
+
+pub fn read_events(dir: str) -> Result<Vec<EventRecord>, widevideo.host.HostError> needs { std.sys.Fs } {
+    let events = read_log_file(prev_events_path(dir.clone()))?
+    let live = read_log_file(events_path(dir.clone()))?
+    for i in 0..live.len() {
+        events.push(live[i].clone())
+    }
+    .Ok(events)
+}
+
+fn now_unix() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        0
+    } else {
+        (ns / 1_000_000_000).to_u64()
+    }
+}
+
+/// Append one event to the session log and flush it to disk.
+pub fn append_event(
+    dir: str,
+    kind: str,
+    fields: EventFields,
+) -> Result<EventRecord, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock } {
+    let path = events_path(dir.clone())
+    let exists = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        err => return .Err(io_from("failed to open ${path}", err)),
+    }
+    if exists {
+        let stat = try {
+            std.sys.Fs.stat(path.clone())?
+        } catch {
+            err => return .Err(io_from("failed to open ${path}", err)),
+        }
+        let size = stat.len
+        let text = match read_text_or_missing(path.clone()) {
+            .Ok(v) => v.clone(),
+            .Err(e) => return .Err(e.clone()),
+        }
+        let count: u64 = 0
+        let lines = std.text.split(text.clone(), "\n")
+        for i in 0..lines.len() {
+            if std.text.trim(lines[i].clone()).len() > 0 {
+                count += 1
+            }
+        }
+        if size > 0 && count >= ROTATE_AFTER {
+            let prev = prev_events_path(dir.clone())
+            let prev_exists = try {
+                std.sys.Fs.exists(prev.clone())?
+            } catch {
+                err => return .Err(io_from("failed to open ${prev}", err)),
+            }
+            if prev_exists {
+                let _ = try { std.sys.Fs.remove(prev.clone())? } catch { _ => () }
+            }
+            let _ = try { std.sys.Fs.rename(path.clone(), prev.clone())? } catch { _ => () }
+        }
+    }
+    let existing = match read_events(dir.clone()) {
+        .Ok(v) => v.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let next_seq: u64 = 1
+    if existing.len() > 0 {
+        next_seq = existing[existing.len() - 1].seq + 1
+    }
+    let event = EventRecord {
+        seq: next_seq,
+        timestamp: now_unix(),
+        kind: kind.clone(),
+        revision: fields.revision,
+        actor: fields.actor.clone(),
+        label: fields.label.clone(),
+        transaction_id: fields.transaction_id.clone(),
+        data: fields.data.clone(),
+    }
+    let line = "${event_json(event.clone())}\n"
+    let still_exists = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        err => return .Err(io_from("failed to open ${path}", err)),
+    }
+    if !still_exists {
+        try {
+            std.sys.Fs.write(path.clone(), b"")?
+        } catch {
+            err => return .Err(io_from("failed to open ${path}", err)),
+        }
+    }
+    let fd = try {
+        std.sys.Fs.open(path.clone(), std.sys.OpenHow.Append)?
+    } catch {
+        err => return .Err(io_from("failed to open ${path}", err)),
+    }
+    let write_result: Result<(), widevideo.host.HostError> = try {
+        std.sys.Fs.write_all(fd, line)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        .Ok(())
+    } catch {
+        err => .Err(io_from("failed to append to ${path}", err)),
+    }
+    let close_result: Result<(), widevideo.host.HostError> = try {
+        std.sys.Fs.close(fd)?
+        .Ok(())
+    } catch {
+        err => .Err(io_from("failed to append to ${path}", err)),
+    }
+    write_result?
+    close_result?
+    .Ok(event)
+}
+
+/// Select events after `since` (exclusive), optionally filtered by kind.
+/// Returns (selected_events, next_since, latest_seq).
+pub fn select_events(
+    events: [EventRecord],
+    since: u64,
+    limit: u64,
+    kinds: Option<Vec<str>>,
+) -> (Vec<EventRecord>, u64, u64) {
+    let latest_seq: u64 = 0
+    if events.len() > 0 {
+        latest_seq = events[events.len() - 1].seq
+    }
+    let selected: Vec<EventRecord> = Vec.new()
+    let cursor = since
+    let capped = if limit < 1 { 1 } else { limit }
+    for i in 0..events.len() {
+        let event = events[i].clone()
+        if event.seq <= since {
+            continue
+        }
+        cursor = event.seq
+        let matches = match kinds {
+            .Some(list) => {
+                if list.len() == 0 {
+                    true
+                } else {
+                    let hit = false
+                    for j in 0..list.len() {
+                        if list[j] == event.kind {
+                            hit = true
+                        }
+                    }
+                    hit
+                }
+            },
+            .None => true,
+        }
+        if matches {
+            selected.push(event.clone())
+            if selected.len() >= capped {
+                break
+            }
+        }
+    }
+    if cursor < since {
+        cursor = since
+    }
+    (selected, cursor, latest_seq)
+}

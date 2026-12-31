@@ -1,0 +1,521 @@
+namespace widevideo.host.lock
+
+// Per-session exclusive authority lock. Mirrors crates/widevideo-host/src/lock.rs.
+// Blood has no mutable globals or Drop, so the in-process authority/thread
+// registries are an explicit LockRegistry value and guards are released with
+// release_lock instead of drop.
+
+pub const LOCK_FILE: str = "session.lock"
+pub const LOCK_OWNER_FILE: str = "session.lock.owner"
+
+pub struct LockInfo {
+    pid: u32
+    acquired_at: u64
+    role: str
+    label: Option<str>
+}
+
+pub struct LockStatus {
+    enforced: bool
+    held: bool
+    stale: bool
+    pid: Option<u32>
+    since: Option<u64>
+    role: Option<str>
+    label: Option<str>
+    note: str
+}
+
+pub struct LockRegistry {
+    authority: Vec<str>
+    threads: Vec<str>
+}
+
+pub fn LockRegistry.new() -> LockRegistry {
+    LockRegistry {
+        authority: Vec.new(),
+        threads: Vec.new(),
+    }
+}
+
+pub struct SessionLock {
+    info: LockInfo
+    file: Option<std.sys.Fs.Lock>
+    authority_key: Option<str>
+    thread_key: Option<str>
+}
+
+pub fn SessionLock.info(guard: SessionLock) -> LockInfo {
+    guard.info.clone()
+}
+
+fn io_from(context: str, err: std.sys.IoError) -> widevideo.host.HostError {
+    widevideo.host.HostError.Io { context: context.clone(), source: "${err}" }
+}
+
+fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    widevideo.host.codec.json_get(v, key)
+}
+
+pub fn lock_info_to_json(info: LockInfo) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("pid".clone(), std.json.Value.from_u64(info.pid.to_u64())))
+    entries.push(("acquired_at".clone(), std.json.Value.from_u64(info.acquired_at)))
+    entries.push(("role".clone(), std.json.Value.Str { value: info.role.clone() }))
+    match info.label {
+        Option.Some(l) => entries.push(("label".clone(), std.json.Value.Str { value: l.clone() })),
+        Option.None => (),
+    }
+    widevideo.host.codec.json_obj(entries)
+}
+
+fn lock_info_from_json(v: std.json.Value) -> Option<LockInfo> {
+    let pid_v = json_get(v.clone(), "pid")?
+    let pid_u = pid_v.as_u64()?
+    let acquired_at = json_get(v.clone(), "acquired_at")?.as_u64()?
+    let role = json_get(v.clone(), "role")?.as_str()?
+    let label: Option<str> = match json_get(v.clone(), "label") {
+        Option.Some(lv) => {
+            if lv.is_null() {
+                Option.None
+            } else {
+                Option.Some(lv.as_str()?)
+            }
+        },
+        Option.None => Option.None,
+    }
+    Option.Some(LockInfo {
+        pid: pid_u.to_u32(),
+        acquired_at: acquired_at,
+        role: role.clone(),
+        label: label,
+    })
+}
+
+pub fn lock_status_to_json(status: LockStatus) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("enforced".clone(), std.json.Value.Bool { value: status.enforced }))
+    entries.push(("held".clone(), std.json.Value.Bool { value: status.held }))
+    entries.push(("stale".clone(), std.json.Value.Bool { value: status.stale }))
+    match status.pid {
+        Option.Some(p) => entries.push(("pid".clone(), std.json.Value.from_u64(p.to_u64()))),
+        Option.None => (),
+    }
+    match status.since {
+        Option.Some(s) => entries.push(("since".clone(), std.json.Value.from_u64(s))),
+        Option.None => (),
+    }
+    match status.role {
+        Option.Some(r) => entries.push(("role".clone(), std.json.Value.Str { value: r.clone() })),
+        Option.None => (),
+    }
+    match status.label {
+        Option.Some(l) => entries.push(("label".clone(), std.json.Value.Str { value: l.clone() })),
+        Option.None => (),
+    }
+    entries.push(("note".clone(), std.json.Value.Str { value: status.note.clone() }))
+    widevideo.host.codec.json_obj(entries)
+}
+
+fn read_info(path: str) -> Option<LockInfo> needs { std.sys.Fs } {
+    let text: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let loaded = match text {
+        Option.Some(t) => t.clone(),
+        Option.None => return Option.None,
+    }
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(loaded.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        Option.Some(v) => lock_info_from_json(v),
+        Option.None => Option.None,
+    }
+}
+
+fn registry_key(dir: str) -> str needs { std.sys.Fs } {
+    let resolved: Option<str> = try {
+        Option.Some(std.sys.Fs.resolve(dir.clone())?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option.None,
+    }
+    match resolved {
+        Option.Some(v) => return v.clone(),
+        Option.None => (),
+    }
+    let parent: Option<str> = try {
+        Option.Some(std.path.parent(dir.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let name: Option<str> = try {
+        Option.Some(std.path.file_name(dir.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    match parent {
+        Option.Some(p) => {
+            match name {
+                Option.Some(n) => {
+                    let canon: Option<str> = try {
+                        Option.Some(std.sys.Fs.resolve(p.clone())?)
+                    } catch {
+                        std.sys.IoError { kind: _, path: _ } => Option.None,
+                    }
+                    match canon {
+                        Option.Some(c) => return std.path.join(c, n.clone()),
+                        Option.None => (),
+                    }
+                },
+                Option.None => (),
+            }
+        },
+        Option.None => (),
+    }
+    dir.clone()
+}
+
+fn registry_has(keys: Vec<str>, key: str) -> bool {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            return true
+        }
+    }
+    false
+}
+
+fn registry_push(mut keys: Vec<str>, key: str) -> bool {
+    if registry_has(keys, key.clone()) {
+        return false
+    }
+    keys.push(key.clone())
+    true
+}
+
+fn registry_remove(mut keys: Vec<str>, key: str) {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            try {
+                let _ = keys.remove(i)?
+            } catch {
+                std.NotFound { .. } => (),
+            }
+            return ()
+        }
+    }
+    ()
+}
+
+fn registry_contains(registry: LockRegistry, key: str) -> bool {
+    registry_has(registry.authority, key.clone()) || registry_has(registry.threads, key.clone())
+}
+
+fn make_status(
+    enforced: bool,
+    held: bool,
+    stale: bool,
+    info: Option<LockInfo>,
+    note: str,
+) -> LockStatus {
+    match info {
+        Option.Some(i) => LockStatus {
+            enforced: enforced,
+            held: held,
+            stale: stale,
+            pid: Option.Some(i.pid),
+            since: Option.Some(i.acquired_at),
+            role: Option.Some(i.role.clone()),
+            label: i.label.clone(),
+            note: note.clone(),
+        },
+        Option.None => LockStatus {
+            enforced: enforced,
+            held: held,
+            stale: stale,
+            pid: Option.None,
+            since: Option.None,
+            role: Option.None,
+            label: Option.None,
+            note: note.clone(),
+        },
+    }
+}
+
+fn lock_exclusive(
+    dir: str,
+    role: str,
+    label: Option<str>,
+    authority_key: Option<str>,
+    thread_key: Option<str>,
+) -> Result<SessionLock, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+    } catch {
+        err => return .Err(io_from("failed to create ${dir}", err)),
+    }
+    let path = std.path.join(dir.clone(), LOCK_FILE)
+    try {
+        let fd = std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadWriteCreate)?
+        std.sys.Fs.close(move fd)?
+    } catch {
+        err => return .Err(io_from("failed to open ${path}", err)),
+    }
+    let kind = std.sys.Fs.Lock.Kind.Exclusive
+    let lock_opt: Option<std.sys.Fs.Lock> = try {
+        std.sys.Fs.try_lock_path(path.clone(), kind)?
+    } catch {
+        err => return .Err(io_from("failed to lock ${path}", err)),
+    }
+    let file = match lock_opt {
+        Option.Some(l) => l,
+        Option.None => {
+            let owner_path = std.path.join(dir.clone(), LOCK_OWNER_FILE)
+            let existing = read_info(owner_path.clone())
+            let who = match existing {
+                Option.Some(info) => {
+                    let extra = match info.label {
+                        Option.Some(l) => ", ${l}",
+                        Option.None => "",
+                    }
+                    "pid ${info.pid} (${info.role}${extra})"
+                },
+                Option.None => "another process",
+            }
+            return .Err(widevideo.host.HostError.Session(
+                "session ${dir} is locked by ${who}; close the other editor or server first".clone(),
+            ))
+        },
+    }
+    let info = LockInfo {
+        pid: std.sys.Process.pid(),
+        acquired_at: widevideo.host.journal.now_unix(),
+        role: role.clone(),
+        label: label.clone(),
+    }
+    let owner_path = std.path.join(dir.clone(), LOCK_OWNER_FILE)
+    let owner_json = std.json.encode_pretty(lock_info_to_json(info.clone()))
+    let write_res: Result<(), widevideo.host.HostError> = try {
+        std.sys.Fs.write(owner_path.clone(), std.bytes.of_str(owner_json))?
+        .Ok(())
+    } catch {
+        err => .Err(io_from("failed to write ${owner_path}", err)),
+    }
+    match write_res {
+        .Ok(()) => (),
+        .Err(e) => {
+            std.sys.Fs.Lock.release(move file)
+            return .Err(e.clone())
+        },
+    }
+    // Informational PID inside the lock file; best effort.
+    let pid_line = "${info.pid}\n"
+    try {
+        let _ = std.sys.Fs.write(path.clone(), std.bytes.of_str(pid_line.clone()))?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => (),
+    }
+    .Ok(SessionLock {
+        info: info,
+        file: Option.Some(move file),
+        authority_key: authority_key.clone(),
+        thread_key: thread_key.clone(),
+    })
+}
+
+pub fn acquire_authority(
+    mut registry: LockRegistry,
+    dir: str,
+    label: str,
+) -> Result<SessionLock, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let key = registry_key(dir.clone())
+    if registry_has(registry.authority, key.clone()) {
+        return .Err(widevideo.host.HostError.Session(
+            "session ${dir} is already being served by this process".clone(),
+        ))
+    }
+    let guard = match lock_exclusive(
+        dir.clone(),
+        "server".clone(),
+        Option.Some(label.clone()),
+        Option.Some(key.clone()),
+        Option.None,
+    ) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(e.clone()),
+    }
+    registry_push(mut registry.authority, key.clone())
+    .Ok(guard)
+}
+
+pub fn lock_operation(
+    mut registry: LockRegistry,
+    dir: str,
+) -> Result<SessionLock, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let key = registry_key(dir.clone())
+    if registry_contains(registry, key.clone()) {
+        let info = LockInfo {
+            pid: std.sys.Process.pid(),
+            acquired_at: widevideo.host.journal.now_unix(),
+            role: "operation",
+            label: Option.Some("reentrant".clone()),
+        }
+        return .Ok(SessionLock {
+            info: info,
+            file: Option.None,
+            authority_key: Option.None,
+            thread_key: Option.None,
+        })
+    }
+    let last_err: Option<widevideo.host.HostError> = Option.None
+    let attempt: u64 = 0
+    while attempt < 25 {
+        let result = lock_exclusive(
+            dir.clone(),
+            "operation".clone(),
+            Option.None,
+            Option.None,
+            Option.Some(key.clone()),
+        )
+        match result {
+            .Ok(guard) => {
+                registry_push(mut registry.threads, key.clone())
+                return .Ok(guard)
+            },
+            .Err(err) => {
+                last_err = Option.Some(err.clone())
+            },
+        }
+        if attempt < 24 {
+            std.time.sleep(std.time.millis(20))
+        }
+        attempt += 1
+    }
+    match last_err {
+        Option.Some(err) => .Err(err.clone()),
+        Option.None => .Err(widevideo.host.HostError.Session(
+            "could not lock session ${dir}".clone(),
+        )),
+    }
+}
+
+pub fn release_lock(mut registry: LockRegistry, move guard: SessionLock) needs { std.sys.Fs } {
+    let SessionLock { file: file_opt, authority_key: auth, thread_key: thread, .. } = move guard
+    match auth {
+        Option.Some(key) => registry_remove(mut registry.authority, key.clone()),
+        Option.None => (),
+    }
+    match thread {
+        Option.Some(key) => registry_remove(mut registry.threads, key.clone()),
+        Option.None => (),
+    }
+    match move file_opt {
+        Option.Some(lock) => std.sys.Fs.Lock.release(move lock),
+        Option.None => (),
+    }
+}
+
+pub fn lock_status(
+    registry: LockRegistry,
+    dir: str,
+) -> LockStatus needs { std.sys.Fs, std.sys.Process } {
+    let path = std.path.join(dir.clone(), LOCK_FILE)
+    let owner_path = std.path.join(dir.clone(), LOCK_OWNER_FILE)
+    let key = registry_key(dir.clone())
+    if registry_contains(registry, key.clone()) {
+        let info = read_info(owner_path.clone())
+        match info {
+            Option.Some(i) => {
+                return make_status(
+                    true,
+                    true,
+                    false,
+                    Option.Some(i.clone()),
+                    "locked by this process (server authority)".clone(),
+                )
+            },
+            Option.None => {
+                return LockStatus {
+                    enforced: true,
+                    held: true,
+                    stale: false,
+                    pid: Option.Some(std.sys.Process.pid()),
+                    since: Option.None,
+                    role: Option.Some("server".clone()),
+                    label: Option.None,
+                    note: "locked by this process (server authority)".clone(),
+                }
+            },
+        }
+    }
+    let exists: bool = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !exists {
+        return make_status(true, false, false, Option.None, "session is not locked".clone())
+    }
+    let info = read_info(owner_path.clone())
+    let opened: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadWrite)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option.None,
+    }
+    match opened {
+        Option.None => make_status(
+            true,
+            false,
+            false,
+            Option.None,
+            "lock file exists but could not be opened".clone(),
+        ),
+        Option.Some(fd) => {
+            let close_res = try {
+                std.sys.Fs.close(move fd)?
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => (),
+            }
+            let kind = std.sys.Fs.Lock.Kind.Exclusive
+            let queried: Option<Option<std.sys.Fs.Lock>> = try {
+                Option.Some(std.sys.Fs.try_lock_path(path.clone(), kind)?)
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => Option.None,
+            }
+            match queried {
+                Option.None => make_status(
+                    true,
+                    false,
+                    false,
+                    info,
+                    "could not query the lock state".clone(),
+                ),
+                Option.Some(lock_opt) => {
+                    match lock_opt {
+                        Option.Some(lock) => {
+                            std.sys.Fs.Lock.release(move lock)
+                            make_status(
+                                true,
+                                false,
+                                true,
+                                info,
+                                "lock file left by a previous holder; the next writer can take it".clone(),
+                            )
+                        },
+                        Option.None => make_status(
+                            true,
+                            true,
+                            false,
+                            info,
+                            "session is locked by a live process".clone(),
+                        ),
+                    }
+                },
+            }
+        },
+    }
+}

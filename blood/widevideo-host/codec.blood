@@ -1,0 +1,116 @@
+namespace widevideo.host.codec
+
+// JSON codecs for host journal/session records. Mirrors the serde-derived
+// formats of widevideo-core model types. The operation codec grows as host
+// modules need more variants; SetZone is used by the journal tests now.
+
+pub fn json_obj(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = std.json.object()
+    for i in 0..entries.len() {
+        out.push(entries[i].0.clone(), entries[i].1.clone())
+    }
+    out.finish()
+}
+
+pub fn json_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let buf_items: buf<std.json.Value> = std.buf.new()
+    for i in 0..items.len() {
+        std.buf.push(mut buf_items, items[i].clone())
+    }
+    std.json.Value.List { items: buf_items }
+}
+
+pub fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let out: Option<std.json.Value> = try {
+        .Some(std.json.Value.get(v.clone(), key.clone())?)
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+pub fn json_items(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.new()
+            for i in 0..items.len() {
+                out.push(items[i].clone())
+            }
+            Option.Some(out)
+        },
+        _ => Option.None,
+    }
+}
+
+fn time_range_to_json(r: widevideo.core.TimeRange) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("start".clone(), std.json.Value.from_i64(r.start.get())))
+    entries.push(("duration".clone(), std.json.Value.from_i64(r.duration.get())))
+    json_obj(entries)
+}
+
+fn time_range_from_json(v: std.json.Value) -> Option<widevideo.core.TimeRange> {
+    let start_v = json_get(v.clone(), "start")?
+    let dur_v = json_get(v.clone(), "duration")?
+    let start = start_v.as_i64()?
+    let dur = dur_v.as_i64()?
+    Option.Some(widevideo.core.TimeRange.new(
+        widevideo.core.Frame.new(start),
+        widevideo.core.Frame.new(dur),
+    ))
+}
+
+/// Serialise one Operation in serde's internally tagged form.
+pub fn operation_to_json(op: widevideo.core.Operation) -> Option<std.json.Value> {
+    match op {
+        .SetZone(zone) => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "set_zone" }))
+            match zone {
+                .Some(r) => entries.push(("zone".clone(), time_range_to_json(r))),
+                .None => entries.push(("zone".clone(), std.json.Value.Null)),
+            }
+            Option.Some(json_obj(entries))
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn operation_from_json(v: std.json.Value) -> Option<widevideo.core.Operation> {
+    let tag_v = json_get(v.clone(), "op")?
+    let tag = tag_v.as_str()?
+    if tag == "set_zone" {
+        let zone: Option<widevideo.core.TimeRange> = match json_get(v.clone(), "zone") {
+            .Some(z) => {
+                if z.is_null() {
+                    Option.None
+                } else {
+                    match time_range_from_json(z) {
+                        .Some(r) => Option.Some(r),
+                        .None => return Option.None,
+                    }
+                }
+            },
+            .None => Option.None,
+        }
+        return Option.Some(widevideo.core.Operation.SetZone(zone))
+    }
+    Option.None
+}
+
+pub fn sort_string_entries(entries: Vec<(str, std.json.Value)>) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = entries.clone()
+    let n = out.len()
+    let i: u64 = 1
+    while i < n {
+        let current = out[i].clone()
+        let j = i
+        while j > 0 && std.text.cmp(out[j - 1].0.clone(), current.0.clone()) == std.Ordering.Greater {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = current.clone()
+        i += 1
+    }
+    out
+}

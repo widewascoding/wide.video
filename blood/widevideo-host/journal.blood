@@ -1,0 +1,399 @@
+namespace widevideo.host.journal
+
+// Append-only JSONL history journal. Mirrors crates/widevideo-host/src/journal.rs.
+
+@derive(Copy, Eq)
+pub enum EntryKind {
+    Apply
+    Undo
+    Redo
+}
+
+pub fn EntryKind.as_str(kind: EntryKind) -> str {
+    match kind {
+        .Apply => "apply",
+        .Undo => "undo",
+        .Redo => "redo",
+    }
+}
+
+pub fn EntryKind.from_str(text: str) -> Option<EntryKind> {
+    match text {
+        "apply" => Option.Some(EntryKind.Apply),
+        "undo" => Option.Some(EntryKind.Undo),
+        "redo" => Option.Some(EntryKind.Redo),
+        _ => Option.None,
+    }
+}
+
+pub struct JournalEntry {
+    seq: u64
+    kind: EntryKind
+    timestamp: u64
+    base_revision: u64
+    applied_revision: u64
+    label: str
+    actor: str
+    operations: Vec<widevideo.core.Operation>
+    inverse_ops: Vec<widevideo.core.Operation>
+    metadata: Map<str, str>
+    idempotency_key: Option<str>
+    transaction_id: str
+}
+
+pub fn JournalEntry.from_applied(
+    seq: u64,
+    kind: EntryKind,
+    base_revision: u64,
+    applied: widevideo.core.Applied,
+    metadata: Map<str, str>,
+) -> JournalEntry needs { std.sys.Clock } {
+    let tx_id = "tx-"
+    let seq_text = "${seq}"
+    let pad = 6 - seq_text.len()
+    for _ in 0..pad {
+        tx_id.push("0")
+    }
+    tx_id.push(seq_text)
+    JournalEntry {
+        seq: seq,
+        kind: kind,
+        timestamp: now_unix(),
+        base_revision: base_revision,
+        applied_revision: applied.revision,
+        label: applied.label.clone(),
+        actor: applied.actor.clone(),
+        operations: applied.operations.clone(),
+        inverse_ops: applied.inverse_ops.clone(),
+        metadata: metadata.clone(),
+        idempotency_key: .None,
+        transaction_id: tx_id.clone(),
+    }
+}
+
+pub fn now_unix() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        0
+    } else {
+        (ns / 1_000_000_000).to_u64()
+    }
+}
+
+pub struct JournalScan {
+    entries: Vec<JournalEntry>
+    torn_tail_bytes: u64
+    valid_bytes: u64
+}
+
+fn io_from(context: str, err: std.sys.IoError) -> widevideo.host.HostError {
+    widevideo.host.HostError.Io { context: context.clone(), source: "${err}" }
+}
+
+fn ops_to_json(ops: [widevideo.core.Operation]) -> Option<std.json.Value> {
+    let items: Vec<std.json.Value> = Vec.new()
+    for i in 0..ops.len() {
+        match widevideo.host.codec.operation_to_json(ops[i].clone()) {
+            .Some(v) => items.push(v),
+            .None => return Option.None,
+        }
+    }
+    Option.Some(widevideo.host.codec.json_list(items))
+}
+
+fn ops_from_json(v: std.json.Value) -> Option<Vec<widevideo.core.Operation>> {
+    let items = widevideo.host.codec.json_items(v)?
+    let out: Vec<widevideo.core.Operation> = Vec.new()
+    for i in 0..items.len() {
+        out.push(widevideo.host.codec.operation_from_json(items[i].clone())?)
+    }
+    Option.Some(out)
+}
+
+pub fn entry_to_json(e: JournalEntry) -> Option<str> {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("seq".clone(), std.json.Value.from_u64(e.seq)))
+    entries.push(("kind".clone(), std.json.Value.Str { value: EntryKind.as_str(e.kind) }))
+    entries.push(("timestamp".clone(), std.json.Value.from_u64(e.timestamp)))
+    entries.push(("base_revision".clone(), std.json.Value.from_u64(e.base_revision)))
+    entries.push(("applied_revision".clone(), std.json.Value.from_u64(e.applied_revision)))
+    entries.push(("label".clone(), std.json.Value.Str { value: e.label.clone() }))
+    entries.push(("actor".clone(), std.json.Value.Str { value: e.actor.clone() }))
+    match ops_to_json(e.operations) {
+        .Some(v) => entries.push(("operations".clone(), v)),
+        .None => return Option.None,
+    }
+    match ops_to_json(e.inverse_ops) {
+        .Some(v) => entries.push(("inverse_ops".clone(), v)),
+        .None => return Option.None,
+    }
+    let meta_entries: Vec<(str, std.json.Value)> = Vec.new()
+    let raw_meta = e.metadata.entries()
+    for i in 0..raw_meta.len() {
+        meta_entries.push((
+            raw_meta[i].0.clone(),
+            std.json.Value.Str { value: raw_meta[i].1.clone() },
+        ))
+    }
+    let sorted_meta = widevideo.host.codec.sort_string_entries(meta_entries)
+    entries.push(("metadata".clone(), widevideo.host.codec.json_obj(sorted_meta)))
+    match e.idempotency_key {
+        .Some(k) => entries.push(("idempotency_key".clone(), std.json.Value.Str { value: k.clone() })),
+        .None => (),
+    }
+    entries.push(("transaction_id".clone(), std.json.Value.Str { value: e.transaction_id.clone() }))
+    Option.Some(std.json.encode(widevideo.host.codec.json_obj(entries)))
+}
+
+pub fn entry_from_json(v: std.json.Value) -> Option<JournalEntry> {
+    let seq = widevideo.host.codec.json_get(v.clone(), "seq")?.as_u64()?
+    let kind_v = widevideo.host.codec.json_get(v.clone(), "kind")?
+    let kind = EntryKind.from_str(kind_v.as_str()?)?
+    let timestamp = widevideo.host.codec.json_get(v.clone(), "timestamp")?.as_u64()?
+    let base_revision = widevideo.host.codec.json_get(v.clone(), "base_revision")?.as_u64()?
+    let applied_revision = widevideo.host.codec.json_get(v.clone(), "applied_revision")?.as_u64()?
+    let label = widevideo.host.codec.json_get(v.clone(), "label")?.as_str()?
+    let actor = widevideo.host.codec.json_get(v.clone(), "actor")?.as_str()?
+    let ops_v = widevideo.host.codec.json_get(v.clone(), "operations")?
+    let operations = ops_from_json(ops_v)?
+    let inv_v = widevideo.host.codec.json_get(v.clone(), "inverse_ops")?
+    let inverse_ops = ops_from_json(inv_v)?
+    let metadata: Map<str, str> = Map.new()
+    match widevideo.host.codec.json_get(v.clone(), "metadata") {
+        .Some(mv) => match mv {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let val = values[i].as_str()?
+                    metadata.put(keys[i].clone(), val.clone())
+                }
+            },
+            _ => return Option.None,
+        },
+        .None => (),
+    }
+    let idempotency_key: Option<str> = match widevideo.host.codec.json_get(v.clone(), "idempotency_key") {
+        .Some(kv) => {
+            if kv.is_null() {
+                .None
+            } else {
+                Option.Some(kv.as_str()?)
+            }
+        },
+        .None => .None,
+    }
+    let transaction_id = match widevideo.host.codec.json_get(v.clone(), "transaction_id") {
+        .Some(tv) => {
+            if tv.is_null() {
+                ""
+            } else {
+                tv.as_str()?
+            }
+        },
+        .None => "",
+    }
+    Option.Some(JournalEntry {
+        seq: seq,
+        kind: kind,
+        timestamp: timestamp,
+        base_revision: base_revision,
+        applied_revision: applied_revision,
+        label: label.clone(),
+        actor: actor.clone(),
+        operations: operations.clone(),
+        inverse_ops: inverse_ops.clone(),
+        metadata: metadata.clone(),
+        idempotency_key: idempotency_key,
+        transaction_id: transaction_id.clone(),
+    })
+}
+
+fn parse_entry_line(line: str) -> Option<JournalEntry> {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(line.clone())?)
+    } catch {
+        _ => .None,
+    }
+    match parsed {
+        .Some(v) => entry_from_json(v),
+        .None => Option.None,
+    }
+}
+
+fn read_text_or_empty(path: str) -> Result<str, widevideo.host.HostError> needs { std.sys.Fs } {
+    let loaded: Result<str, widevideo.host.HostError> = try {
+        .Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => .Ok(""),
+        std.sys.IoError { kind: _, path: _ } => .Err(widevideo.host.HostError.Io { context: "failed to read ${path}", source: "I/O error" }),
+        std.Malformed { .. } => .Err(widevideo.host.HostError.Io { context: "failed to read ${path}", source: "stream did not contain valid UTF-8" }),
+    }
+    loaded
+}
+
+fn first_chars(text: str, max: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    for ch in text.chars() {
+        if count >= max {
+            break
+        }
+        std.text.push_char(mut out, ch)
+        count += 1
+    }
+    out
+}
+
+/// Scan a journal, tolerating a crash-torn final line.
+pub fn scan_entries(path: str) -> Result<JournalScan, widevideo.host.HostError> needs { std.sys.Fs } {
+    let text = match read_text_or_empty(path.clone()) {
+        .Ok(v) => v.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let entries: Vec<JournalEntry> = Vec.new()
+    let offset: u64 = 0
+    let valid_bytes: u64 = 0
+    let line_no: u64 = 0
+    while offset < text.len() {
+        let rest = text[offset..].clone()
+        let found: Option<u64> = try {
+            .Some(std.text.find(rest.clone(), "\n")?)
+        } catch {
+            _ => .None,
+        }
+        let newline: u64 = match found {
+            .Some(i) => i,
+            .None => rest.len(),
+        }
+        let terminated = match found {
+            .Some(_) => true,
+            .None => false,
+        }
+        let next_offset = if terminated { offset + newline + 1 } else { text.len() }
+        let raw_line = rest[0..newline].clone()
+        let line = if std.text.ends_with(raw_line.clone(), "\r") {
+            raw_line[0..raw_line.len() - 1].clone()
+        } else {
+            raw_line.clone()
+        }
+        if std.text.trim(line.clone()).len() == 0 {
+            if terminated {
+                valid_bytes = next_offset
+                offset = next_offset
+                continue
+            }
+            return .Ok(JournalScan {
+                entries: entries.clone(),
+                torn_tail_bytes: 0,
+                valid_bytes: valid_bytes,
+            })
+        }
+        line_no += 1
+        let parsed = parse_entry_line(line.clone())
+        match parsed {
+            .Some(entry) => {
+                entries.push(entry)
+                valid_bytes = next_offset
+                offset = next_offset
+            },
+            .None => {
+                if !terminated {
+                    return .Ok(JournalScan {
+                        entries: entries.clone(),
+                        torn_tail_bytes: text.len() - offset,
+                        valid_bytes: valid_bytes,
+                    })
+                }
+                let reason = "${path} line ${line_no}: not a valid journal entry: ${first_chars(line.clone(), 80)}"
+                return .Err(widevideo.host.HostError.Journal(reason.clone()))
+            },
+        }
+    }
+    .Ok(JournalScan {
+        entries: entries.clone(),
+        torn_tail_bytes: 0,
+        valid_bytes: text.len(),
+    })
+}
+
+/// Read all complete journal entries, ignoring an unterminated torn final line.
+pub fn read_entries(path: str) -> Result<Vec<JournalEntry>, widevideo.host.HostError> needs { std.sys.Fs } {
+    let scan = match scan_entries(path.clone()) {
+        .Ok(v) => v.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    .Ok(scan.entries.clone())
+}
+
+/// Truncate a torn final line left by an interrupted append.
+pub fn truncate_torn_tail(path: str) -> Result<u64, widevideo.host.HostError> needs { std.sys.Fs } {
+    let scan = match scan_entries(path.clone()) {
+        .Ok(v) => v.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    if scan.torn_tail_bytes == 0 {
+        return .Ok(0)
+    }
+    let fd = try {
+        std.sys.Fs.open(path.clone(), std.sys.OpenHow.WriteOnly)?
+    } catch {
+        err => return .Err(io_from("failed to open ${path}", err)),
+    }
+    let op_result: Result<(), widevideo.host.HostError> = try {
+        std.sys.Fs.truncate(fd, scan.valid_bytes)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        .Ok(())
+    } catch {
+        err => .Err(io_from("failed to truncate ${path}", err)),
+    }
+    let close_result: Result<(), widevideo.host.HostError> = try {
+        std.sys.Fs.close(fd)?
+        .Ok(())
+    } catch {
+        err => .Err(io_from("failed to truncate ${path}", err)),
+    }
+    op_result?
+    close_result?
+    .Ok(scan.torn_tail_bytes)
+}
+
+/// Append one entry as a single JSON line and flush it to disk.
+pub fn append_entry(path: str, entry: JournalEntry) -> Result<(), widevideo.host.HostError> needs { std.sys.Fs } {
+    let encoded = match entry_to_json(entry.clone()) {
+        .Some(v) => v.clone(),
+        .None => return .Err(widevideo.host.HostError.Journal("failed to serialise entry".clone())),
+    }
+    let line = "${encoded}\n"
+    let exists = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        err => return .Err(io_from("failed to open ${path}", err)),
+    }
+    if !exists {
+        try {
+            std.sys.Fs.write(path.clone(), b"")?
+        } catch {
+            err => return .Err(io_from("failed to open ${path}", err)),
+        }
+    }
+    let fd = try {
+        std.sys.Fs.open(path.clone(), std.sys.OpenHow.Append)?
+    } catch {
+        err => return .Err(io_from("failed to open ${path}", err)),
+    }
+    let write_result: Result<(), widevideo.host.HostError> = try {
+        std.sys.Fs.write_all(fd, line)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        .Ok(())
+    } catch {
+        err => .Err(io_from("failed to append to ${path}", err)),
+    }
+    let close_result: Result<(), widevideo.host.HostError> = try {
+        std.sys.Fs.close(fd)?
+        .Ok(())
+    } catch {
+        err => .Err(io_from("failed to append to ${path}", err)),
+    }
+    write_result?
+    close_result?
+    .Ok(())
+}
