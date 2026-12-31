@@ -1,0 +1,438 @@
+namespace widevideo.core
+
+// SubRip (`.srt`) caption parsing and formatting.
+//
+// Captions are plain text with frame-accurate start/end times. SRT itself
+// stores millisecond timestamps, so conversion rounds to the nearest frame at
+// the project frame rate. Only text is carried (simple inline HTML tags and
+// the common entities are unwrapped).
+
+/// A single caption cue. `end` is exclusive, matching `TimeRange` semantics.
+@derive(Eq)
+pub struct CaptionCue {
+    pub start: Frame
+    pub end: Frame
+    pub text: str
+}
+
+@derive(Eq)
+pub enum SrtError {
+    BadTiming(str)
+    EmptyRange { cue: u64 }
+    EmptyText { cue: u64 }
+    OutOfRange { cue: u64 }
+}
+
+pub fn SrtError.message(err: SrtError) -> str {
+    match err {
+        .BadTiming(text) => "SRT timing line is malformed: $text",
+        .EmptyRange { cue } => "SRT cue $cue ends at or before it starts",
+        .EmptyText { cue } => "SRT cue $cue has no text",
+        .OutOfRange { cue } => "SRT cue $cue time is out of range",
+    }
+}
+
+fn rounded_div_i64(num: i64, den: i64) -> i64 {
+    if den == 0 {
+        return 0
+    }
+    if num >= 0 {
+        (num + den / 2) / den
+    } else {
+        -((-num + den / 2) / den)
+    }
+}
+
+fn mul_div_round_big(a: i64, mul: i64, div: i64) -> Option<i64> {
+    let product: Option<i64> = try {
+        .Some(a.checked_mul(mul)?)
+    } catch {
+        _ => .None,
+    }
+    match product {
+        .Some(p) => .Some(rounded_div_i64(p, div)),
+        .None => .Some(std.f64.round(a.to_f64() * mul.to_f64() / div.to_f64()).to_i64()),
+    }
+}
+
+fn push_two_digits(mut out: str, value: i64) {
+    if value < 10 {
+        out.push("0")
+    }
+    std.text.push_i64(mut out, value)
+}
+
+fn push_three_digits(mut out: str, value: i64) {
+    if value < 100 {
+        out.push("0")
+    }
+    if value < 10 {
+        out.push("0")
+    }
+    std.text.push_i64(mut out, value)
+}
+
+/// Convert a frame index to SRT milliseconds (`HH:MM:SS,mmm`).
+pub fn srt_timestamp(frame: Frame, rate: FrameRate) -> str {
+    let total_ms: i64 = 0
+    let mul = 1000 * rate.den.to_i64()
+    match mul_div_round_big(frame.raw, mul, rate.num.to_i64()) {
+        .Some(v) => {
+            if v > 0 {
+                total_ms = v
+            }
+        },
+        .None => (),
+    }
+    let ms = total_ms % 1000
+    let total_secs = total_ms / 1000
+    let secs = total_secs % 60
+    let mins = (total_secs / 60) % 60
+    let hours = total_secs / 3600
+    let out = ""
+    push_two_digits(mut out, hours)
+    out.push(":")
+    push_two_digits(mut out, mins)
+    out.push(":")
+    push_two_digits(mut out, secs)
+    out.push(",")
+    push_three_digits(mut out, ms)
+    out
+}
+
+/// Parse an SRT timestamp (`HH:MM:SS,mmm`; a dot is accepted for the
+/// milliseconds separator) into milliseconds since the start.
+pub fn parse_srt_timestamp(raw: str) -> Option<i64> {
+    let text = std.text.trim(raw)
+    let sep: Option<u64> = .None
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 44 || b == 46 {
+            sep = .Some(i)
+        }
+    }
+    let pos = match sep {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let clock = text[..pos].clone()
+    let ms_part = text[pos + 1..].clone()
+    let parts = std.text.split(clock, ":")
+    if parts.len() != 3 {
+        return .None
+    }
+    let h_text = std.text.trim(parts[0])
+    let m_text = std.text.trim(parts[1])
+    let s_text = std.text.trim(parts[2])
+    let hours: i64 = match parse_i64_option(h_text) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let minutes: i64 = match parse_i64_option(m_text) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let seconds: i64 = match parse_i64_option(s_text) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if hours < 0 || minutes < 0 || minutes >= 60 || seconds < 0 || seconds >= 60 {
+        return .None
+    }
+    let ms_text = std.text.trim(ms_part)
+    if ms_text.len() != 3 {
+        return .None
+    }
+    for i in 0..3 {
+        if !std.text.is_ascii_digit(ms_text.byte(i)) {
+            return .None
+        }
+    }
+    let ms: i64 = match parse_i64_option(ms_text) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(((hours * 60 + minutes) * 60 + seconds) * 1000 + ms)
+}
+
+fn ms_to_frame(ms: i64, rate: FrameRate) -> Option<Frame> {
+    match mul_div_round_big(ms, rate.num.to_i64(), 1000 * rate.den.to_i64()) {
+        .Some(frame) => .Some(Frame.new(frame)),
+        .None => .None,
+    }
+}
+
+fn is_simple_markup_tag(inner: str) -> bool {
+    let trimmed = std.text.trim(inner)
+    let lower = std.text.ascii_lower_str(trimmed)
+    if std.text.starts_with(lower, "/") {
+        let rest = std.text.trim(lower[1..])
+        return rest == "i" || rest == "b" || rest == "u" || rest == "font"
+    }
+    if lower == "i" || lower == "b" || lower == "u" || lower == "font" {
+        return true
+    }
+    std.text.starts_with(lower, "font ")
+}
+
+/// Unwrap the limited inline markup SRT files commonly use (`<i>`, `<b>`,
+/// `<u>`, `<font ...>` tags and `&amp;`/`&lt;`/`&gt;` entities). Any other
+/// angle-bracketed text (like `a < b` or `<angle>`) is kept literally.
+fn clean_caption_text(raw: str) -> str {
+    let chars: Vec<std.text.Char> = Vec.new()
+    for ch in raw.chars() {
+        chars.push(ch)
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        if c == 60 {
+            let j = i + 1
+            let found = false
+            while j < chars.len() {
+                if chars[j] == 62 {
+                    found = true
+                    break
+                }
+                j += 1
+            }
+            if found {
+                let inner = ""
+                for k in i + 1..j {
+                    std.text.push_char(mut inner, chars[k])
+                }
+                if is_simple_markup_tag(inner) {
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        std.text.push_char(mut out, c)
+        i += 1
+    }
+    let a = std.text.replace(out, "&lt;", "<")
+    let b = std.text.replace(a, "&gt;", ">")
+    let final_text = std.text.replace(b, "&amp;", "&")
+    final_text.clone()
+}
+
+fn flush_block(
+    mut block: Vec<str>,
+    rate: FrameRate,
+    cue_index: u64,
+    mut cues: Vec<CaptionCue>,
+) -> Result<u64, SrtError> {
+    while block.len() > 0 && std.text.trim(block[block.len() - 1]).len() == 0 {
+        block.truncate(block.len() - 1)
+    }
+    if block.len() == 0 {
+        return .Ok(cue_index)
+    }
+    let cue_no = cue_index + 1
+    let lines: Vec<str> = Vec.new()
+    for i in 0..block.len() {
+        lines.push(std.text.trim_end(block[i]).clone())
+    }
+    let line_index: Option<u64> = .None
+    for i in 0..lines.len() {
+        if std.text.contains(lines[i], "-->") {
+            if line_index is .None {
+                line_index = .Some(i)
+            }
+        }
+    }
+    match line_index {
+        .None => {
+            let joined = ""
+            for i in 0..block.len() {
+                if i > 0 {
+                    joined.push(" / ")
+                }
+                joined.push(block[i])
+            }
+            .Err(.BadTiming(joined))
+        },
+        .Some(at) => {
+            let timing = std.text.trim(lines[at]).clone()
+            let pair: std.text.Pair = try {
+                std.text.split_once(timing, "-->")?
+            } catch {
+                _ => return .Err(.BadTiming(timing)),
+            }
+            let start_raw = pair.before
+            let rest = pair.after
+            let words = std.text.split_whitespace(rest)
+            let end_raw = if words.len() > 0 { words[0].clone() } else { "" }
+            let start_ms: i64 = match parse_srt_timestamp(start_raw) {
+                .Some(v) => v,
+                .None => return .Err(.BadTiming(timing)),
+            }
+            let end_ms: i64 = match parse_srt_timestamp(end_raw) {
+                .Some(v) => v,
+                .None => return .Err(.BadTiming(timing)),
+            }
+            let start: Frame = match ms_to_frame(start_ms, rate) {
+                .Some(f) => f,
+                .None => return .Err(.OutOfRange { cue: cue_no }),
+            }
+            let end: Frame = match ms_to_frame(end_ms, rate) {
+                .Some(f) => f,
+                .None => return .Err(.OutOfRange { cue: cue_no }),
+            }
+            if end.raw <= start.raw {
+                return .Err(.EmptyRange { cue: cue_no })
+            }
+            let text = ""
+            for i in at + 1..lines.len() {
+                if i > at + 1 {
+                    text.push("\n")
+                }
+                text.push(clean_caption_text(lines[i]))
+            }
+            let trimmed = std.text.trim_end(std.text.trim_matches(text, "\n"))
+            if std.text.trim(trimmed).len() == 0 {
+                return .Err(.EmptyText { cue: cue_no })
+            }
+            cues.push(CaptionCue { start: start, end: end, text: trimmed.clone() })
+            block.clear()
+            .Ok(cue_no)
+        },
+    }
+}
+
+/// Parse an SRT document into cues expressed in frames at `rate`.
+///
+/// Blocks are separated by blank lines; the numeric index line is optional,
+/// and cues may arrive out of order (they are kept in file order). Text lines
+/// are joined with `\n`, inline tags are stripped and empty cues are rejected.
+pub fn parse_srt(input: str, rate: FrameRate) -> Result<Vec<CaptionCue>, SrtError> {
+    let body = if std.text.starts_with(input, "\u{feff}") { input[3..].clone() } else { input.clone() }
+    let no_crlf = std.text.replace(body, "\r\n", "\n")
+    let normalized = std.text.replace(no_crlf, "\r", "\n")
+    let cues: Vec<CaptionCue> = Vec.new()
+    let block: Vec<str> = Vec.new()
+    let cue_index: u64 = 0
+    let source_lines = std.text.split(normalized, "\n")
+    for i in 0..source_lines.len() {
+        let line = source_lines[i]
+        if std.text.trim(line).len() == 0 {
+            cue_index = flush_block(mut block, rate, cue_index, mut cues)?
+        } else {
+            block.push(line.clone())
+        }
+    }
+    cue_index = flush_block(mut block, rate, cue_index, mut cues)?
+    let _ = cue_index
+    .Ok(cues)
+}
+
+/// Format cues as an SRT document, numbered sequentially in the given order.
+/// Cue ranges must be positive (an invalid range is clamped to one frame).
+pub fn format_srt(cues: [CaptionCue], rate: FrameRate) -> str {
+    let out = ""
+    for i in 0..cues.len() {
+        let cue = cues[i]
+        let end = if cue.end.raw > cue.start.raw {
+            cue.end
+        } else {
+            Frame.new(cue.start.raw + 1)
+        }
+        if out.len() > 0 {
+            out.push("\n")
+        }
+        std.text.push_u64(mut out, i + 1)
+        out.push("\n")
+        out.push(srt_timestamp(cue.start, rate))
+        out.push(" --> ")
+        out.push(srt_timestamp(end, rate))
+        out.push("\n")
+        out.push(cue.text.clone())
+        out.push("\n")
+    }
+    out
+}
+
+fn srt_test_rate() -> FrameRate {
+    FrameRate { num: 25, den: 1 }
+}
+
+fn ok_cues(result: Result<Vec<CaptionCue>, SrtError>) -> Vec<CaptionCue> {
+    match result {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            let empty: Vec<CaptionCue> = Vec.new()
+            empty
+        },
+    }
+}
+
+fn cue_at(start: i64, end: i64, text: str) -> CaptionCue {
+    CaptionCue { start: Frame.new(start), end: Frame.new(end), text: text.clone() }
+}
+
+test "format then parse round trips cues exactly" {
+    let cues: Vec<CaptionCue> = Vec.new()
+    cues.push(cue_at(0, 50, "Héllo Ω — 世界"))
+    cues.push(cue_at(75, 125, "Second line\nwith <angle> & amp"))
+    let srt = format_srt(cues, srt_test_rate())
+    assert std.text.starts_with(srt, "1\n00:00:00,000 --> 00:00:02,000\nHéllo Ω — 世界\n")
+    assert std.text.contains(srt, "2\n00:00:03,000 --> 00:00:05,000\nSecond line\nwith <angle> & amp\n")
+    let parsed = ok_cues(parse_srt(srt, srt_test_rate()))
+    assert parsed.len() == cues.len()
+    for i in 0..cues.len() {
+        assert parsed[i].start.raw == cues[i].start.raw
+        assert parsed[i].end.raw == cues[i].end.raw
+        assert parsed[i].text == cues[i].text
+    }
+}
+
+test "parse accepts optional index crlf bom dot timestamps and markup" {
+    let input = "\u{feff}1\r\n00:00:01.000 --> 00:00:02.500 X1:10 X2:20\r\n<i>Italic</i> &amp; <b>bold</b>\r\n\r\n\r\n00:00:03,000 --> 00:00:04,000\r\nNo index line\r\n"
+    let cues = ok_cues(parse_srt(input, srt_test_rate()))
+    assert cues.len() == 2
+    assert cues[0].start.raw == 25
+    assert cues[0].end.raw == 63
+    assert cues[0].text == "Italic & bold"
+    assert cues[1].start.raw == 75
+    assert cues[1].end.raw == 100
+    assert cues[1].text == "No index line"
+}
+
+test "parse rejects malformed empty and reversed cues" {
+    match parse_srt("1\n00:00:00 --> 00:00:01\nBad\n", srt_test_rate()) {
+        .Err(.BadTiming(_)) => (),
+        _ => assert false,
+    }
+    match parse_srt("1\n00:00:02,000 --> 00:00:02,000\nZero\n", srt_test_rate()) {
+        .Err(err) => assert err == SrtError.EmptyRange { cue: 1 },
+        .Ok(_) => assert false,
+    }
+    match parse_srt("1\n00:00:01,000 --> 00:00:02,000\n\n", srt_test_rate()) {
+        .Err(err) => assert err == SrtError.EmptyText { cue: 1 },
+        .Ok(_) => assert false,
+    }
+    match parse_srt("1\n00:00:01,000 --> 00:00:02,000\n   \n", srt_test_rate()) {
+        .Err(err) => assert err == SrtError.EmptyText { cue: 1 },
+        .Ok(_) => assert false,
+    }
+    let literal = ok_cues(parse_srt("1\n00:00:01,000 --> 00:00:02,000\na < b and <angle>\n", srt_test_rate()))
+    assert literal.len() == 1
+    assert literal[0].text == "a < b and <angle>"
+    assert ok_cues(parse_srt("", srt_test_rate())).len() == 0
+    assert parse_srt_timestamp("00:01:02,500") == .Some(62500)
+    assert parse_srt_timestamp("00:61:02,500") is .None
+    assert parse_srt_timestamp("garbage") is .None
+}
+
+test "ntsc rates round trip within one frame" {
+    let rate = FrameRate { num: 30000, den: 1001 }
+    let cues: Vec<CaptionCue> = Vec.new()
+    cues.push(cue_at(30, 90, "Cue"))
+    let srt = format_srt(cues, rate)
+    let parsed = ok_cues(parse_srt(srt, rate))
+    assert parsed.len() == 1
+    assert parsed[0].start.raw == 30
+    assert parsed[0].end.raw == 90
+    assert parsed[0].text == "Cue"
+}
