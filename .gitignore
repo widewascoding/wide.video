@@ -1,6 +1,7 @@
 /target/
 /artifacts/
 /.cargo/
+/.blood/
 *.tmp
 /.qt/
 /build/

@@ -1,0 +1,18 @@
+Render a project range through MLT (`melt`) as an oracle or draft
+
+Usage: widevideo.exe render [OPTIONS] --out <OUT> <PROJECT>
+
+Arguments:
+  <PROJECT>  
+
+Options:
+  -o, --out <OUT>          
+      --start <START>      [default: 0]
+      --frames <FRAMES>    Number of frames to render (the render range is [start, start+frames)) [default: 25]
+      --preset <PRESET>    [default: ultrafast]
+      --crf <CRF>          [default: 28]
+      --melt <MELT>        Path to melt.exe. Defaults to WIDEVIDEO_MELT, bundled media/bin, the installed Kdenlive build, or PATH
+      --ffprobe <FFPROBE>  Path to ffprobe.exe. Defaults to WIDEVIDEO_FFPROBE, sibling of melt, or PATH
+      --no-audio           
+      --json               
+  -h, --help               Print help

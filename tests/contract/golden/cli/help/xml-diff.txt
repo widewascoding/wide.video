@@ -1,0 +1,10 @@
+Compare the canonical XML of two Kdenlive projects
+
+Usage: widevideo.exe xml-diff <LEFT> <RIGHT>
+
+Arguments:
+  <LEFT>   
+  <RIGHT>  
+
+Options:
+  -h, --help  Print help

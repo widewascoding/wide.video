@@ -1,0 +1,14 @@
+Measure host latency on a session: status, timeline inspect, edit commit/undo, preview still (melt) and a playback chunk. Read-only unless the edit probe commits one 1-frame trim and immediately undoes it
+
+Usage: widevideo.exe perf [OPTIONS] <SESSION>
+
+Arguments:
+  <SESSION>  Session directory created by `widevideo session init`
+
+Options:
+      --frame <FRAME>    Timeline frame used for the preview still and playback probes [default: 0]
+      --width <WIDTH>    Preview still width in pixels (32..=1920) [default: 640]
+      --frames <FRAMES>  Frames rendered by the playback-chunk probe [default: 12]
+      --skip-render      Skip the melt-backed preview still and playback-chunk probes
+      --json             
+  -h, --help             Print help

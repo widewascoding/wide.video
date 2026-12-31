@@ -1,0 +1,12 @@
+Export the session timeline as a Final Cut Pro XML (FCPXML 1.10) library document
+
+Usage: widevideo.exe fcpxml [OPTIONS] <SESSION>
+
+Arguments:
+  <SESSION>  Session directory created by `widevideo session init`
+
+Options:
+      --out <OUT>      Output .fcpxml path (default: timeline.fcpxml inside the session)
+      --title <TITLE>  Override the event/project name (default: project name)
+      --json           
+  -h, --help           Print help

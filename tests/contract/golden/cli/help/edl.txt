@@ -1,0 +1,12 @@
+Export the session timeline as a CMX3600 EDL cut list
+
+Usage: widevideo.exe edl [OPTIONS] <SESSION>
+
+Arguments:
+  <SESSION>  Session directory created by `widevideo session init`
+
+Options:
+      --out <OUT>      Output .edl path (default: timeline.edl inside the session)
+      --title <TITLE>  Override the TITLE header (default: project name)
+      --json           
+  -h, --help           Print help

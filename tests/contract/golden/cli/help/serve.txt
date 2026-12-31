@@ -1,0 +1,10 @@
+Serve a session over local IPC (newline-delimited JSON-RPC 2.0 on 127.0.0.1 with token handshake)
+
+Usage: widevideo.exe serve [OPTIONS] <SESSION>
+
+Arguments:
+  <SESSION>  
+
+Options:
+      --port <PORT>  Loopback port (0 picks a free port) [default: 0]
+  -h, --help         Print help

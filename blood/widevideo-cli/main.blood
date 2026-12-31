@@ -1,0 +1,202 @@
+namespace widevideo.cli
+
+/// Version reported by \`widevideo --version\`.
+pub const VERSION: str = "widevideo 0.2.0\n"
+
+/// Top-level help, matching the Rust reference CLI byte for byte.
+pub const HELP: str = r#"wide.video: Kdenlive-compatible hybrid video editor toolkit
+
+Usage: widevideo.exe <COMMAND>
+
+Commands:
+  inspect           Inspect a .kdenlive project (profile, tracks, clips, services)
+  validate          Check project XML structure and report warnings
+  roundtrip         Parse and reserialise a project, proving semantic XML equality
+  xml-diff          Compare the canonical XML of two Kdenlive projects
+  render            Render a project range through MLT (`melt`) as an oracle or draft
+  compare           Compare a reference render and a candidate render (metadata + video PSNR)
+  session           Create and inspect edit sessions (base snapshot + journal + working copy)
+  edit              Edit a session through the transactional engine (every step is journaled)
+  serve             Serve a session over local IPC (newline-delimited JSON-RPC 2.0 on 127.0.0.1 with token handshake)
+  rpc               Call one JSON-RPC method in-process against a session (same dispatcher as IPC)
+  ipc-call          Call one JSON-RPC method on a running `widevideo serve` endpoint (reads <session>/server.json)
+  perf              Measure host latency on a session: status, timeline inspect, edit commit/undo, preview still (melt) and a playback chunk. Read-only unless the edit probe commits one 1-frame trim and immediately undoes it
+  media             Probe media files and inspect waveforms, silence and scene cuts
+  queue             Manage the persistent render queue (presets, enqueue, worker, cancel)
+  captions          Export title clips as SubRip (.srt) captions or import an .srt file as title clips
+  edl               Export the session timeline as a CMX3600 EDL cut list
+  edl-import        Import a CMX3600 EDL cut list into the session timeline as one edit transaction
+  fcpxml            Export the session timeline as a Final Cut Pro XML (FCPXML 1.10) library document
+  fcpxml-import     Import a Final Cut Pro XML (FCPXML 1.10) library document into the session timeline as one edit transaction
+  aaf               Export the session timeline as an AAF (Advanced Authoring Format) Edit Protocol file
+  aaf-import        Import an AAF file into the session timeline as one edit transaction
+  style             Analyse the edit style of this session's timeline, or of a reference .kdenlive project / session directory (pacing, cuts, transitions, speed changes, grades, LUTs, motion, titles, audio mix). Read-only
+  template          Style templates: list the built-in looks or apply a template's grade and zoom/position to the session's video clips
+  recut             Auto re-cut the session's own footage to a reference's or template's pacing: lay the bin's media sources end to end on a new or empty video track in shots that follow the reference rhythm, optionally with its look
+  project-template  Reusable project templates: list built-ins or save a session's project setup as a preset file
+  help              Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version"#
+
+
+/// Help for `widevideo serve --help`, matching the reference CLI.
+pub const SERVE_HELP: str = r#"Serve a session over local IPC (newline-delimited JSON-RPC 2.0 on 127.0.0.1 with token handshake)
+
+Usage: widevideo.exe serve [OPTIONS] <SESSION>
+
+Arguments:
+  <SESSION>  
+
+Options:
+      --port <PORT>  Loopback port (0 picks a free port) [default: 0]
+  -h, --help         Print help
+"#
+
+/// Entry point: top-level flags and the serve subcommand.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random } {
+    let args = std.os.args()
+    try {
+        if args.len() == 0 {
+            std.sys.Stdio.eprintln(HELP)
+            return 2
+        }
+        let cmd = args[0]
+        if cmd == "--version" || cmd == "-V" {
+            std.sys.Stdio.write_out(VERSION)?
+            return 0
+        }
+        if cmd == "--help" || cmd == "-h" || cmd == "help" {
+            if cmd == "help" && args.len() > 1 && args[1] == "serve" {
+                std.sys.Stdio.write_out(SERVE_HELP)?
+                return 0
+            }
+            std.sys.Stdio.write_out(HELP)?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        }
+        if cmd == "serve" {
+            return serve_command(args)
+        }
+        std.sys.Stdio.eprintln("error: unrecognized subcommand '$cmd'\n\nUsage: widevideo.exe <COMMAND>\n\nFor more information, try '--help'.")
+        return 2
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+/// The port text after --port, or 0 when it is not a port; reports clap's invalid-value error.
+fn parse_port(text: str) -> Option<u16> needs { std.sys.Stdio } {
+    let n: u64 = 0
+    let parsed = try {
+        n = std.num.parse_u64(text)?
+        true
+    } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: invalid value '$text' for '--port <PORT>': invalid digit found in string\n\nFor more information, try '--help'.")
+            false
+        },
+        std.Overflow {} => {
+            std.sys.Stdio.eprintln("error: invalid value '$text' for '--port <PORT>': number too large to fit in target type\n\nFor more information, try '--help'.")
+            false
+        },
+    }
+    if !parsed {
+        return .None
+    }
+    if n > 65535 {
+        std.sys.Stdio.eprintln("error: invalid value '$text' for '--port <PORT>': $text is not in 0..=65535\n\nFor more information, try '--help'.")
+        return .None
+    }
+    .Some(n.to_u16())
+}
+
+/// `widevideo serve [--port N] <SESSION>`: validates the session, then serves until stopped.
+fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random } {
+    let session: Option<str> = .None
+    let port: u16 = 0
+    let done = false
+    let i = 1
+    while i < args.len() {
+        let a = args[i]
+        if !done && a == "--" {
+            done = true
+            i += 1
+            continue
+        }
+        if !done && (a == "-h" || a == "--help") {
+            let _ = std.sys.Stdio.write_out(SERVE_HELP) ?? ()
+            return 0
+        }
+        if !done && a == "--port" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: a value is required for '--port <PORT>' but none was supplied\n\nFor more information, try '--help'.")
+                return 2
+            }
+            match parse_port(args[i + 1]) {
+                .None => return 2,
+                .Some(value) => {
+                    port = value
+                    i += 2
+                    continue
+                },
+            }
+        }
+        if !done && a.starts_with("--port=") {
+            match parse_port(a[7..a.len()]) {
+                .None => return 2,
+                .Some(value) => {
+                    port = value
+                    i += 1
+                    continue
+                },
+            }
+        }
+        if !done && a.starts_with("-") && a != "-" {
+            std.sys.Stdio.eprintln("error: unexpected argument '$a' found\n\n  tip: to pass '$a' as a value, use '-- $a'\n\nUsage: widevideo.exe serve <SESSION>\n\nFor more information, try '--help'.")
+            return 2
+        }
+        if session is .None {
+            session = .Some(a.clone())
+            i += 1
+            continue
+        }
+        std.sys.Stdio.eprintln("error: unexpected argument '$a' found\n\nUsage: widevideo.exe serve [OPTIONS] <SESSION>\n\nFor more information, try '--help'.")
+        return 2
+    }
+    let dir = match session {
+        .None => {
+            std.sys.Stdio.eprintln("error: the following required arguments were not provided:\n  <SESSION>\n\nUsage: widevideo.exe serve <SESSION>\n\nFor more information, try '--help'.")
+            return 2
+        },
+        .Some(value) => value,
+    }
+    let meta = std.path.join(dir, "session.json")
+    let exists: bool = try {
+        std.sys.Fs.exists(meta)?
+    } catch {
+        _ => false,
+    }
+    if !exists {
+        std.sys.Stdio.eprintln("error: $dir: session error: no session found at $dir")
+        return 1
+    }
+    let failed: Option<std.sys.IoError> = try {
+        widevideo.host.ipc.serve(dir, port)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    match failed {
+        .Some(err) => {
+            std.sys.Stdio.eprintln("error: $dir: ${err}")
+            1
+        },
+        .None => 0,
+    }
+}
+
+test "version constant" {
+    assert VERSION == "widevideo 0.2.0\n"
+}

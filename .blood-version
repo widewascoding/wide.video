@@ -1,0 +1,7 @@
+version=0.0.28
+sha256=096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
+llvm_version=23.1.7
+windows_sdk_version=10.0.28000.3231
+xwin_version=0.10.0
+backup_version=0.0.27
+backup_sha256=38552892462cdf22eb3e1cf50a91ad9946105e298c2b87b2864ae0acc6eb0051

@@ -1,0 +1,10 @@
+Inspect a .kdenlive project (profile, tracks, clips, services)
+
+Usage: widevideo.exe inspect [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  
+
+Options:
+      --json  Emit machine-readable JSON
+  -h, --help  Print help

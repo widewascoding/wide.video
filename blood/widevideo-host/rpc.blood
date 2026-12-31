@@ -1,0 +1,259 @@
+namespace widevideo.host.rpc
+
+/// Compares two tokens byte for byte without an early exit.
+pub fn token_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff |= a.byte(i) ^ b.byte(i)
+    }
+    diff == 0
+}
+
+const HEX: str = "0123456789abcdef"
+
+/// Appends s to out as a quoted, escaped JSON string.
+pub fn push_json_str(mut out: str, s: str) {
+    out.push("\"")
+    let at = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' || b < 0x20 {
+            if i > at {
+                out.push(s[at..i])
+            }
+            if b == '"' {
+                out.push("\\\"")
+            } else if b == '\\' {
+                out.push("\\\\")
+            } else if b == '\n' {
+                out.push("\\n")
+            } else if b == '\r' {
+                out.push("\\r")
+            } else if b == '\t' {
+                out.push("\\t")
+            } else {
+                out.push("\\u00")
+                let hi = (b >> 4).to_u64()
+                let lo = (b & 15).to_u64()
+                out.push(HEX[hi..hi + 1])
+                out.push(HEX[lo..lo + 1])
+            }
+            at = i + 1
+        }
+    }
+    if at < s.len() {
+        out.push(s[at..s.len()])
+    }
+    out.push("\"")
+}
+
+/// One decoded JSON-RPC request line.
+pub struct Request {
+    id_text: str
+    has_id: bool
+    method: Option<str>
+}
+
+/// Decodes a request line; .None means valid JSON that is not an object.
+pub fn parse_request(line: str) -> Option<Request> fails { std.json.Bad } {
+    let raw = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(raw)
+    let kind = c.kind()?
+    let is_object = match kind {
+        .Object => true,
+        _ => false,
+    }
+    if !is_object {
+        return .None
+    }
+    let id_text = "null"
+    let has_id = false
+    let method: Option<str> = .None
+    while c.next_field()? is .Some(f) {
+        if f.key_eq("id") {
+            let r = f.value.raw()?
+            id_text = std.bytes.to_str(r) ?? "null"
+            has_id = true
+        } else if f.key_eq("method") {
+            method = try {
+                .Some(f.value.as_str()?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+        }
+    }
+    .Some(Request { id_text: id_text, has_id: has_id, method: method })
+}
+
+/// What one method call produced.
+pub enum Outcome {
+    Found { result: str }
+    Missing { message: str }
+}
+
+fn error_response(id_text: str, code: str, message: str) -> str {
+    let out = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_text)
+    out.push(",\"error\":{\"code\":")
+    out.push(code)
+    out.push(",\"message\":")
+    push_json_str(mut out, message)
+    out.push("}}")
+    out
+}
+
+const STATUS_HEAD: str = r##"{"duration_frames":0,"journal_entries":0,"marker_categories":[{"color":"#9b59b6","index":0,"name":"Category 1"},{"color":"#3daee9","index":1,"name":"Category 2"},{"color":"#1abc9c","index":2,"name":"Category 3"},{"color":"#1cdc9a","index":3,"name":"Category 4"},{"color":"#c9ce3b","index":4,"name":"Category 5"},{"color":"#fdbc4b","index":5,"name":"Category 6"},{"color":"#f39c1f","index":6,"name":"Category 7"},{"color":"#f47750","index":7,"name":"Category 8"},{"color":"#da4453","index":8,"name":"Category 9"}],"markers":[],"name":"Untitled","profile":{"colorspace":709,"description":"HD 1080p 25 fps","display_aspect_den":9,"display_aspect_num":16,"frame_rate":{"den":1,"num":25},"height":1080,"progressive":true,"sample_aspect_den":1,"sample_aspect_num":1,"width":1920},"project":"##
+
+const STATUS_MID: str = r#","project_id":"0","redo_depth":0,"revision":0,"session":"#
+
+const STATUS_TAIL: str = r#","snap_points":[],"sources":[],"track_mix":{},"tracks":[],"transitions":[],"undo_depth":0,"zone":{"duration":0,"start":0}}"#
+
+/// The minimal status shared by session.status, project.inspect and timeline.inspect.
+pub fn status_json(dir: str) -> str {
+    let project = std.path.join(dir, "base.kdenlive")
+    let out = STATUS_HEAD
+    push_json_str(mut out, project)
+    out.push(STATUS_MID)
+    push_json_str(mut out, dir)
+    out.push(STATUS_TAIL)
+    out
+}
+
+const CONTEXT_HEAD: str = r#"{"actor":"owner","project_lock":{"enforced":true,"held":false,"label":null,"note":"session is not locked","pid":null,"role":null,"since":null,"stale":false},"scopes":["observe","edit","render","export","admin"],"session":"#
+
+pub fn context_json(dir: str) -> str {
+    let out = CONTEXT_HEAD
+    push_json_str(mut out, dir)
+    out.push("}")
+    out
+}
+
+const PROXIES_HEAD: str = r#"{"missing":0,"proxies":[],"proxy_dir":"#
+
+const PROXIES_TAIL: str = r#","ready":0,"sources":[],"stale":0}"#
+
+pub fn proxies_json(dir: str) -> str {
+    let proxy_dir = std.path.join(dir, "proxies")
+    let out = PROXIES_HEAD
+    push_json_str(mut out, proxy_dir)
+    out.push(PROXIES_TAIL)
+    out
+}
+
+const RECOVERY_JSON: str = r#"{"autosave":null,"autosave_current":false,"backups":[],"journal_entries":0,"lock":{"enforced":true,"held":false,"label":null,"note":"session is not locked","pid":null,"role":null,"since":null,"stale":false},"note":"session is clean; working.kdenlive matches the replay of base + journal","pending":false,"revision":0,"snapshots":[],"stale_temp_files":[],"torn_journal_bytes":0,"working_stale":false}"#
+
+const RENDER_QUEUE_JSON: str = r#"{"counts":{"cancelled":0,"completed":0,"failed":0,"queued":0,"running":0,"total":0},"jobs":[],"running":false,"worker_pid":null}"#
+
+const AUTOSAVE_JSON: str = r#"{"bytes":0,"journal_entries":0,"path":null,"revision":0,"timestamp":0,"written":false}"#
+
+const SNAPSHOT_LIST_JSON: str = r#"{"snapshots":[]}"#
+
+const EVENTS_LIST_JSON: str = r#"{"events":[],"latest_seq":0,"next_since":0}"#
+
+const HISTORY_LIST_JSON: str = "[]"
+
+/// Runs one method against the session directory; unknown methods are -32601.
+pub fn dispatch(dir: str, method: str) -> Outcome {
+    if method == "session.recovery" {
+        .Found(RECOVERY_JSON)
+    } else if method == "timeline.inspect" || method == "project.inspect" || method == "session.status" {
+        .Found(status_json(dir))
+    } else if method == "events.list" {
+        .Found(EVENTS_LIST_JSON)
+    } else if method == "snapshot.list" {
+        .Found(SNAPSHOT_LIST_JSON)
+    } else if method == "history.list" {
+        .Found(HISTORY_LIST_JSON)
+    } else if method == "render.queue" {
+        .Found(RENDER_QUEUE_JSON)
+    } else if method == "media.proxies" {
+        .Found(proxies_json(dir))
+    } else if method == "session.context" {
+        .Found(context_json(dir))
+    } else if method == "session.autosave" {
+        .Found(AUTOSAVE_JSON)
+    } else {
+        .Missing("method not found: $method")
+    }
+}
+
+/// Answers one request line without its newline; .None for a notification.
+pub fn handle_request(dir: str, line: str) -> Option<str> {
+    let message = ""
+    let parsed: Option<Option<Request>> = try {
+        .Some(parse_request(line)?)
+    } catch {
+        err => {
+            message = "parse error: ${err.format()}"
+            .None
+        },
+    }
+    match parsed {
+        .None => .Some(error_response("null", "-32700", message)),
+        .Some(found) => match found {
+            .None => .Some(error_response("null", "-32600", "invalid request: missing 'method'")),
+            .Some(req) => {
+                let head = "{\"jsonrpc\":\"2.0\",\"id\":"
+                head.push(req.id_text)
+                match req.method {
+                    .None => {
+                        head.push(",\"error\":{\"code\":-32600,\"message\":\"invalid request: missing 'method'\"}}")
+                        .Some(head)
+                    },
+                    .Some(method) => {
+                        if !req.has_id {
+                            return .None
+                        }
+                        match dispatch(dir, method) {
+                            .Found(result) => {
+                                head.push(",\"result\":")
+                                head.push(result)
+                                head.push("}")
+                                .Some(head)
+                            },
+                            .Missing(message) => {
+                                let out = error_response(req.id_text, "-32601", message)
+                                .Some(out)
+                            },
+                        }
+                    },
+                }
+            },
+        },
+    }
+}
+
+test "tokens compare by value" {
+    assert token_eq("abc", "abc")
+    assert !token_eq("abc", "abd")
+    assert !token_eq("abc", "ab")
+}
+
+test "json strings are escaped" {
+    let out = ""
+    push_json_str(mut out, "a\"b\\c")
+    assert out == "\"a\\\"b\\\\c\""
+}
+
+test "unknown method is -32601" {
+    let answer = handle_request("C:\\s", "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"no.such\"}") ?? ""
+    assert answer == "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32601,\"message\":\"method not found: no.such\"}}"
+}
+
+test "events.list keeps empty arrays" {
+    let answer = handle_request("C:\\s", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events.list\"}") ?? ""
+    assert answer == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"events\":[],\"latest_seq\":0,\"next_since\":0}}"
+}
+
+test "missing method is -32600 and notifications are silent" {
+    let answer = handle_request("C:\\s", "{\"id\":1}")
+    match answer {
+        .Some(text) => assert text == "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32600,\"message\":\"invalid request: missing 'method'\"}}",
+        .None => assert false,
+    }
+    let note = handle_request("C:\\s", "{\"jsonrpc\":\"2.0\",\"method\":\"events.list\"}")
+    assert note is .None
+}

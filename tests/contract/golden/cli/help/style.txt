@@ -1,0 +1,11 @@
+Analyse the edit style of this session's timeline, or of a reference .kdenlive project / session directory (pacing, cuts, transitions, speed changes, grades, LUTs, motion, titles, audio mix). Read-only
+
+Usage: widevideo.exe style [OPTIONS] <SESSION>
+
+Arguments:
+  <SESSION>  Session directory created by `widevideo session init`
+
+Options:
+      --reference <REFERENCE>  Analyse this reference project (.kdenlive file or session dir) instead of the session
+      --json                   
+  -h, --help                   Print help

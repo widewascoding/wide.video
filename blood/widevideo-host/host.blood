@@ -1,0 +1,10 @@
+namespace widevideo.host
+
+/// Placeholder for session, journal, IPC and dispatcher; Phase 1 grows this.
+pub fn package_name() -> str {
+    "widevideo-host"
+}
+
+test "host package name" {
+    assert package_name() == "widevideo-host"
+}

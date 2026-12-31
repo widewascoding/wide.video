@@ -1,0 +1,25 @@
+Create and inspect edit sessions (base snapshot + journal + working copy)
+
+Usage: widevideo.exe session <COMMAND>
+
+Commands:
+  init             Start a session from a .kdenlive project
+  new              Start an empty session from a project template (built-in name or a preset file)
+  status           Show revision, undo/redo depth, tracks and clips
+  history          List the append-only history journal
+  save             Materialise the current project and atomically write it to a .kdenlive file
+  recover          Repair a session after an unclean shutdown (torn journal tail, stale temp files, stale working copy)
+  autosave         Write an autosave snapshot of the current project into the session (no-op when unchanged)
+  backups          List archived backups and autosaves kept in the session's backups folder
+  restore-backup   Reopen an archived backup or recovered autosave as a new session copy
+  archive          Collect the session and its media into one portable .widearchive file
+  restore-archive  Restore a portable .widearchive file as a new session copy
+  lock             Show the exclusive session lock state (enforced, held, holder pid/role)
+  events           Read the durable session event log from a sequence cursor
+  token-create     Create a scoped token for an IPC client (observe, edit, render, export, admin)
+  tokens           List scoped tokens (secrets are never shown)
+  token-revoke     Revoke a scoped token by id
+  help             Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help

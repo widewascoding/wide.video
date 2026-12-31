@@ -1,0 +1,11 @@
+Reusable project templates: list built-ins or save a session's project setup as a preset file
+
+Usage: widevideo.exe project-template <COMMAND>
+
+Commands:
+  list  List the built-in project templates (profile, tracks, recommended render preset)
+  save  Capture a session's profile and track layout as a reusable template JSON file
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help

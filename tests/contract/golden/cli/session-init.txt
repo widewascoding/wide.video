@@ -1,0 +1,3 @@
+session ready: <SESSION> (from <ROOT>\tests\corpus\kdenlive-dataset\av.kdenlive, revision 0, 4 track(s), 500 frame(s))
+  working project: <SESSION>\working.kdenlive
+  next: widevideo edit <SESSION> split --track v1 --clip <id> --at <frame> --new-id <id>

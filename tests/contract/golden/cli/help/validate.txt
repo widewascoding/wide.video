@@ -1,0 +1,10 @@
+Check project XML structure and report warnings
+
+Usage: widevideo.exe validate [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  
+
+Options:
+      --json  
+  -h, --help  Print help

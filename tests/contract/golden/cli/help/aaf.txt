@@ -1,0 +1,12 @@
+Export the session timeline as an AAF (Advanced Authoring Format) Edit Protocol file
+
+Usage: widevideo.exe aaf [OPTIONS] <SESSION>
+
+Arguments:
+  <SESSION>  Session directory created by `widevideo session init`
+
+Options:
+      --out <OUT>      Output .aaf path (default: timeline.aaf inside the session)
+      --title <TITLE>  Override the composition/project name (default: project name)
+      --json           
+  -h, --help           Print help

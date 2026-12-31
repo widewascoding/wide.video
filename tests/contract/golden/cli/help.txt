@@ -1,0 +1,35 @@
+wide.video: Kdenlive-compatible hybrid video editor toolkit
+
+Usage: widevideo.exe <COMMAND>
+
+Commands:
+  inspect           Inspect a .kdenlive project (profile, tracks, clips, services)
+  validate          Check project XML structure and report warnings
+  roundtrip         Parse and reserialise a project, proving semantic XML equality
+  xml-diff          Compare the canonical XML of two Kdenlive projects
+  render            Render a project range through MLT (`melt`) as an oracle or draft
+  compare           Compare a reference render and a candidate render (metadata + video PSNR)
+  session           Create and inspect edit sessions (base snapshot + journal + working copy)
+  edit              Edit a session through the transactional engine (every step is journaled)
+  serve             Serve a session over local IPC (newline-delimited JSON-RPC 2.0 on 127.0.0.1 with token handshake)
+  rpc               Call one JSON-RPC method in-process against a session (same dispatcher as IPC)
+  ipc-call          Call one JSON-RPC method on a running `widevideo serve` endpoint (reads <session>/server.json)
+  perf              Measure host latency on a session: status, timeline inspect, edit commit/undo, preview still (melt) and a playback chunk. Read-only unless the edit probe commits one 1-frame trim and immediately undoes it
+  media             Probe media files and inspect waveforms, silence and scene cuts
+  queue             Manage the persistent render queue (presets, enqueue, worker, cancel)
+  captions          Export title clips as SubRip (.srt) captions or import an .srt file as title clips
+  edl               Export the session timeline as a CMX3600 EDL cut list
+  edl-import        Import a CMX3600 EDL cut list into the session timeline as one edit transaction
+  fcpxml            Export the session timeline as a Final Cut Pro XML (FCPXML 1.10) library document
+  fcpxml-import     Import a Final Cut Pro XML (FCPXML 1.10) library document into the session timeline as one edit transaction
+  aaf               Export the session timeline as an AAF (Advanced Authoring Format) Edit Protocol file
+  aaf-import        Import an AAF file into the session timeline as one edit transaction
+  style             Analyse the edit style of this session's timeline, or of a reference .kdenlive project / session directory (pacing, cuts, transitions, speed changes, grades, LUTs, motion, titles, audio mix). Read-only
+  template          Style templates: list the built-in looks or apply a template's grade and zoom/position to the session's video clips
+  recut             Auto re-cut the session's own footage to a reference's or template's pacing: lay the bin's media sources end to end on a new or empty video track in shots that follow the reference rhythm, optionally with its look
+  project-template  Reusable project templates: list built-ins or save a session's project setup as a preset file
+  help              Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version

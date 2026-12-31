@@ -1,0 +1,18 @@
+Manage the persistent render queue (presets, enqueue, worker, cancel)
+
+Usage: widevideo.exe queue <SESSION> <COMMAND>
+
+Commands:
+  list     List queue jobs and counts
+  presets  List built-in export presets
+  add      Add a render job to the queue
+  status   Show the queue and its running job's progress (or one job by id)
+  run      Render queued jobs one at a time until the queue is empty (worker mode)
+  cancel   Cancel a queued job, or request cancellation of a running job
+  help     Print this message or the help of the given subcommand(s)
+
+Arguments:
+  <SESSION>  Session directory created by `widevideo session init`
+
+Options:
+  -h, --help  Print help

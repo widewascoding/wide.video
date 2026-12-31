@@ -1,0 +1,447 @@
+namespace widevideo.host.ipc
+
+/// Name of the discovery file inside the session directory.
+pub const DISCOVERY_FILE: str = "server.json"
+
+/// Discovery format tag shared with the Rust host.
+pub const IPC_FORMAT: str = "widevideo-ipc/1"
+
+/// 127.0.0.1 as the 32-bit address value.
+pub const LOOPBACK: u32 = 2130706433
+
+/// The listener's token. Client tokens are their descriptor plus one, and a descriptor is below
+/// 2^31, so they never collide with it.
+pub const LISTENER: u64 = 9223372036854775808
+
+/// One client: bytes received after its last whole line, reply bytes not yet written, whether
+/// the token handshake succeeded, and whether to close once the outbox drains.
+pub struct Conn {
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    authed: bool
+    closing: bool
+}
+
+pub fn Conn.new() -> Conn {
+    Conn {
+        inbox: std.bytes.Bytes.with_capacity(4096)
+        outbox: std.bytes.Bytes.with_capacity(4096)
+        authed: false
+        closing: false
+    }
+}
+
+/// The session directory and token, and every open client keyed by its descriptor.
+pub struct Server {
+    dir: str
+    token: str
+    conns: Map<i32, Conn>
+}
+
+/// What one socket call did: moved n bytes, had nothing to move now, saw the peer's clean end
+/// (a read of 0), or failed for good.
+pub enum Step {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+/// err as a Step: would-block moved nothing, any other code is the socket's failure.
+pub fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+/// Registers or updates raw fd in poll for interest under an explicit poll raw token.
+pub fn watch_token(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        },
+    }
+}
+
+/// Watches client raw fd for interest, tagging it with token fd + 1.
+pub fn watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    watch_token(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+/// Closes raw fd through std.sys.Net; a descriptor already gone is not an error.
+pub fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+/// One std.sys.Net read onto the end of into.
+pub fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 4096)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+/// One std.sys.Net write of tx[from..] on raw fd.
+pub fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+/// Appends text and a newline to the connection's outbox.
+pub fn push_line(mut c: Conn, text: str) {
+    for i in 0..text.len() {
+        c.outbox.push_byte(text.byte(i))
+    }
+    c.outbox.push_byte('\n')
+}
+
+/// Reads the token out of a handshake line, or .None when it is not a JSON object with a
+/// string token.
+pub fn handshake_token(line: str) -> Option<str> fails { std.json.Bad } {
+    let raw = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(raw)
+    let kind = c.kind()?
+    let is_object = match kind {
+        .Object => true,
+        _ => false,
+    }
+    if !is_object {
+        return .None
+    }
+    c.opt_str("token")?
+}
+
+/// Appends each whole line in c.inbox to c.outbox as its answer, and keeps the partial line.
+/// The first line is the token handshake; a bad token answers unauthorized and closes.
+pub fn take(mut s: Server, mut c: Conn) {
+    let n = c.inbox.len()
+    let rest = loop (at: u64 = 0) {
+        let nl = std.bytes.find_byte(c.inbox, at, n, '\n')
+        if nl == n {
+            break at
+        }
+        let span = std.bytes.Span { off: at.to_u32(), len: (nl - at).to_u32() }
+        let line = try {
+            std.bytes.to_str(c.inbox.view_span(span))?.trim_end()
+        } catch {
+            std.Malformed { at: _ } => "",
+        }
+        if !c.closing {
+            if !c.authed {
+                let hand: Option<str> = try {
+                    handshake_token(line)?
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                match hand {
+                    .Some(provided) => {
+                        if widevideo.host.rpc.token_eq(provided, s.token) {
+                            c.authed = true
+                            push_line(mut c, "{\"ok\":true}")
+                        } else {
+                            push_line(mut c, "{\"ok\":false,\"error\":\"unauthorized\"}")
+                            c.closing = true
+                        }
+                    },
+                    .None => {
+                        push_line(mut c, "{\"ok\":false,\"error\":\"unauthorized\"}")
+                        c.closing = true
+                    },
+                }
+            } else if line.len() > 0 {
+                let answer = widevideo.host.rpc.handle_request(s.dir, line)
+                match answer {
+                    .Some(text) => push_line(mut c, text),
+                    .None => (),
+                }
+            }
+        }
+        continue(nl + 1)
+    }
+    c.inbox.consume(rest)
+}
+
+/// Writes c.outbox to fd until it is empty or the socket is full, keeping what is left.
+/// Returns whether the client is still open: false when a write failed for good or the
+/// connection was marked to close once its outbox drains.
+pub fn flush(mut poll: std.sys.Poller, fd: i32, mut c: Conn) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let sent: Step = loop (at: u64 = 0) {
+        if at == c.outbox.len() {
+            break .Moved(at)
+        }
+        match write_some(fd, c.outbox, at) {
+            .Moved(n) => continue(at + n),
+            .Blocked => break .Moved(at),
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved(n) => {
+            c.outbox.consume(n)
+            if c.closing && c.outbox.len() == 0 {
+                return false
+            }
+            let interest = if c.outbox.len() > 0 { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+            watch(mut poll, fd, interest)
+        },
+        _ => false,
+    }
+}
+
+/// Closes client fd and forgets it; the queue drops its registration with the descriptor.
+pub fn hang_up(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    let _ = s.conns.remove(fd)
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_fd(fd)
+}
+
+/// Accepts every pending connection, until EAGAIN says the backlog is empty.
+pub fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        match next {
+            .None => break,
+            .Some(client) => {
+                let _ = std.sys.Net.set_nonblocking(client, true) ?? ()
+                let fd = std.os.into_raw(move client)
+                if watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+                    s.conns.insert(fd, Conn.new())
+                } else {
+                    close_fd(fd)
+                }
+                continue
+            },
+        }
+    }
+}
+
+/// Reads once from client fd and answers what arrived, or writes what was left (writable).
+pub fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net } {
+    let found = s.conns.contains(fd)
+    if !found {
+        return
+    }
+    if dead {
+        hang_up(mut s, mut poll, fd)
+        return
+    }
+    let held = s.conns.remove(fd)
+    let .Some(c) = held else { return }
+    let open = if writable {
+        flush(mut poll, fd, mut c)
+    } else {
+        match read_some(fd, mut c.inbox) {
+            .Moved(_) => {
+                take(mut s, mut c)
+                flush(mut poll, fd, mut c)
+            },
+            .Blocked => {
+                watch(mut poll, fd, std.sys.Interest.of(.Readable))
+            },
+            _ => false,
+        }
+    }
+    if open {
+        s.conns.insert(fd, move c)
+    } else {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+    }
+}
+
+/// Serves on raw listener from poll until waiting fails, and returns that failure.
+pub fn run(listener: i32, mut poll: std.sys.Poller, mut s: Server) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net } {
+    let watched = watch_token(mut poll, listener, LISTENER, std.sys.Interest.of(.Readable))
+    if !watched {
+        return std.sys.io(std.sys.IoKind.Invalid, "listener")
+    }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .None)?
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == LISTENER {
+                    accept_all(mut s, mut poll, listener)
+                } else {
+                    on_client(mut s, mut poll, (ev.token.raw - 1).to_i32(), ev.writable, ev.hangup || ev.error)
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        match failed {
+            .Some(value) => break value,
+            .None => continue,
+        }
+    }
+}
+
+/// A fresh 32-byte hex token; falls back to a time-and-pid seeded stream if the OS RNG fails.
+pub fn new_token() -> str needs { std.sys.Random } {
+    try {
+        let raw = std.sys.Random.bytes(32)?
+        std.enc.hex_str(raw)
+    } catch {
+        _ => {
+            let seed = std.sync.wait_clock_ns() ^ (std.os.current_pid().to_u64() << 32)
+            let raw = std.rand.stream_bytes(seed, 32)
+            std.enc.hex_str(raw)
+        },
+    }
+}
+
+/// The pretty discovery JSON written to server.json and printed at startup.
+pub fn discovery_json(port: u16, token: str, pid: u32) -> str {
+    let out = "{\n  \"format\": \"$IPC_FORMAT\",\n  \"host\": \"127.0.0.1\",\n  \"port\": "
+    std.text.push_u64(mut out, port.to_u64())
+    out.push(",\n  \"token\": \"$token\",\n  \"pid\": ")
+    std.text.push_u64(mut out, pid.to_u64())
+    out.push("\n}")
+    out
+}
+
+/// Listens on 127.0.0.1:port (0 picks a free port), writes server.json, announces the endpoint
+/// and serves until waiting fails. Removes server.json when the loop stops.
+pub fn serve(dir: str, port: u16) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), std.sys.ListenOptions {})?
+    let bound: u16 = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(listener)
+            fail err
+        },
+    }
+    let blocked: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    let raw = std.os.into_raw(move listener)
+    if blocked is .Some(value) {
+        close_fd(raw)
+        fail value
+    }
+    let poll: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let queue = match poll {
+        .None => {
+            close_fd(raw)
+            fail std.sys.io(std.sys.IoKind.Invalid, "poll")
+        },
+        .Some(q) => q,
+    }
+    let token = new_token()
+    let discovery = discovery_json(bound, token, std.os.current_pid())
+    let discovery_path = std.path.join(dir, DISCOVERY_FILE)
+    let discovery_bytes = std.bytes.of_str(discovery)
+    try {
+        std.sys.Fs.write_atomic(discovery_path, discovery_bytes)?
+    } catch {
+        err => {
+            let q = queue
+            std.sys.Poll.close(mut q) ?? ()
+            close_fd(raw)
+            fail err
+        },
+    }
+    std.sys.Stdio.write_out("$discovery\n")?
+    std.sys.Stdio.write_out("# serving $dir on 127.0.0.1:$bound (Ctrl+C to stop; discovery file is removed on clean shutdown)\n")?
+    let s = Server { dir: dir.clone(), token: token, conns: Map.new() }
+    let q = queue
+    let stopped = run(raw, mut q, mut s)
+    std.sys.Poll.close(mut q) ?? ()
+    close_fd(raw)
+    let _ = std.sys.Fs.remove(discovery_path) ?? ()
+    fail stopped
+}
+
+test "handshake token comes from a json object" {
+    let got = try {
+        handshake_token("{\"token\":\"abc\"}")?
+    } catch {
+        _ => .None,
+    }
+    match got {
+        .Some(v) => assert v == "abc",
+        .None => assert false,
+    }
+    let bad = try {
+        handshake_token("not json")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    assert bad is .None
+}
+
+test "discovery json carries the endpoint" {
+    let text = discovery_json(4242, "deadbeef", 77)
+    assert text == "{\n  \"format\": \"widevideo-ipc/1\",\n  \"host\": \"127.0.0.1\",\n  \"port\": 4242,\n  \"token\": \"deadbeef\",\n  \"pid\": 77\n}"
+}
+
+test "take answers the handshake and requests on one connection" {
+    let s = Server { dir: "C:\\s", token: "tok", conns: Map.new() }
+    let c = Conn.new()
+    let text = "{\"token\":\"tok\"}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events.list\"}\n"
+    for i in 0..text.len() {
+        c.inbox.push_byte(text.byte(i))
+    }
+    take(mut s, mut c)
+    let sent = try {
+        std.bytes.to_str(c.outbox.view_of())?
+    } catch {
+        _ => "",
+    }
+    assert sent == "{\"ok\":true}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"events\":[],\"latest_seq\":0,\"next_since\":0}}\n"
+    assert c.authed
+    assert !c.closing
+}
+
+test "take rejects a bad token and closes" {
+    let s = Server { dir: "C:\\s", token: "tok", conns: Map.new() }
+    let c = Conn.new()
+    let text = "{\"token\":\"nope\"}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events.list\"}\n"
+    for i in 0..text.len() {
+        c.inbox.push_byte(text.byte(i))
+    }
+    take(mut s, mut c)
+    let sent = try {
+        std.bytes.to_str(c.outbox.view_of())?
+    } catch {
+        _ => "",
+    }
+    assert sent == "{\"ok\":false,\"error\":\"unauthorized\"}\n"
+    assert !c.authed
+    assert c.closing
+}

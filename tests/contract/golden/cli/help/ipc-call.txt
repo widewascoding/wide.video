@@ -1,0 +1,12 @@
+Call one JSON-RPC method on a running `widevideo serve` endpoint (reads <session>/server.json)
+
+Usage: widevideo.exe ipc-call [OPTIONS] <SESSION> <METHOD>
+
+Arguments:
+  <SESSION>  
+  <METHOD>   
+
+Options:
+      --params <PARAMS>              
+      --timeout-secs <TIMEOUT_SECS>  [default: 600]
+  -h, --help                         Print help

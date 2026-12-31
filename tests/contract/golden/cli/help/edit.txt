@@ -1,0 +1,52 @@
+Edit a session through the transactional engine (every step is journaled)
+
+Usage: widevideo.exe edit [OPTIONS] <SESSION> <COMMAND>
+
+Commands:
+  split              Split a clip at a frame strictly inside it; the right piece gets a new id
+  move               Move a clip to another track and/or start frame
+  trim               Change a clip's start, duration and/or source in-point (omitted flags keep current values)
+  add-clip           Add a clip to a track from a bin source (`--source`) or direct resource (`--resource`)
+  remove-clip        Remove a clip from a track
+  lift               Delete a clip leaving a gap (same result as remove-clip)
+  extract            Delete a clip and close the gap, rippling later clips on the same track left
+  ripple-trim        Trim a clip, then shift later clips on the same track by the change in its end frame
+  jl-cut             Roll an audio cut point between two adjacent clips: positive frames make a J-cut (incoming audio leads the picture), negative an L-cut (outgoing audio trails the picture)
+  set-speed          Change a clip's playback speed (0.01..=20); duration and source in-point rescale so the same source content stays in the clip
+  set-speed-ramp     Replace a source-backed clip with a stepped speed ramp: comma-separated `at:speed` points along the clip's source content (first at 0, e.g. `0:0.5,0.5:2`). Each point becomes a gapless constant-speed segment
+  grade              Set a video clip's lift/gamma/gain colour grade, or reset it with a neutral grade. Use --preset or RGB triples such as --lift 0.02,0.01,0
+  motion             Set a video clip's zoom/position motion, or reset it with --preset neutral. Zoom 1 fits the frame; center_x/center_y place the centre of the scaled picture in the output (0.5,0.5 is centred)
+  lut                Apply a 3D LUT file (.cube, .3dl, .dat or .m3d) to a video clip, or clear it with --clear. The path is stored as an absolute path
+  insert             Insert a clip at its start frame, shifting later clips (and splitting a straddler) right
+  overwrite          Overwrite [start, start+duration) on a track, trimming/removing/splitting what is covered
+  duplicate          Copy a clip (and its effects) with a new id; defaults to the clip's end on the same track
+  reorder-track      Move a track to a new position in the track list (0 is the first track)
+  set-track-state    Mute, hide and/or lock a track (`--muted=false` etc. clears the flag)
+  set-track-mix      Set an audio track's mixer gain (dB, -60..=24) and/or pan (-1..=1, 0 = centre). Omitted flags keep their current value
+  add-transition     Add a timeline transition (composition) between two tracks
+  update-transition  Change an existing transition's service, tracks, params or disabled flag (`--from-track none` clears the source track; `--param` values replace the parameter map unless `--clear-params` is used alone)
+  remove-transition  Remove a timeline transition by id
+  add-effect         Add a user effect to a clip (`--clip`) or to a track (omit `--clip`)
+  update-effect      Change a user effect (omitted flags keep current values)
+  remove-effect      Remove a user effect from a clip or track
+  snap               List snap points (clip edges, markers, zone, optional playhead) without editing
+  add-marker         Add a timeline marker (stored in Kdenlive's sequence guides list; one per frame)
+  update-marker      Change a timeline marker (omitted flags keep current values)
+  remove-marker      Remove a timeline marker
+  add-title          Add a native title clip (kdenlivetitle with embedded title document) at a frame on a video track, in one transaction with its bin source
+  update-title       Change the text, font size or foreground colour of a native title. Omitted flags keep the current value
+  add-source         Import a media file into the project bin
+  remove-source      Remove a bin source (rejected while a clip still uses it)
+  undo               Undo the most recent undoable step
+  redo               Redo the most recently undone step
+  apply              Apply a transaction JSON file (or stdin) atomically
+  propose            Dry-run a transaction JSON file (or stdin) without changing anything
+  help               Print this message or the help of the given subcommand(s)
+
+Arguments:
+  <SESSION>  Session directory created by `widevideo session init`
+
+Options:
+      --actor <ACTOR>  Actor recorded in the history journal (default: cli, or the transaction's actor)
+      --json           Emit machine-readable JSON
+  -h, --help           Print help

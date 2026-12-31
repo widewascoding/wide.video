@@ -1,0 +1,6 @@
+Package {
+    name: "widevideo-cli"
+    version: "0.2.0"
+    entry: "widevideo.cli.main"
+    deps: [Dep { name: "widevideo-host" }]
+}

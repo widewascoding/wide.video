@@ -1,0 +1,10 @@
+Parse and reserialise a project, proving semantic XML equality
+
+Usage: widevideo.exe roundtrip <INPUT> <OUTPUT>
+
+Arguments:
+  <INPUT>   
+  <OUTPUT>  
+
+Options:
+  -h, --help  Print help

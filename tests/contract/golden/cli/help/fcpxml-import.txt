@@ -1,0 +1,12 @@
+Import a Final Cut Pro XML (FCPXML 1.10) library document into the session timeline as one edit transaction
+
+Usage: widevideo.exe fcpxml-import [OPTIONS] <SESSION> <FILE>
+
+Arguments:
+  <SESSION>  Session directory created by `widevideo session init`
+  <FILE>     FCPXML file to import (a relative path resolves against the session directory)
+
+Options:
+      --label <LABEL>  Transaction label (default: import FCPXML)
+      --json           
+  -h, --help           Print help

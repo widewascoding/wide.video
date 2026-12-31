@@ -1,0 +1,10 @@
+namespace widevideo.project
+
+/// Placeholder for the Kdenlive XML bridge; Phase 3 fills this package.
+pub fn package_name() -> str {
+    "widevideo-project"
+}
+
+test "project package name" {
+    assert package_name() == "widevideo-project"
+}

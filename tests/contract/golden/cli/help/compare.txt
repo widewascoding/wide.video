@@ -1,0 +1,13 @@
+Compare a reference render and a candidate render (metadata + video PSNR)
+
+Usage: widevideo.exe compare [OPTIONS] <REFERENCE> <CANDIDATE>
+
+Arguments:
+  <REFERENCE>  
+  <CANDIDATE>  
+
+Options:
+      --ffmpeg <FFMPEG>    
+      --ffprobe <FFPROBE>  
+      --json               
+  -h, --help               Print help

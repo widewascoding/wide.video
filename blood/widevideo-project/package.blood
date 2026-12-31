@@ -1,0 +1,5 @@
+Package {
+    name: "widevideo-project"
+    version: "0.2.0"
+    deps: [Dep { name: "widevideo-core" }]
+}

@@ -1,0 +1,12 @@
+Import an AAF file into the session timeline as one edit transaction
+
+Usage: widevideo.exe aaf-import [OPTIONS] <SESSION> <FILE>
+
+Arguments:
+  <SESSION>  Session directory created by `widevideo session init`
+  <FILE>     AAF file to import (a relative path resolves against the session directory)
+
+Options:
+      --label <LABEL>  Transaction label (default: import AAF)
+      --json           
+  -h, --help           Print help

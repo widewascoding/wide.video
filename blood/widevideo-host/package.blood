@@ -1,0 +1,8 @@
+Package {
+    name: "widevideo-host"
+    version: "0.2.0"
+    deps: [
+        Dep { name: "widevideo-core" }
+        Dep { name: "widevideo-project" }
+    ]
+}

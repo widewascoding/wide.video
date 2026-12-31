@@ -1,0 +1,11 @@
+Call one JSON-RPC method in-process against a session (same dispatcher as IPC)
+
+Usage: widevideo.exe rpc [OPTIONS] <SESSION> <METHOD>
+
+Arguments:
+  <SESSION>  
+  <METHOD>   Method name, e.g. project.inspect, timeline.inspect, edit.propose, edit.apply, edit.undo, edit.redo, history.list, render.start
+
+Options:
+      --params <PARAMS>  JSON object with params (inline or @path/to/file.json)
+  -h, --help             Print help

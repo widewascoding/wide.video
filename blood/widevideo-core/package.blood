@@ -1,0 +1,4 @@
+Package {
+    name: "widevideo-core"
+    version: "0.2.0"
+}

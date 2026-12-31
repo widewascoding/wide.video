@@ -1,0 +1,16 @@
+Auto re-cut the session's own footage to a reference's or template's pacing: lay the bin's media sources end to end on a new or empty video track in shots that follow the reference rhythm, optionally with its look
+
+Usage: widevideo.exe recut [OPTIONS] <SESSION>
+
+Arguments:
+  <SESSION>  Session directory created by `widevideo session init`
+
+Options:
+      --template <TEMPLATE>    Built-in template name whose pacing (and look) to copy
+      --reference <REFERENCE>  Reference project (.kdenlive file or session dir) whose pacing (and look) to copy
+      --track <TRACK>          Target video track (default: the first empty unlocked video track, else a new one)
+      --no-look                Re-cut pacing only; do not copy the reference's grade, motion or transitions
+      --dry-run                Show what would change without editing the session
+      --label <LABEL>          
+      --json                   
+  -h, --help                   Print help

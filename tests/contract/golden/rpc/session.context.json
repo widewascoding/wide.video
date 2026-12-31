@@ -1,0 +1,1 @@
+{"id":1,"jsonrpc":"2.0","result":{"actor":"owner","project_lock":{"enforced":true,"held":false,"label":null,"note":"session is not locked","pid":null,"role":null,"since":null,"stale":false},"scopes":["observe","edit","render","export","admin"],"session":"<SESSION>"}}
