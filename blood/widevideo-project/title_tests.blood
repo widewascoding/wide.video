@@ -1,0 +1,121 @@
+namespace widevideo.project
+
+// Tests ported from crates/widevideo-project/src/title.rs.
+
+fn title_plain_item(font_attr: str, item_extra: str) -> str {
+    "<kdenlivetitle width=\"100\" height=\"100\" out=\"9\"><item z-index=\"0\" type=\"QGraphicsTextItem\">$item_extra<position x=\"5\" y=\"5\"><transform>1,0,0,0,1,0,0,0,1</transform></position><content font-color=\"255,255,255,255\" font-pixel-size=\"20\" font=\"DejaVu Sans\" font-weight=\"50\" font-italic=\"0\" font-underline=\"0\" font-outline=\"0\"$font_attr>Plain</content></item><startviewport rect=\"0,0,100,100\"/><endviewport rect=\"0,0,100,100\"/><background color=\"0,0,0,0\"/></kdenlivetitle>"
+}
+
+test "generated_xmldata_round_trips_through_the_parser" {
+    let title = widevideo.core.Title {
+        text: "Héllo Ω — 世界 & <friends>",
+        font_size: 64,
+        color: "#ffcc00",
+    }
+    let xml = title_xmldata(title.clone(), 1280, 720, 125)
+    assert std.text.starts_with(xml.clone(), "<kdenlivetitle width=\"1280\" height=\"720\" out=\"124\"")
+    assert std.text.contains(xml.clone(), "font-color=\"255,204,0,255\"")
+    assert std.text.contains(xml.clone(), "font-pixel-size=\"64\"")
+    assert std.text.contains(xml.clone(), "Héllo Ω — 世界 &amp; &lt;friends&gt;")
+    assert std.text.contains(xml.clone(), "<background color=\"0,0,0,0\"/>")
+    let parsed = parse_title_xmldata(xml.clone()).get()?
+    assert parsed == title
+}
+
+test "parser_rejects_malformed_or_non_text_documents" {
+    assert parse_title_xmldata("").is_none()
+    assert parse_title_xmldata("<other/>").is_none()
+    assert parse_title_xmldata(
+        "<kdenlivetitle width=\"100\" height=\"100\"><item type=\"QGraphicsRectItem\"/></kdenlivetitle>"
+    ).is_none()
+    assert parse_title_xmldata(
+        "<kdenlivetitle width=\"100\" height=\"100\"><item type=\"QGraphicsTextItem\"><content font-pixel-size=\"20\" font-color=\"255,0,0,255\"></content></item></kdenlivetitle>"
+    ).is_none()
+}
+
+test "plain_single_item_title_is_editable_but_richer_titles_are_rejected_with_a_reason" {
+    let plain = title_plain_item("", "")
+    let parsed = parse_editable_title(plain.clone()).value()?
+    assert parsed.text == "Plain"
+    assert parsed.font_size == 20
+    assert parsed.color == "#ffffff"
+
+    let two_text_items = std.text.replace(
+        plain.clone(),
+        "</kdenlivetitle>",
+        "<item z-index=\"1\" type=\"QGraphicsTextItem\"><content font=\"DejaVu Sans\" font-pixel-size=\"20\">Second</content></item></kdenlivetitle>",
+    )
+    let reason = parse_editable_title(two_text_items.clone()).error()?
+    assert std.text.contains(reason.clone(), "2 items")
+    assert parse_title_xmldata(two_text_items.clone()).is_none()
+
+    let with_shape = std.text.replace(
+        plain.clone(),
+        "</item>",
+        "</item><item z-index=\"1\" type=\"QGraphicsRectItem\"><position x=\"0\" y=\"0\"/></item>",
+    )
+    let reason = parse_editable_title(with_shape.clone()).error()?
+    assert std.text.contains(reason.clone(), "items")
+
+    let styled_cases: Vec<(str, str, str)> = Vec.new()
+    styled_cases.push((r#"font-weight="50""#, r#"font-weight="75""#, "font-weight"))
+    styled_cases.push((r#"font-italic="0""#, r#"font-italic="1""#, "font-italic"))
+    styled_cases.push((r#"font-underline="0""#, r#"font-underline="1""#, "font-underline"))
+    styled_cases.push((r#"font-outline="0""#, r#"font-outline="2""#, "font-outline"))
+    styled_cases.push((r#"font="DejaVu Sans""#, r#"font="Arial""#, "font 'Arial'"))
+    styled_cases.push((r#"font-outline="0""#, r#"font-outline="0" shadow="1""#, "unsupported text attribute"))
+    let base = title_plain_item("", "")
+    let s: u64 = 0
+    while s < styled_cases.len() {
+        let from = styled_cases[s].0.clone()
+        let to = styled_cases[s].1.clone()
+        let needle = styled_cases[s].2.clone()
+        assert std.text.contains(base.clone(), from.clone())
+        let xml = std.text.replace(base.clone(), from.clone(), to.clone())
+        let reason = parse_editable_title(xml.clone()).error()?
+        assert std.text.contains(reason.clone(), needle.clone())
+        s += 1
+    }
+
+    let non_transparent = std.text.replace(
+        plain.clone(),
+        r#"<background color="0,0,0,0"/>"#,
+        r#"<background color="0,40,120,255"/>"#,
+    )
+    let reason = parse_editable_title(non_transparent.clone()).error()?
+    assert std.text.contains(reason.clone(), "non-transparent background")
+
+    let rotated = std.text.replace(
+        plain.clone(),
+        "<transform>1,0,0,0,1,0,0,0,1</transform>",
+        "<transform>0,1,0,-1,0,0,0,0,1</transform>",
+    )
+    let reason = parse_editable_title(rotated.clone()).error()?
+    assert std.text.contains(reason.clone(), "rotated")
+
+    let rich_text = std.text.replace(plain.clone(), ">Plain</content>", "><b>Plain</b></content>")
+    let reason = parse_editable_title(rich_text.clone()).error()?
+    assert std.text.contains(reason.clone(), "nested formatting")
+
+    let bad_viewport = std.text.replace(
+        plain.clone(),
+        r#"<startviewport rect="0,0,100,100"/>"#,
+        r#"<startviewport rect="0,0,50,100"/>"#,
+    )
+    let reason = parse_editable_title(bad_viewport.clone()).error()?
+    assert std.text.contains(reason.clone(), "viewport")
+
+    let translucent = std.text.replace(
+        plain.clone(),
+        r#"font-color="255,255,255,255""#,
+        r#"font-color="255,255,255,128""#,
+    )
+    assert parse_editable_title(translucent.clone()).is_err()
+}
+
+test "colour_helpers_convert_between_hex_and_kdenlive_rgba" {
+    assert title_color_to_rgba("#0a1B2c") == .Some("10,27,44,255")
+    assert rgba_to_title_color("255,220,40,255") == .Some("#ffdc28")
+    assert rgba_to_title_color("1,2").is_none()
+    assert title_color_to_rgba("nope").is_none()
+}

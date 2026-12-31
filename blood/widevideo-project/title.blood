@@ -1,0 +1,468 @@
+namespace widevideo.project
+
+// Native title (`kdenlivetitle`) XML bridge: generate the embedded `xmldata`
+// of a title producer from the typed model and read it back on import.
+// Port of crates/widevideo-project/src/title.rs.
+
+pub const TITLE_FONT_FAMILY: str = "DejaVu Sans"
+
+fn title_hex_digit(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 {
+        .Some((b - 48))
+    } else if b >= 97 && b <= 102 {
+        .Some((b - 97 + 10))
+    } else if b >= 65 && b <= 70 {
+        .Some((b - 65 + 10))
+    } else {
+        .None
+    }
+}
+
+fn title_hex_pair(s: str, start: u64) -> Option<u8> {
+    let hi = match title_hex_digit(s.byte(start)) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let lo = match title_hex_digit(s.byte(start + 1)) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(hi * 16 + lo)
+}
+
+fn title_parse_uint_trim(raw: str, max: u64) -> Option<u64> {
+    let s = std.text.trim(raw)
+    if s.len() == 0 {
+        return .None
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        let digit = (b - 48).to_u64()
+        if value > (max - digit) / 10 {
+            return .None
+        }
+        value = value * 10 + digit
+        i += 1
+    }
+    .Some(value)
+}
+
+fn title_parse_u8_trim(raw: str) -> Option<u8> {
+    match title_parse_uint_trim(raw, 255) {
+        .Some(v) => .Some(v.to_u8()),
+        .None => .None,
+    }
+}
+
+fn title_parse_u16_trim(raw: str) -> Option<u16> {
+    match title_parse_uint_trim(raw, 65535) {
+        .Some(v) => .Some(v.to_u16()),
+        .None => .None,
+    }
+}
+
+fn title_parse_u32_trim(raw: str) -> Option<u32> {
+    match title_parse_uint_trim(raw, 4294967295) {
+        .Some(v) => .Some(v.to_u32()),
+        .None => .None,
+    }
+}
+
+fn title_parse_f64_trim(raw: str) -> Option<f64> {
+    let out: Option<f64> = try {
+        .Some(std.num.parse_f64(std.text.trim(raw))?)
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+/// Convert `#rrggbb` to Kdenlive's `r,g,b,a` attribute form.
+pub fn title_color_to_rgba(color: str) -> Option<str> {
+    let canonical = match widevideo.core.normalize_hex_color(color) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let r = match title_hex_pair(canonical.clone(), 1) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let g = match title_hex_pair(canonical.clone(), 3) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let b = match title_hex_pair(canonical.clone(), 5) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let out = ""
+    std.text.push_u64(mut out, r.to_u64())
+    out.push(",")
+    std.text.push_u64(mut out, g.to_u64())
+    out.push(",")
+    std.text.push_u64(mut out, b.to_u64())
+    out.push(",255")
+    .Some(out.clone())
+}
+
+/// Convert Kdenlive's `r,g,b[,a]` attribute form to `#rrggbb`.
+pub fn rgba_to_title_color(rgba: str) -> Option<str> {
+    let parts = std.text.split(rgba, ",")
+    if parts.len() < 3 {
+        return .None
+    }
+    let r = match title_parse_u8_trim(parts[0].clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let g = match title_parse_u8_trim(parts[1].clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let b = match title_parse_u8_trim(parts[2].clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let out = "#"
+    title_push_hex_byte(mut out, r)
+    title_push_hex_byte(mut out, g)
+    title_push_hex_byte(mut out, b)
+    .Some(out.clone())
+}
+
+fn title_hex_lower(v: u8) -> u8 {
+    if v < 10 {
+        48 + v
+    } else {
+        97 + (v - 10)
+    }
+}
+
+fn title_push_hex_byte(mut out: str, value: u8) {
+    std.text.push_byte(mut out, title_hex_lower(value / 16))
+    std.text.push_byte(mut out, title_hex_lower(value % 16))
+}
+
+fn title_escape_text(text: str) -> str {
+    let out = ""
+    for ch in text.chars() {
+        if ch == 38 {
+            out.push("&amp;")
+        } else if ch == 60 {
+            out.push("&lt;")
+        } else if ch == 62 {
+            out.push("&gt;")
+        } else {
+            std.text.push_char(mut out, ch)
+        }
+    }
+    out
+}
+
+fn title_escape_attr(value: str) -> str {
+    let out = ""
+    for ch in value.chars() {
+        if ch == 38 {
+            out.push("&amp;")
+        } else if ch == 60 {
+            out.push("&lt;")
+        } else if ch == 62 {
+            out.push("&gt;")
+        } else if ch == 34 {
+            out.push("&quot;")
+        } else {
+            std.text.push_char(mut out, ch)
+        }
+    }
+    out
+}
+
+fn title_char_count(s: str) -> u64 {
+    let count: u64 = 0
+    for _ in s.chars() {
+        count += 1
+    }
+    count
+}
+
+fn title_push_u64(mut out: str, value: u64) {
+    std.text.push_u64(mut out, value)
+}
+
+fn title_push_i64(mut out: str, value: i64) {
+    std.text.push_i64(mut out, value)
+}
+
+/// Build the `<kdenlivetitle>` document stored in a producer's `xmldata`.
+/// The text is centred approximately from its character count and font size;
+/// the background is fully transparent and the text has no outline.
+pub fn title_xmldata(title: widevideo.core.Title, width: u32, height: u32, duration_in_frames: i64) -> str {
+    let w: u32 = if width < 1 { 1 } else { width }
+    let h: u32 = if height < 1 { 1 } else { height }
+    let out_frame: i64 = if duration_in_frames > 1 { duration_in_frames - 1 } else { 0 }
+    let font_size: u32 = if title.font_size < 1 { 1 } else { title.font_size }
+    let color = match title_color_to_rgba(title.color.clone()) {
+        .Some(c) => c,
+        .None => "255,255,255,255",
+    }
+    let lines = std.text.split(title.text.clone(), "\n")
+    let max_chars: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        let count = title_char_count(lines[i].clone())
+        if count > max_chars {
+            max_chars = count
+        }
+        i += 1
+    }
+    let est_width = max_chars.to_f64() * font_size.to_f64() * 0.58
+    let est_height = lines.len().to_f64() * font_size.to_f64() * 1.25
+    let x = std.f64.round(std.f64.max((w.to_f64() - est_width) / 2.0, 0.0)).to_i64()
+    let y = std.f64.round(std.f64.max((h.to_f64() - est_height) / 2.0, 0.0)).to_i64()
+    let out = ""
+    out.push("<kdenlivetitle width=\"")
+    title_push_u64(mut out, w.to_u64())
+    out.push("\" height=\"")
+    title_push_u64(mut out, h.to_u64())
+    out.push("\" out=\"")
+    title_push_i64(mut out, out_frame)
+    out.push("\" LC_NUMERIC=\"C\">\n <item z-index=\"0\" type=\"QGraphicsTextItem\">\n  <position x=\"")
+    title_push_i64(mut out, x)
+    out.push("\" y=\"")
+    title_push_i64(mut out, y)
+    out.push("\">\n   <transform>1,0,0,0,1,0,0,0,1</transform>\n  </position>\n  <content font-color=\"")
+    out.push(color.clone())
+    out.push("\" font-outline-color=\"0,0,0,255\" font-pixel-size=\"")
+    title_push_u64(mut out, font_size.to_u64())
+    out.push("\" font-italic=\"0\" font-underline=\"0\" font-weight=\"50\" font=\"")
+    out.push(title_escape_attr(TITLE_FONT_FAMILY))
+    out.push("\" font-outline=\"0\">")
+    out.push(title_escape_text(title.text.clone()))
+    out.push("</content>\n </item>\n <startviewport rect=\"0,0,")
+    title_push_u64(mut out, w.to_u64())
+    out.push(",")
+    title_push_u64(mut out, h.to_u64())
+    out.push("\"/>\n <endviewport rect=\"0,0,")
+    title_push_u64(mut out, w.to_u64())
+    out.push(",")
+    title_push_u64(mut out, h.to_u64())
+    out.push("\"/>\n <background color=\"0,0,0,0\"/>\n</kdenlivetitle>")
+    out
+}
+
+/// Parse an embedded title document that the editable `Title` model can
+/// reproduce exactly. Only a plain single-text-item document qualifies.
+pub fn parse_editable_title(xmldata: str) -> Result<widevideo.core.Title, str> {
+    let doc = match XmlDocument.parse(xmldata) {
+        .Ok(d) => d,
+        .Err(err) => return .Err("malformed title document: ${ProjectError.message(err)}"),
+    }
+    let root = doc.root.clone()
+    if root.name != "kdenlivetitle" {
+        return .Err("unexpected root element <${root.name}>")
+    }
+    let width: Option<u32> = match XmlElement.attr(root.clone(), "width") {
+        .Some(value) => title_parse_u32_trim(value),
+        .None => .None,
+    }
+    let height: Option<u32> = match XmlElement.attr(root.clone(), "height") {
+        .Some(value) => title_parse_u32_trim(value),
+        .None => .None,
+    }
+    let items: Vec<XmlElement> = Vec.new()
+    let root_children = XmlElement.child_elements(root.clone())
+    let i: u64 = 0
+    while i < root_children.len() {
+        let child = root_children[i].clone()
+        if child.name == "item" {
+            items.push(child.clone())
+        } else if child.name == "startviewport" || child.name == "endviewport" {
+            match width {
+                .Some(w) => match height {
+                    .Some(h) => {
+                        let wanted = "0,0,$w,$h"
+                        let rect: Option<str> = match XmlElement.attr(child.clone(), "rect") {
+                            .Some(r) => .Some(std.text.trim(r)),
+                            .None => .None,
+                        }
+                        let actual = match rect {
+                            .Some(r) => r,
+                            .None => "",
+                        }
+                        if rect.is_none() || actual != wanted {
+                            return .Err("viewport rect '$actual' differs from the full frame ${w}x${h}")
+                        }
+                    },
+                    .None => (),
+                },
+                .None => (),
+            }
+        } else if child.name == "background" {
+            let color = match XmlElement.attr(child.clone(), "color") {
+                .Some(c) => c,
+                .None => "",
+            }
+            let parts = std.text.split(color.clone(), ",")
+            let alpha: Option<u16> = if parts.len() >= 4 {
+                title_parse_u16_trim(parts[3].clone())
+            } else {
+                .None
+            }
+            let alpha_ok = match alpha {
+                .Some(a) => a == 0,
+                .None => false,
+            }
+            if parts.len() < 3 || !alpha_ok {
+                return .Err("title has a non-transparent background '$color'")
+            }
+        } else {
+            return .Err("unsupported element <${child.name}> in the title document")
+        }
+        i += 1
+    }
+    if items.len() == 0 {
+        return .Err("title contains no text item")
+    }
+    if items.len() > 1 {
+        return .Err("title contains ${items.len()} items (multi-item titles are not editable as plain text)")
+    }
+    let item = items[0].clone()
+    let item_type = match XmlElement.attr(item.clone(), "type") {
+        .Some(t) => t,
+        .None => "",
+    }
+    if item_type != "QGraphicsTextItem" {
+        return .Err("title item type '$item_type' is not an editable text item")
+    }
+    let content_node: Option<XmlElement> = .None
+    let position_node: Option<XmlElement> = .None
+    let item_children = XmlElement.child_elements(item.clone())
+    let j: u64 = 0
+    while j < item_children.len() {
+        let child = item_children[j].clone()
+        if child.name == "content" {
+            if content_node.is_none() {
+                content_node = .Some(child.clone())
+            } else {
+                return .Err("title item has duplicate position/content elements")
+            }
+        } else if child.name == "position" {
+            if position_node.is_none() {
+                position_node = .Some(child.clone())
+            } else {
+                return .Err("title item has duplicate position/content elements")
+            }
+        } else {
+            return .Err("unsupported element <${child.name}> on the title item")
+        }
+        j += 1
+    }
+    match position_node {
+        .Some(position) => {
+            let pos_children = XmlElement.child_elements(position.clone())
+            let k: u64 = 0
+            while k < pos_children.len() {
+                let child = pos_children[k].clone()
+                if child.name != "transform" {
+                    return .Err("unsupported element <${child.name}> in the title position")
+                }
+                let transform = std.text.trim(XmlElement.text(child.clone()))
+                if transform != "1,0,0,0,1,0,0,0,1" {
+                    return .Err("title text is rotated, scaled or skewed")
+                }
+                k += 1
+            }
+        },
+        .None => (),
+    }
+    let content = match content_node {
+        .Some(c) => c,
+        .None => return .Err("title item has no content"),
+    }
+    if XmlElement.child_elements(content.clone()).len() > 0 {
+        return .Err("title text contains nested formatting elements")
+    }
+    let a: u64 = 0
+    while a < content.attrs.len() {
+        let attr_name = content.attrs[a].0.clone()
+        let attr_value = content.attrs[a].1.clone()
+        if attr_name == "font" {
+            if attr_value != TITLE_FONT_FAMILY {
+                return .Err("title uses font '$attr_value' (only '$TITLE_FONT_FAMILY' is editable)")
+            }
+        } else if attr_name == "font-weight" {
+            if std.text.trim(attr_value.clone()) != "50" {
+                return .Err("title uses font-weight '$attr_value'")
+            }
+        } else if attr_name == "font-italic" || attr_name == "font-underline" || attr_name == "font-outline" {
+            if std.text.trim(attr_value.clone()) != "0" {
+                return .Err("title uses non-default $attr_name='$attr_value'")
+            }
+        } else if attr_name == "font-outline-color" || attr_name == "font-pixel-size" || attr_name == "font-color" {
+            ()
+        } else {
+            return .Err("unsupported text attribute '$attr_name'")
+        }
+        a += 1
+    }
+    let text = XmlElement.text(content.clone())
+    let font_size: u32 = match XmlElement.attr(content.clone(), "font-pixel-size") {
+        .Some(raw) => match title_parse_f64_trim(raw) {
+            .Some(value) => {
+                let rounded = std.f64.round(value)
+                let clamped = std.f64.min(std.f64.max(rounded, 1.0), 4294967295.0)
+                clamped.to_u32()
+            },
+            .None => widevideo.core.DEFAULT_TITLE_FONT_SIZE,
+        },
+        .None => widevideo.core.DEFAULT_TITLE_FONT_SIZE,
+    }
+    let color: str = match XmlElement.attr(content.clone(), "font-color") {
+        .Some(raw) => {
+            let parts = std.text.split(raw.clone(), ",")
+            let alpha: Option<u16> = if parts.len() >= 4 {
+                title_parse_u16_trim(parts[3].clone())
+            } else {
+                .None
+            }
+            if parts.len() >= 4 {
+                let opaque = match alpha {
+                    .Some(a) => a == 255,
+                    .None => false,
+                }
+                if !opaque {
+                    return .Err("title text colour '$raw' is not opaque")
+                }
+            }
+            match rgba_to_title_color(raw.clone()) {
+                .Some(c) => c,
+                .None => return .Err("title text colour '$raw' is not a colour"),
+            }
+        },
+        .None => widevideo.core.DEFAULT_TITLE_COLOR,
+    }
+    let title = widevideo.core.Title {
+        text: text.clone(),
+        font_size: font_size,
+        color: color.clone(),
+    }
+    match widevideo.core.Title.normalized(title) {
+        .Ok(t) => .Ok(t),
+        .Err(reason) => .Err(reason),
+    }
+}
+
+/// Extract the editable title fields from a producer's `xmldata`. Returns
+/// `None` when the document is malformed, not a plain single-text-item title
+/// or does not satisfy the title model constraints.
+pub fn parse_title_xmldata(xmldata: str) -> Option<widevideo.core.Title> {
+    match parse_editable_title(xmldata) {
+        .Ok(title) => .Some(title),
+        .Err(_) => .None,
+    }
+}
