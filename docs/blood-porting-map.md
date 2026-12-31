@@ -9,11 +9,13 @@ The Blood workspace lives at the repository root (`workspace.blood`) with
 four packages under `blood/`, mirroring the Rust crates. Rust code stays as the
 differential oracle until each Blood package passes the contract gates.
 
-Status: Phase 0 (toolchain, golden fixtures, 275-test Rust baseline) and
+Status: Phase 0 (toolchain, golden fixtures, 275-test Rust baseline),
 Phase 1 (walking skeleton: CLI help/version/serve, token handshake, loopback
-JSON-RPC stubs, shell open gate via `tools/blood/check-shell-open.ps1`) are
-complete. See `docs/BLOOD.md` for gate evidence and the recorded shell host
-discovery order.
+JSON-RPC stubs, shell open gate via `tools/blood/check-shell-open.ps1`),
+Phase 2 (core package) and Phase 3 (project package) are complete; `blood test`
+passes 110 tests and `blood build widevideo.cli.main` builds the Blood binary.
+Phase 4 (host package) is next. See `docs/BLOOD.md` for gate evidence and the
+recorded shell host discovery order.
 
 ## Package map
 

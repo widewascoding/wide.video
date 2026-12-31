@@ -127,6 +127,21 @@ the Blood host, the discovery pid is the Blood binary, and stderr has no
 values), the remaining RPC methods and the full shell smoke script are
 Phase 2+ work.
 
+## Phase 2 and Phase 3 status
+
+Phase 2 (`blood/widevideo-core`) is complete: all core modules and engine
+behaviour are ported, with 57 Blood tests covering the Rust core suite.
+
+Phase 3 (`blood/widevideo-project`) is complete: `error`, `xml`, `title`,
+`inspect`, `import` and `sync` are ported, with 42 Blood tests including all
+23 sync tests and the fixture round-trips. The full Blood workspace passes
+`blood test` (110 passed) and `blood build widevideo.cli.main` produces
+`build\blood\widevideo.exe`.
+
+Phase 4 (`blood/widevideo-host`) is next: the walking-skeleton RPC/IPC files
+exist, while journal, locks, events, session, archive, media and the remaining
+RPC methods still need full parity.
+
 ## Linux mirror and portability
 
 The build scripts target Windows PowerShell 5.1 because the build machine is
