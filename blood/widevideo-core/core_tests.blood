@@ -2396,3 +2396,223 @@ test "jl_cut_rolls_an_audio_cut_point_and_undoes" {
     assert engine.project() == before
   }
 }
+
+fn core_keyframe(frame: i64, value: f64) -> Keyframe {
+    Keyframe {
+        frame: Frame.new(frame),
+        value: value,
+        interpolation: Interpolation.Linear,
+    }
+}
+
+fn core_kf1(f1: i64, v1: f64) -> Vec<Keyframe> {
+    let out: Vec<Keyframe> = Vec.new()
+    out.push(core_keyframe(f1, v1))
+    out
+}
+
+fn core_kf2(f1: i64, v1: f64, f2: i64, v2: f64) -> Vec<Keyframe> {
+    let out: Vec<Keyframe> = Vec.new()
+    out.push(core_keyframe(f1, v1))
+    out.push(core_keyframe(f2, v2))
+    out
+}
+
+fn core_kf3(f1: i64, v1: f64, f2: i64, v2: f64, f3: i64, v3: f64) -> Vec<Keyframe> {
+    let out: Vec<Keyframe> = Vec.new()
+    out.push(core_keyframe(f1, v1))
+    out.push(core_keyframe(f2, v2))
+    out.push(core_keyframe(f3, v3))
+    out
+}
+
+fn core_kf4(f1: i64, v1: f64, f2: i64, v2: f64, f3: i64, v3: f64, f4: i64, v4: f64) -> Vec<Keyframe> {
+    let out: Vec<Keyframe> = Vec.new()
+    out.push(core_keyframe(f1, v1))
+    out.push(core_keyframe(f2, v2))
+    out.push(core_keyframe(f3, v3))
+    out.push(core_keyframe(f4, v4))
+    out
+}
+
+fn core_kf5(f1: i64, v1: f64, f2: i64, v2: f64, f3: i64, v3: f64, f4: i64, v4: f64, f5: i64, v5: f64) -> Vec<Keyframe> {
+    let out: Vec<Keyframe> = Vec.new()
+    out.push(core_keyframe(f1, v1))
+    out.push(core_keyframe(f2, v2))
+    out.push(core_keyframe(f3, v3))
+    out.push(core_keyframe(f4, v4))
+    out.push(core_keyframe(f5, v5))
+    out
+}
+
+fn core_brightness(id: str, spline: Vec<Keyframe>, range: Option<TimeRange>) -> Effect {
+    let params: Map<str, ParamValue> = Map.new()
+    params.insert("start".clone(), ParamValue.Number(1.0))
+    let keyframe_param: Option<str> = .None
+    if spline.len() > 0 {
+        keyframe_param = .Some("level")
+    }
+    Effect {
+        id: id.clone(),
+        service: "brightness",
+        params: params,
+        keyframe_param: keyframe_param,
+        keyframes: spline.clone(),
+        disabled: false,
+        in_range: range,
+    }
+}
+
+fn core_add_effect_op(track: str, clip: Option<str>, effect: Effect) -> Operation {
+    Operation.AddEffect {
+        track_id: track.clone(),
+        clip_id: clip.clone(),
+        effect: effect.clone(),
+    }
+}
+
+test "update_effect_edits_params_keyframes_and_disabled_transactionally" {
+  provide { std.sys.Clock.Test } {
+    let engine = core_engine(core_fixture())
+    let initial = core_brightness("fx-1", core_kf2(0, 0.0, 10, 1.0), .None)
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(core_add_effect_op("v1", .Some("clip-a"), initial.clone()))
+    core_apply_ok(mut engine, Transaction.new("add brightness", "human", ops))
+    let updated = initial.clone()
+    updated.keyframes = core_kf2(0, 1.0, 20, 2.0)
+    updated.disabled = true
+    updated.in_range = .Some(TimeRange.new(Frame.new(2), Frame.new(10)))
+    updated.params.insert("brightness".clone(), ParamValue.Number(0.5))
+    let tx_ops: Vec<Operation> = Vec.new()
+    tx_ops.push(Operation.UpdateEffect {
+        track_id: "v1",
+        clip_id: .Some("clip-a"),
+        effect: updated.clone(),
+    })
+    tx_ops.push(Operation.AddMarker(Marker {
+        id: "m1",
+        frame: Frame.new(5),
+        text: "note",
+        color: .None,
+        category: .None,
+        duration: .None,
+    }))
+    let tx = Transaction.new("shape bright", "ai:freecode", tx_ops)
+    let applied = core_apply_ok(mut engine, tx)
+    assert applied.inverse_ops.len() == 2
+    let current = engine.project()
+    let v1 = current.sequence.track("v1").get()?
+    let clip = v1.clips[0].clone()
+    assert clip.effects.len() == 1
+    assert clip.effects[0] == updated
+
+    core_undo_ok(mut engine, "human")
+    let current = engine.project()
+    let v1 = current.sequence.track("v1").get()?
+    assert v1.clips[0].effects.len() == 1
+    assert v1.clips[0].effects[0] == initial
+    assert current.markers.is_empty()
+
+    core_redo_ok(mut engine, "human")
+    let current = engine.project()
+    let v1 = current.sequence.track("v1").get()?
+    assert v1.clips[0].effects.len() == 1
+    assert v1.clips[0].effects[0] == updated
+
+    // Unknown effect id and invalid animation are rejected without change.
+    let before = engine.project()
+    let missing_ops: Vec<Operation> = Vec.new()
+    missing_ops.push(Operation.UpdateEffect {
+        track_id: "v1",
+        clip_id: .Some("clip-a"),
+        effect: core_brightness("nope", Vec.new(), .None),
+    })
+    let err = core_expect_err(engine.apply(Transaction.new("missing", "human", missing_ops)))
+    assert EngineError.message(err).contains("not found".clone())
+    let unsorted = core_brightness("fx-1", core_kf2(5, 1.0, 2, 2.0), .None)
+    unsorted.disabled = true
+    let bad_ops: Vec<Operation> = Vec.new()
+    bad_ops.push(Operation.UpdateEffect {
+        track_id: "v1",
+        clip_id: .Some("clip-a"),
+        effect: unsorted,
+    })
+    let err = core_expect_err(engine.apply(Transaction.new("bad keyframes", "human", bad_ops)))
+    assert EngineError.message(err).contains("strictly increasing".clone())
+    assert engine.project() == before
+  }
+}
+
+test "invalid_effect_animation_is_rejected" {
+  provide { std.sys.Clock.Test } {
+    let engine = core_engine(core_fixture())
+    let no_param = core_brightness("fx-a", core_kf1(0, 1.0), .None)
+    no_param.keyframe_param = .None
+    let ops_a: Vec<Operation> = Vec.new()
+    ops_a.push(core_add_effect_op("v1", .Some("clip-a"), no_param))
+    let err = core_expect_err(engine.apply(Transaction.new("no param", "human", ops_a)))
+    assert EngineError.message(err).contains("no keyframe_param".clone())
+
+    let no_frames = core_brightness("fx-b", Vec.new(), .None)
+    no_frames.keyframe_param = .Some("level")
+    let ops_b: Vec<Operation> = Vec.new()
+    ops_b.push(core_add_effect_op("v1", .Some("clip-a"), no_frames))
+    let err = core_expect_err(engine.apply(Transaction.new("no frames", "human", ops_b)))
+    assert EngineError.message(err).contains("no keyframes".clone())
+
+    let conflict = core_brightness("fx-c", core_kf1(0, 1.0), .None)
+    conflict.params.insert("level".clone(), ParamValue.Number(1.0))
+    let ops_c: Vec<Operation> = Vec.new()
+    ops_c.push(core_add_effect_op("v1", .Some("clip-a"), conflict))
+    let err = core_expect_err(engine.apply(Transaction.new("conflict", "human", ops_c)))
+    assert EngineError.message(err).contains("both as a param".clone())
+    assert engine.project().sequence.tracks[0].clips[0].effects.is_empty()
+  }
+}
+
+test "split_slices_clip_effects_and_gives_the_right_half_fresh_ids" {
+  provide { std.sys.Clock.Test } {
+    let project = core_fixture()
+    let keyed = core_brightness("fx-1", core_kf3(0, 0.0, 10, 10.0, 20, 20.0), .Some(TimeRange.new(Frame.new(0), Frame.new(15))))
+    let ranged = core_brightness("fx-2", Vec.new(), .Some(TimeRange.new(Frame.new(5), Frame.new(20))))
+    let fx: Vec<Effect> = Vec.new()
+    fx.push(keyed.clone())
+    fx.push(ranged.clone())
+    project.sequence.tracks[0].clips[0].effects = fx
+    let original = project.sequence.tracks[0].clips[0].clone()
+    let engine = core_engine(project)
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.SplitClip {
+        track_id: "v1",
+        clip_id: "clip-a",
+        at: Frame.new(10),
+        new_clip_id: "right",
+    })
+    core_apply_ok(mut engine, Transaction.new("split with effects", "human", ops))
+    let current = engine.project()
+    let clips = current.sequence.tracks[0].clips.clone()
+    assert clips.len() == 2
+    let left = clips[0].effects.clone()
+    assert left[0].id == "fx-1"
+    assert left[0].keyframe_param == .Some("level")
+    // Left keeps keys before the cut and pins the value at its last frame.
+    assert left[0].keyframes == core_kf2(0, 0.0, 9, 9.0)
+    assert left[0].in_range == .Some(TimeRange.new(Frame.new(0), Frame.new(10)))
+    assert left[1].id == "fx-2"
+    assert left[1].in_range == .Some(TimeRange.new(Frame.new(5), Frame.new(5)))
+
+    let right = clips[1].effects.clone()
+    assert right[0].id == "right-fx1"
+    assert right[0].keyframes == core_kf2(0, 10.0, 10, 20.0)
+    assert right[0].in_range == .Some(TimeRange.new(Frame.new(0), Frame.new(5)))
+    assert right[1].id == "right-fx2"
+    assert right[1].in_range == .Some(TimeRange.new(Frame.new(0), Frame.new(15)))
+
+    core_undo_ok(mut engine, "human")
+    let current = engine.project()
+    assert current.sequence.tracks[0].clips.len() == 1
+    assert current.sequence.tracks[0].clips[0] == original
+    core_redo_ok(mut engine, "human")
+    assert engine.project().sequence.tracks[0].clips.len() == 2
+  }
+}
