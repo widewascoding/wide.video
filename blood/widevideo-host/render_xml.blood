@@ -1,0 +1,508 @@
+namespace widevideo.host.render_xml
+
+// Render-only windowing of .kdenlive XML. Port of render_xml.rs.
+
+struct WindowRate {
+    num: u32
+    den: u32
+}
+
+struct PendingEntry {
+    el: widevideo.project.XmlElement
+    in_frames: i64
+    out_frames: i64
+    item_start: i64
+    item_end: i64
+}
+
+fn split_once_opt(s: str, sep: str) -> Option<std.text.Pair> {
+    let out: Option<std.text.Pair> = try {
+        Option.Some(std.text.split_once(s.clone(), sep.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    out
+}
+
+fn parse_i64_opt(s: str) -> Option<i64> {
+    let out: Option<i64> = try {
+        Option.Some(std.num.parse_i64(s.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    out
+}
+
+fn parse_u32_opt(s: str) -> Option<u32> {
+    let out: Option<u32> = try {
+        Option.Some(std.num.parse_u64(s.clone())?.to_u32())
+    } catch {
+        _ => Option.None,
+    }
+    out
+}
+
+fn pad_u64(value: u64, width: u64) -> str {
+    let text = "${value}"
+    let out = ""
+    let pad = if text.len() < width { width - text.len() } else { 0 }
+    for _ in 0..pad {
+        out.push("0")
+    }
+    out.push(text.clone())
+    out
+}
+
+/// Parse an MLT time attribute (HH:MM:SS.mmm) or a plain frame count.
+fn parse_frames(value: str, fps_num: u32, fps_den: u32) -> Option<i64> {
+    let v = std.text.trim(value.clone())
+    if v.len() == 0 {
+        return Option.None
+    }
+    let first = split_once_opt(v.clone(), ":".clone())
+    match first {
+        Option.Some(p1) => {
+            let hours_raw = p1.before.clone()
+            let rest1 = p1.after.clone()
+            let second = split_once_opt(rest1.clone(), ":".clone())
+            let p2 = match second {
+                Option.Some(p) => p.clone(),
+                Option.None => return Option.None,
+            }
+            let minutes_raw = p2.before.clone()
+            let rest2 = p2.after.clone()
+            let seconds_raw = rest2.clone()
+            let millis_raw = "0".clone()
+            let dot = split_once_opt(rest2.clone(), ".".clone())
+            match dot {
+                Option.Some(p3) => {
+                    seconds_raw = p3.before.clone()
+                    millis_raw = p3.after.clone()
+                },
+                Option.None => (),
+            }
+            let hours = match parse_i64_opt(hours_raw.clone()) {
+                Option.Some(x) => x,
+                Option.None => return Option.None,
+            }
+            let minutes = match parse_i64_opt(minutes_raw.clone()) {
+                Option.Some(x) => x,
+                Option.None => return Option.None,
+            }
+            let seconds = match parse_i64_opt(seconds_raw.clone()) {
+                Option.Some(x) => x,
+                Option.None => return Option.None,
+            }
+            let millis_val: i64 = 0
+            let digits: u64 = 0
+            for ch in millis_raw.chars() {
+                if ch < 48 || ch > 57 || digits >= 3 {
+                    break
+                }
+                millis_val = millis_val * 10 + (ch.to_i64() - 48)
+                digits += 1
+            }
+            while digits < 3 {
+                millis_val *= 10
+                digits += 1
+            }
+            let total_ms = hours * 3600000 + minutes * 60000 + seconds * 1000 + millis_val
+            let num_fps = if fps_num > 0 { fps_num.to_i64() } else { 1 }
+            let den_fps = if fps_den > 0 { fps_den.to_i64() } else { 1 }
+            let num = total_ms * num_fps
+            let den = 1000 * den_fps
+            return Option.Some((num + den / 2) / den)
+        },
+        Option.None => (),
+    }
+    parse_i64_opt(v.clone())
+}
+
+/// Format a frame count as an MLT timecode (HH:MM:SS.mmm).
+fn format_frames(frames: i64, fps_num: u32, fps_den: u32) -> str {
+    let f = if frames < 0 { 0 } else { frames }
+    let num = if fps_num > 0 { fps_num.to_i64() } else { 1 }
+    let den = if fps_den > 0 { fps_den.to_i64() } else { 1 }
+    let total_ms = (f * 1000 * den + num / 2) / num
+    let millis = (total_ms % 1000).to_u64()
+    let total_seconds = total_ms / 1000
+    let seconds = (total_seconds % 60).to_u64()
+    let minutes = ((total_seconds / 60) % 60).to_u64()
+    let hours = (total_seconds / 3600).to_u64()
+    "${pad_u64(hours, 2)}:${pad_u64(minutes, 2)}:${pad_u64(seconds, 2)}.${pad_u64(millis, 3)}"
+}
+
+fn profile_rate(doc: widevideo.project.XmlDocument) -> Option<WindowRate> {
+    let profile = match widevideo.project.XmlElement.child(doc.root.clone(), "profile".clone()) {
+        Option.Some(p) => p.clone(),
+        Option.None => return Option.None,
+    }
+    let num_raw = match widevideo.project.XmlElement.attr(profile.clone(), "frame_rate_num".clone()) {
+        Option.Some(v) => v.clone(),
+        Option.None => return Option.None,
+    }
+    let den_raw = match widevideo.project.XmlElement.attr(profile.clone(), "frame_rate_den".clone()) {
+        Option.Some(v) => v.clone(),
+        Option.None => return Option.None,
+    }
+    let num = match parse_u32_opt(std.text.trim(num_raw.clone())) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    let den = match parse_u32_opt(std.text.trim(den_raw.clone())) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    if num == 0 || den == 0 {
+        return Option.None
+    }
+    Option.Some(WindowRate { num: num, den: den })
+}
+
+fn collect_descendant_producers(el: widevideo.project.XmlElement) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..el.children.len() {
+        match el.children[i].clone() {
+            widevideo.project.XmlNode.Element(child) => {
+                match widevideo.project.XmlElement.attr(child.clone(), "producer".clone()) {
+                    Option.Some(producer) => out.push(producer.clone()),
+                    Option.None => (),
+                }
+                let sub = collect_descendant_producers(child.clone())
+                for j in 0..sub.len() {
+                    out.push(sub[j].clone())
+                }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+fn top_level_ids(root: widevideo.project.XmlElement) -> Map<str, u64> {
+    let ids: Map<str, u64> = Map.new()
+    for i in 0..root.children.len() {
+        match root.children[i].clone() {
+            widevideo.project.XmlNode.Element(el) => {
+                match widevideo.project.XmlElement.attr(el.clone(), "id".clone()) {
+                    Option.Some(id) => {
+                        if !ids.contains_str(id.clone()) {
+                            ids.put(id.clone(), i)
+                        }
+                    },
+                    Option.None => (),
+                }
+            },
+            _ => (),
+        }
+    }
+    ids
+}
+
+fn final_tractor_id(root: widevideo.project.XmlElement) -> Option<str> {
+    let tractors: Vec<widevideo.project.XmlElement> = Vec.new()
+    for i in 0..root.children.len() {
+        match root.children[i].clone() {
+            widevideo.project.XmlNode.Element(el) => {
+                if el.name == "tractor" && widevideo.project.XmlElement.attr(el.clone(), "id".clone()) is Option.Some(_) {
+                    tractors.push(el.clone())
+                }
+            },
+            _ => (),
+        }
+    }
+    if tractors.len() == 0 {
+        return Option.None
+    }
+    let referenced: Set<str> = Set.new()
+    for ti in 0..tractors.len() {
+        let producers = collect_descendant_producers(tractors[ti].clone())
+        for pi in 0..producers.len() {
+            let producer = producers[pi].clone()
+            for tj in 0..tractors.len() {
+                let tid = widevideo.project.XmlElement.attr(tractors[tj].clone(), "id".clone())
+                match tid {
+                    Option.Some(id) => {
+                        if id == producer {
+                            referenced.insert(producer.clone())
+                        }
+                    },
+                    Option.None => (),
+                }
+            }
+        }
+    }
+    let ti = tractors.len()
+    while ti > 0 {
+        ti -= 1
+        let t = tractors[ti].clone()
+        match widevideo.project.XmlElement.attr(t.clone(), "id".clone()) {
+            Option.Some(id) => {
+                if !referenced.contains_str(id.clone()) {
+                    return Option.Some(id.clone())
+                }
+            },
+            Option.None => (),
+        }
+    }
+    match widevideo.project.XmlElement.attr(tractors[tractors.len() - 1].clone(), "id".clone()) {
+        Option.Some(id) => Option.Some(id.clone()),
+        Option.None => Option.None,
+    }
+}
+
+fn reachable_ids(root: widevideo.project.XmlElement, final_id: str) -> Set<str> {
+    let ids = top_level_ids(root.clone())
+    let reachable: Set<str> = Set.new()
+    let queue: Vec<str> = Vec.new()
+    reachable.insert(final_id.clone())
+    queue.push(final_id.clone())
+    let head: u64 = 0
+    while head < queue.len() {
+        let id = queue[head].clone()
+        head += 1
+        let index = match ids.lookup_str(id.clone()) {
+            Option.Some(i) => i,
+            Option.None => continue,
+        }
+        if index >= root.children.len() {
+            continue
+        }
+        let el = match root.children[index].clone() {
+            widevideo.project.XmlNode.Element(e) => e.clone(),
+            _ => continue,
+        }
+        let referenced = collect_descendant_producers(el.clone())
+        for ri in 0..referenced.len() {
+            let producer = referenced[ri].clone()
+            if ids.contains_str(producer.clone()) && reachable.insert(producer.clone()) {
+                queue.push(producer.clone())
+            }
+        }
+    }
+    reachable
+}
+
+fn producer_out_frames(root: widevideo.project.XmlElement, rate: WindowRate) -> Map<str, i64> {
+    let map: Map<str, i64> = Map.new()
+    for i in 0..root.children.len() {
+        let el = match root.children[i].clone() {
+            widevideo.project.XmlNode.Element(e) => e.clone(),
+            _ => continue,
+        }
+        if el.name != "chain" && el.name != "producer" {
+            continue
+        }
+        let id = match widevideo.project.XmlElement.attr(el.clone(), "id".clone()) {
+            Option.Some(v) => v.clone(),
+            Option.None => continue,
+        }
+        let out_raw = match widevideo.project.XmlElement.attr(el.clone(), "out".clone()) {
+            Option.Some(v) => v.clone(),
+            Option.None => continue,
+        }
+        match parse_frames(out_raw.clone(), rate.num, rate.den) {
+            Option.Some(out) => map.put(id.clone(), out),
+            Option.None => (),
+        }
+    }
+    map
+}
+
+fn attr_frames(el: widevideo.project.XmlElement, name: str, rate: WindowRate) -> Option<i64> {
+    let raw = match widevideo.project.XmlElement.attr(el.clone(), name.clone()) {
+        Option.Some(v) => v.clone(),
+        Option.None => return Option.None,
+    }
+    parse_frames(raw.clone(), rate.num, rate.den)
+}
+
+/// Trim one playlist's timeline items to [start, end_excl), keeping absolute
+/// timeline positions via a single leading blank of start frames.
+fn trim_playlist(
+    mut playlist: widevideo.project.XmlElement,
+    start: i64,
+    end_excl: i64,
+    rate: WindowRate,
+    producer_outs: Map<str, i64>,
+) {
+    let nodes = playlist.children.clone()
+    let preserved: Vec<widevideo.project.XmlNode> = Vec.new()
+    let emptied: Vec<widevideo.project.XmlNode> = Vec.new()
+    let pending: Vec<PendingEntry> = Vec.new()
+    let cursor: i64 = 0
+    for i in 0..nodes.len() {
+        match nodes[i].clone() {
+            widevideo.project.XmlNode.Element(el) => {
+                if el.name == "entry" {
+                    let entry_in = match attr_frames(el.clone(), "in".clone(), rate.clone()) {
+                        Option.Some(v) => v,
+                        Option.None => 0,
+                    }
+                    let default_out = match widevideo.project.XmlElement.attr(el.clone(), "producer".clone()) {
+                        Option.Some(pid) => match producer_outs.lookup_str(pid.clone()) {
+                            Option.Some(v) => v,
+                            Option.None => entry_in,
+                        },
+                        Option.None => entry_in,
+                    }
+                    let entry_out = match attr_frames(el.clone(), "out".clone(), rate.clone()) {
+                        Option.Some(v) => v,
+                        Option.None => default_out,
+                    }
+                    let raw_dur = entry_out - entry_in + 1
+                    let duration = if raw_dur > 0 { raw_dur } else { 0 }
+                    let item_start = cursor
+                    let item_end = cursor + duration
+                    cursor = item_end
+                    pending.push(PendingEntry {
+                        el: el.clone(),
+                        in_frames: entry_in,
+                        out_frames: entry_out,
+                        item_start: item_start,
+                        item_end: item_end,
+                    })
+                } else if el.name == "blank" {
+                    let length_raw = match attr_frames(el.clone(), "length".clone(), rate.clone()) {
+                        Option.Some(v) => v,
+                        Option.None => 0,
+                    }
+                    let length = if length_raw > 0 { length_raw } else { 0 }
+                    cursor += length
+                } else {
+                    preserved.push(widevideo.project.XmlNode.Element(el.clone()))
+                }
+            },
+            widevideo.project.XmlNode.Text(_) => (),
+            other => preserved.push(other),
+        }
+    }
+
+    let out_cursor: i64 = 0
+    for i in 0..pending.len() {
+        let item = pending[i].clone()
+        let overlap_start = if item.item_start > start { item.item_start } else { start }
+        let overlap_end = if item.item_end < end_excl { item.item_end } else { end_excl }
+        if overlap_start >= overlap_end {
+            continue
+        }
+        if overlap_start > out_cursor {
+            let blank = widevideo.project.XmlElement.new("blank".clone())
+            widevideo.project.XmlElement.set_attr(
+                mut blank,
+                "length".clone(),
+                format_frames(overlap_start - out_cursor, rate.num, rate.den),
+            )
+            emptied.push(widevideo.project.XmlNode.Element(blank.clone()))
+        }
+        let el = item.el.clone()
+        let new_in = item.in_frames + (overlap_start - item.item_start)
+        let new_out = item.out_frames - (item.item_end - overlap_end)
+        widevideo.project.XmlElement.set_attr(mut el, "in".clone(), format_frames(new_in, rate.num, rate.den))
+        widevideo.project.XmlElement.set_attr(mut el, "out".clone(), format_frames(new_out, rate.num, rate.den))
+        emptied.push(widevideo.project.XmlNode.Element(el.clone()))
+        out_cursor = overlap_end
+    }
+
+    let children = preserved.clone()
+    for i in 0..emptied.len() {
+        children.push(emptied[i].clone())
+    }
+    playlist.children = children
+}
+
+/// Build a render-only copy of xml restricted to [start, start + frames).
+pub fn render_window_xml(xml: str, start: i64, frames: i64) -> Result<str, widevideo.host.HostError> {
+    if start < 0 {
+        return .Err(widevideo.host.HostError.Render("render window start must be non-negative".clone()))
+    }
+    if frames < 1 {
+        return .Err(widevideo.host.HostError.Render("render window needs at least one frame".clone()))
+    }
+    let doc_parsed = match widevideo.project.XmlDocument.parse(xml.clone()) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(widevideo.host.HostError.Project(e.clone())),
+    }
+    let doc = doc_parsed.clone()
+    let rate = match profile_rate(doc.clone()) {
+        Option.Some(r) => r.clone(),
+        Option.None => return .Err(widevideo.host.HostError.Render("project XML has no frame-rate profile".clone())),
+    }
+    let final_id = match final_tractor_id(doc.root.clone()) {
+        Option.Some(id) => id.clone(),
+        Option.None => return .Err(widevideo.host.HostError.Render("project XML has no final tractor".clone())),
+    }
+    let reachable = reachable_ids(doc.root.clone(), final_id.clone())
+    let producer_outs = producer_out_frames(doc.root.clone(), rate.clone())
+    let end_excl = start + frames
+
+    let kept: Vec<widevideo.project.XmlNode> = Vec.new()
+    for i in 0..doc.root.children.len() {
+        match doc.root.children[i].clone() {
+            widevideo.project.XmlNode.Element(el) => {
+                if el.name == "playlist" {
+                    let id_attr = widevideo.project.XmlElement.attr(el.clone(), "id".clone())
+                    match id_attr {
+                        Option.Some(id) => {
+                            if id == "main_bin" || !reachable.contains_str(id.clone()) {
+                                continue
+                            }
+                            let copy = el.clone()
+                            trim_playlist(mut copy, start, end_excl, rate.clone(), producer_outs.clone())
+                            kept.push(widevideo.project.XmlNode.Element(copy.clone()))
+                        },
+                        Option.None => kept.push(widevideo.project.XmlNode.Element(el.clone())),
+                    }
+                } else {
+                    let keep = true
+                    match widevideo.project.XmlElement.attr(el.clone(), "id".clone()) {
+                        Option.Some(id) => {
+                            if !reachable.contains_str(id.clone()) {
+                                keep = false
+                            }
+                        },
+                        Option.None => (),
+                    }
+                    if keep {
+                        kept.push(widevideo.project.XmlNode.Element(el.clone()))
+                    }
+                }
+            },
+            other => kept.push(other),
+        }
+    }
+
+    let root = doc.root.clone()
+    root.children = kept.clone()
+    let reachable_after = reachable_ids(root.clone(), final_id.clone())
+    let kept_after: Vec<widevideo.project.XmlNode> = Vec.new()
+    for i in 0..root.children.len() {
+        let node = root.children[i].clone()
+        let keep = true
+        match node.clone() {
+            widevideo.project.XmlNode.Element(el) => {
+                match widevideo.project.XmlElement.attr(el.clone(), "id".clone()) {
+                    Option.Some(id) => {
+                        if !reachable_after.contains_str(id.clone()) {
+                            keep = false
+                        }
+                    },
+                    Option.None => (),
+                }
+            },
+            _ => (),
+        }
+        if keep {
+            kept_after.push(node.clone())
+        }
+    }
+    root.children = kept_after.clone()
+    widevideo.project.XmlElement.set_attr(mut root, "producer".clone(), final_id.clone())
+    let out_doc = widevideo.project.XmlDocument {
+        declaration: doc.declaration.clone(),
+        prolog: doc.prolog.clone(),
+        root: root.clone(),
+        epilog: doc.epilog.clone(),
+    }
+    .Ok(widevideo.project.XmlDocument.serialize(out_doc))
+}

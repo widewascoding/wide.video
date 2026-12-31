@@ -1,0 +1,159 @@
+namespace widevideo.host.captions
+
+fn track(id: str, kind: widevideo.core.TrackKind) -> widevideo.core.Track {
+    widevideo.core.Track {
+        id: id.clone(),
+        kind: kind,
+        name: id.clone(),
+        muted: false,
+        hidden: false,
+        locked: false,
+        height: 67,
+        clips: Vec.new(),
+        effects: Vec.new(),
+    }
+}
+
+fn base_project() -> widevideo.core.Project {
+    let project = widevideo.core.Project.empty("Captions".clone(), widevideo.core.Profile.hd_1080p25())
+    let tracks: Vec<widevideo.core.Track> = Vec.new()
+    tracks.push(track("a1".clone(), widevideo.core.TrackKind.Audio))
+    tracks.push(track("v1".clone(), widevideo.core.TrackKind.Video))
+    tracks.push(track("v2".clone(), widevideo.core.TrackKind.Video))
+    project.sequence.tracks = tracks
+    project
+}
+
+fn unwrap_import(r: Result<(str, Vec<widevideo.core.Operation>, u64), str>) -> (str, Vec<widevideo.core.Operation>, u64) {
+    match r {
+        .Ok(v) => (v.0.clone(), v.1.clone(), v.2),
+        .Err(e) => {
+            assert false
+            ("".clone(), Vec.new(), 0)
+        },
+    }
+}
+
+fn err_text(r: Result<(str, Vec<widevideo.core.Operation>, u64), str>) -> str {
+    match r {
+        .Ok(_) => "expected error".clone(),
+        .Err(e) => e.clone(),
+    }
+}
+
+fn project_with_caption() -> widevideo.core.Project needs { std.sys.Clock } fails { std.NotFound } {
+    let project = base_project()
+    let text = "1\n00:00:00,000 --> 00:00:01,000\nHello\n\n2\n00:00:02,000 --> 00:00:03,000\n<i>World</i> &amp; friends\n"
+    let imported = unwrap_import(import_srt(project.clone(), text.clone(), Option.None, 48, "#ffffff".clone()))
+    let track_id = imported.0.clone()
+    let ops = imported.1.clone()
+    let count = imported.2
+    assert track_id == "v2"
+    assert count == 2
+    let engine = widevideo.core.Engine.new(project.clone()).value()?
+    let tx = widevideo.core.Transaction.new("captions".clone(), "test".clone(), ops.clone())
+    let _applied = widevideo.core.Engine.apply(mut engine, tx).value()?
+    widevideo.core.Engine.project(engine.clone())
+}
+
+test "srt_import_creates_title_clips_and_export_round_trips" {
+    provide { std.sys.Clock.Live } {
+        let project = project_with_caption()?
+        let v2 = match project.sequence.track("v2".clone()) {
+            Option.Some(t) => t.clone(),
+            Option.None => {
+                assert false
+                track("v2".clone(), widevideo.core.TrackKind.Video)
+            },
+        }
+        assert v2.clips.len() == 2
+        let first = v2.clips[0].clone()
+        assert first.start.raw == 0
+        assert first.duration.raw == 25
+        let first_source_id = match first.source_id {
+            Option.Some(id) => id.clone(),
+            Option.None => {
+                assert false
+                "".clone()
+            },
+        }
+        let source_found: Option<widevideo.core.Source> = Option.None
+        for i in 0..project.bin.len() {
+            if project.bin[i].id == first_source_id {
+                source_found = Option.Some(project.bin[i].clone())
+            }
+        }
+        let source = match source_found {
+            Option.Some(s) => s.clone(),
+            Option.None => {
+                assert false
+                widevideo.core.Source {
+                    id: "".clone(),
+                    service: "".clone(),
+                    resource: "".clone(),
+                    length: Option.None,
+                    caption: Option.None,
+                    hash: Option.None,
+                    extra: Map.new(),
+                    title: Option.None,
+                }
+            },
+        }
+        let source_title = match source.title {
+            Option.Some(t) => t.clone(),
+            Option.None => widevideo.core.Title { text: "".clone(), font_size: 0, color: "".clone() },
+        }
+        assert source_title.text == "Hello"
+        assert source.service == widevideo.core.MLT_TITLE_SERVICE
+        let source_caption = match source.caption {
+            Option.Some(c) => c.clone(),
+            Option.None => "".clone(),
+        }
+        assert source_caption == "Hello"
+
+        let exported = export_srt(project.clone(), Option.None)
+        let srt = exported.0.clone()
+        let count = exported.1
+        assert count == 2
+        assert std.text.contains(srt.clone(), "1\n00:00:00,000 --> 00:00:01,000\nHello\n".clone())
+        assert std.text.contains(srt.clone(), "2\n00:00:02,000 --> 00:00:03,000\nWorld & friends\n".clone())
+
+        let text = "00:00:04,000 --> 00:00:05,000\nAgain\n"
+        let second = unwrap_import(import_srt(project.clone(), text.clone(), Option.Some("v2".clone()), 48, "#ffffff".clone()))
+        let ops = second.1.clone()
+        let engine = widevideo.core.Engine.new(project.clone()).value()?
+        let tx = widevideo.core.Transaction.new("captions 2".clone(), "test".clone(), ops.clone())
+        let _applied = widevideo.core.Engine.apply(mut engine, tx).value()?
+        let project2 = widevideo.core.Engine.project(engine.clone())
+        let caption_sources: u64 = 0
+        for i in 0..project2.bin.len() {
+            if std.text.starts_with(project2.bin[i].id.clone(), "caption-".clone()) {
+                caption_sources += 1
+            }
+        }
+        assert caption_sources == 3
+        assert export_cues(project2.clone(), Option.Some("v2".clone())).len() == 3
+    }
+}
+
+test "srt_import_rejects_overlaps_locked_or_audio_tracks_and_bad_style" {
+    provide { std.sys.Clock.Live } {
+        let project = project_with_caption()?
+        let text = "00:00:00,500 --> 00:00:01,500\nOverlap\n"
+        let err = err_text(import_srt(project.clone(), text.clone(), Option.Some("v2".clone()), 48, "#ffffff".clone()))
+        assert std.text.contains(err.clone(), "overlaps clip".clone())
+        let err2 = err_text(import_srt(project.clone(), "00:00:10,000 --> 00:00:11,000\nHi\n".clone(), Option.Some("a1".clone()), 48, "#ffffff".clone()))
+        assert std.text.contains(err2.clone(), "not a video track".clone())
+        let err3 = err_text(import_srt(project.clone(), "00:00:10,000 --> 00:00:11,000\nHi\n".clone(), Option.Some("v9".clone()), 48, "#ffffff".clone()))
+        assert std.text.contains(err3.clone(), "unknown caption track".clone())
+        let err4 = err_text(import_srt(project.clone(), "00:00:10,000 --> 00:00:11,000\nHi\n".clone(), Option.Some("v2".clone()), 2, "#ffffff".clone()))
+        assert std.text.contains(err4.clone(), "invalid caption title style".clone())
+        let err5 = err_text(import_srt(project.clone(), "  \n".clone(), Option.Some("v2".clone()), 48, "#ffffff".clone()))
+        assert std.text.contains(err5.clone(), "no caption cues".clone())
+
+        let fresh = base_project()
+        fresh.sequence.tracks[2].locked = true
+        let err6 = err_text(import_srt(fresh.clone(), "00:00:10,000 --> 00:00:11,000\nHi\n".clone(), Option.Some("v2".clone()), 48, "#ffffff".clone()))
+        assert std.text.contains(err6.clone(), "locked".clone())
+    }
+}

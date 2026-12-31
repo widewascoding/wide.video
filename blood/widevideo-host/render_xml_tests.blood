@@ -1,0 +1,160 @@
+namespace widevideo.host.render_xml
+
+const SAMPLE: str = r#"<?xml version="1.0" encoding="utf-8"?>
+<mlt LC_NUMERIC="C" version="7.43.0" producer="main_bin">
+ <profile frame_rate_num="25" frame_rate_den="1" width="1920" height="1080" progressive="1" colorspace="709"/>
+ <playlist id="main_bin">
+  <entry producer="chain_bin" in="00:00:00.000" out="00:00:09.960"/>
+  <entry producer="chain1" in="00:00:00.000" out="00:00:09.960"/>
+ </playlist>
+ <chain id="chain_bin" out="00:00:09.960">
+  <property name="resource">unused.mp4</property>
+ </chain>
+ <chain id="chain1" out="00:00:09.960">
+  <property name="resource">used.mp4</property>
+ </chain>
+ <chain id="chain2" out="00:00:09.960">
+  <property name="resource">used2.mp4</property>
+ </chain>
+ <playlist id="playlist1">
+  <property name="kdenlive:audio_track">1</property>
+  <entry producer="chain1" in="00:00:00.000" out="00:00:04.960"/>
+  <blank length="00:00:05.000"/>
+  <entry producer="chain2" in="00:00:00.000" out="00:00:09.960"/>
+ </playlist>
+ <playlist id="playlist_unused">
+  <entry producer="chain_bin" in="00:00:00.000" out="00:00:09.960"/>
+ </playlist>
+ <tractor id="tractor0" in="00:00:00.000" out="00:00:19.960">
+  <track producer="playlist1"/>
+ </tractor>
+</mlt>
+"#
+
+fn contains(hay: str, needle: str) -> bool {
+    std.text.contains(hay.clone(), needle.clone())
+}
+
+test "drops_unreachable_bin_chain_and_main_bin" {
+    let windowed = render_window_xml(SAMPLE.clone(), 0, 10).value()?
+    assert !contains(windowed.clone(), "main_bin".clone())
+    assert !contains(windowed.clone(), "chain_bin".clone())
+    assert !contains(windowed.clone(), "unused.mp4".clone())
+    assert !contains(windowed.clone(), "playlist_unused".clone())
+    assert contains(windowed.clone(), "chain1".clone())
+    assert !contains(windowed.clone(), "chain2".clone())
+    assert contains(windowed.clone(), "producer=\"tractor0\"".clone())
+
+    let later = render_window_xml(SAMPLE.clone(), 260, 5).value()?
+    assert contains(later.clone(), "chain2".clone())
+    assert !contains(later.clone(), "chain1".clone())
+    assert !contains(later.clone(), "chain_bin".clone())
+    assert contains(later.clone(), "used2.mp4".clone())
+}
+
+test "trims_playlist_entries_to_the_window_keeping_positions" {
+    let windowed = render_window_xml(SAMPLE.clone(), 275, 10).value()?
+    let doc = widevideo.project.XmlDocument.parse(windowed.clone()).value()?
+    let playlist = match widevideo.project.XmlElement.child(doc.root.clone(), "playlist".clone()) {
+        Option.Some(p) => p.clone(),
+        Option.None => {
+            assert false
+            widevideo.project.XmlElement.new("playlist".clone())
+        },
+    }
+    let children: Vec<widevideo.project.XmlElement> = Vec.new()
+    for i in 0..playlist.children.len() {
+        match playlist.children[i].clone() {
+            widevideo.project.XmlNode.Element(el) => children.push(el.clone()),
+            _ => (),
+        }
+    }
+    assert children[0].name == "property"
+    assert children[1].name == "blank"
+    assert widevideo.project.XmlElement.attr(children[1].clone(), "length".clone()) == Option.Some("00:00:11.000".clone())
+    assert children[2].name == "entry"
+    assert widevideo.project.XmlElement.attr(children[2].clone(), "producer".clone()) == Option.Some("chain2".clone())
+    assert widevideo.project.XmlElement.attr(children[2].clone(), "in".clone()) == Option.Some("00:00:01.000".clone())
+    assert widevideo.project.XmlElement.attr(children[2].clone(), "out".clone()) == Option.Some("00:00:01.360".clone())
+    assert children.len() == 3
+
+    let early = render_window_xml(SAMPLE.clone(), 0, 5).value()?
+    assert !contains(early.clone(), "chain2".clone())
+    let doc2 = widevideo.project.XmlDocument.parse(early.clone()).value()?
+    let playlist2 = match widevideo.project.XmlElement.child(doc2.root.clone(), "playlist".clone()) {
+        Option.Some(p) => p.clone(),
+        Option.None => {
+            assert false
+            widevideo.project.XmlElement.new("playlist".clone())
+        },
+    }
+    let entries = widevideo.project.XmlElement.children_named(playlist2.clone(), "entry".clone())
+    assert entries.len() == 1
+    assert widevideo.project.XmlElement.attr(entries[0].clone(), "in".clone()) == Option.Some("00:00:00.000".clone())
+    assert widevideo.project.XmlElement.attr(entries[0].clone(), "out".clone()) == Option.Some("00:00:00.160".clone())
+}
+
+fn nested_xml() -> str {
+    r#"<?xml version="1.0" encoding="utf-8"?>
+<mlt LC_NUMERIC="C" version="7.43.0" producer="main_bin">
+ <profile frame_rate_num="25" frame_rate_den="1" width="1920" height="1080" progressive="1" colorspace="709"/>
+ <chain id="chain_bin" out="00:00:00.960"><property name="resource">bin.mp4</property></chain>
+ <playlist id="main_bin">
+  <entry producer="chain_bin" in="00:00:00.000" out="00:00:00.960"/>
+ </playlist>
+ <chain id="chain_used" out="00:00:04.960"><property name="resource">used.mp4</property></chain>
+ <playlist id="track_pl">
+  <entry producer="chain_used" in="00:00:00.000" out="00:00:04.960"/>
+ </playlist>
+ <tractor id="tractor0" in="00:00:00.000">
+  <track producer="track_pl"/>
+ </tractor>
+ <playlist id="black_pl"><blank length="00:00:04.960"/></playlist>
+ <tractor id="tractor1" in="00:00:00.000" out="00:00:04.960">
+  <track producer="black_pl"/>
+  <track producer="tractor0"/>
+ </tractor>
+</mlt>
+"#
+}
+
+test "picks_the_timeline_tractor_when_track_tractors_are_nested" {
+    let windowed = render_window_xml(nested_xml(), 0, 5).value()?
+    assert contains(windowed.clone(), "<mlt ".clone())
+    assert contains(windowed.clone(), "producer=\"tractor1\"".clone())
+    assert contains(windowed.clone(), "<tractor id=\"tractor0\"".clone())
+    assert contains(windowed.clone(), "chain_used".clone())
+    assert !contains(windowed.clone(), "chain_bin".clone())
+    assert !contains(windowed.clone(), "main_bin".clone())
+    let doc = widevideo.project.XmlDocument.parse(windowed.clone()).value()?
+    assert widevideo.project.XmlElement.attr(doc.root.clone(), "producer".clone()) == Option.Some("tractor1".clone())
+    let playlist = match widevideo.project.XmlElement.child(doc.root.clone(), "playlist".clone()) {
+        Option.Some(p) => p.clone(),
+        Option.None => {
+            assert false
+            widevideo.project.XmlElement.new("playlist".clone())
+        },
+    }
+    let entries = widevideo.project.XmlElement.children_named(playlist.clone(), "entry".clone())
+    assert entries.len() == 1
+    assert widevideo.project.XmlElement.attr(entries[0].clone(), "out".clone()) == Option.Some("00:00:00.160".clone())
+}
+
+test "timecode_roundtrips_at_60fps" {
+    let frames: Vec<i64> = Vec.new()
+    frames.push(0)
+    frames.push(1)
+    frames.push(30)
+    frames.push(59)
+    frames.push(60)
+    frames.push(3600)
+    frames.push(7199)
+    for i in 0..frames.len() {
+        let frame = frames[i]
+        let text = format_frames(frame, 60, 1)
+        assert parse_frames(text.clone(), 60, 1) == Option.Some(frame)
+    }
+    assert format_frames(30, 60, 1) == "00:00:00.500"
+    assert parse_frames("125".clone(), 25, 1) == Option.Some(125)
+    assert parse_frames("00:01:59.983".clone(), 60, 1) == Option.Some(7199)
+}

@@ -1,0 +1,264 @@
+namespace widevideo.host.captions
+
+// SRT caption export and import helpers. Port of captions.rs.
+
+/// The default caption track: the highest-index (topmost) video track.
+pub fn default_caption_track(project: widevideo.core.Project) -> Option<str> {
+    let tracks = project.sequence.tracks
+    let i = tracks.len()
+    while i > 0 {
+        i -= 1
+        if tracks[i].kind == widevideo.core.TrackKind.Video {
+            return Option.Some(tracks[i].id.clone())
+        }
+    }
+    Option.None
+}
+
+/// Collect caption cues from title clips on video tracks (optionally only one
+/// track), in timeline order.
+pub fn export_cues(project: widevideo.core.Project, track_filter: Option<str>) -> Vec<widevideo.core.CaptionCue> {
+    let cues: Vec<widevideo.core.CaptionCue> = Vec.new()
+    let tracks = project.sequence.tracks
+    for ti in 0..tracks.len() {
+        let track = tracks[ti].clone()
+        if track.kind != widevideo.core.TrackKind.Video {
+            continue
+        }
+        match track_filter.clone() {
+            Option.Some(wanted) => {
+                if track.id != wanted {
+                    continue
+                }
+            },
+            Option.None => (),
+        }
+        for ci in 0..track.clips.len() {
+            let clip = track.clips[ci].clone()
+            let source_id = match clip.source_id {
+                Option.Some(id) => id.clone(),
+                Option.None => continue,
+            }
+            let source_found: Option<widevideo.core.Source> = Option.None
+            for bi in 0..project.bin.len() {
+                if project.bin[bi].id == source_id {
+                    source_found = Option.Some(project.bin[bi].clone())
+                }
+            }
+            let source = match source_found {
+                Option.Some(s) => s.clone(),
+                Option.None => continue,
+            }
+            if !widevideo.core.Source.is_title(source.clone()) {
+                continue
+            }
+            let title = match source.title {
+                Option.Some(t) => t.clone(),
+                Option.None => continue,
+            }
+            cues.push(widevideo.core.CaptionCue {
+                start: clip.start,
+                end: widevideo.core.Frame.new(clip.start.raw + clip.duration.raw),
+                text: title.text.clone(),
+            })
+        }
+    }
+    cues.sort_by_key { c => (c.start.raw, c.end.raw) }
+    cues
+}
+
+/// Format the project's title clips as an SRT document at the project fps.
+pub fn export_srt(project: widevideo.core.Project, track_filter: Option<str>) -> (str, u64) {
+    let cues = export_cues(project.clone(), track_filter)
+    let srt = widevideo.core.format_srt(cues.clone(), project.profile.frame_rate)
+    (srt, cues.len())
+}
+
+/// Parse an SRT document at the project fps.
+pub fn parse_srt_for_project(project: widevideo.core.Project, text: str) -> Result<Vec<widevideo.core.CaptionCue>, str> {
+    match widevideo.core.parse_srt(text.clone(), project.profile.frame_rate) {
+        .Ok(cues) => .Ok(cues),
+        .Err(err) => .Err(widevideo.core.SrtError.message(err)),
+    }
+}
+
+fn summary_caption(text: str) -> str {
+    let lines = text.lines()
+    let raw_first = if lines.len() > 0 { lines[0].clone() } else { "Caption".clone() }
+    let first = std.text.trim(raw_first.clone())
+    let summary = ""
+    let count: u64 = 0
+    for ch in first.chars() {
+        if count >= 40 {
+            break
+        }
+        std.text.push_char(mut summary, ch)
+        count += 1
+    }
+    if summary.len() == 0 {
+        "Caption".clone()
+    } else {
+        summary.clone()
+    }
+}
+
+/// Next free `{prefix}-{n}` id (starting at 1), recording it as used.
+fn next_numbered_id(prefix: str, mut used: Set<str>) -> str {
+    let n: u64 = 1
+    let result = "".clone()
+    let done = false
+    while !done {
+        let candidate = "${prefix}-${n}"
+        if used.insert(candidate.clone()) {
+            result = candidate.clone()
+            done = true
+        } else {
+            n += 1
+        }
+    }
+    result
+}
+
+/// Build the operations that add one title source + timeline clip per cue.
+pub fn import_operations(
+    project: widevideo.core.Project,
+    cues: Vec<widevideo.core.CaptionCue>,
+    track_id: str,
+    font_size: u32,
+    color: str,
+) -> Result<Vec<widevideo.core.Operation>, str> {
+    if cues.is_empty() {
+        return .Err("SRT file contains no caption cues".clone())
+    }
+    let track_found: Option<widevideo.core.Track> = Option.None
+    for ti in 0..project.sequence.tracks.len() {
+        if project.sequence.tracks[ti].id == track_id {
+            track_found = Option.Some(project.sequence.tracks[ti].clone())
+        }
+    }
+    let track = match track_found {
+        Option.Some(t) => t,
+        Option.None => return .Err("unknown caption track '${track_id}'"),
+    }
+    if track.kind != widevideo.core.TrackKind.Video {
+        return .Err("caption track '${track_id}' is not a video track (titles render on video tracks)")
+    }
+    if track.locked {
+        return .Err("track '${track_id}' is locked")
+    }
+    let template_title = widevideo.core.Title {
+        text: "Caption".clone(),
+        font_size: font_size,
+        color: color.clone(),
+    }
+    let template_title = match widevideo.core.Title.normalized(template_title) {
+        .Ok(t) => t,
+        .Err(err) => return .Err("invalid caption title style: $err"),
+    }
+
+    for index in 0..cues.len() {
+        let cue = cues[index].clone()
+        if cue.start.raw < 0 || cue.end.raw <= cue.start.raw {
+            return .Err("caption cue ${index + 1} has an invalid range [${cue.start.raw} , ${cue.end.raw})")
+        }
+        for ei in 0..track.clips.len() {
+            let existing = track.clips[ei].clone()
+            let existing_end = existing.start.raw + existing.duration.raw
+            if cue.start.raw < existing_end && existing.start.raw < cue.end.raw {
+                return .Err("caption cue ${index + 1} [${cue.start.raw} , ${cue.end.raw}) overlaps clip '${existing.id}' [${existing.start.raw} , ${existing_end}) on track '${track_id}'")
+            }
+        }
+    }
+
+    let used: Set<str> = Set.new()
+    for source in project.bin {
+        used.insert(source.id.clone())
+    }
+    used.insert(project.sequence.id.clone())
+    for track in project.sequence.tracks {
+        used.insert(track.id.clone())
+        for clip in track.clips {
+            used.insert(clip.id.clone())
+        }
+    }
+
+    let operations: Vec<widevideo.core.Operation> = Vec.new()
+    for ci in 0..cues.len() {
+        let cue = cues[ci].clone()
+        let title = widevideo.core.Title {
+            text: cue.text.clone(),
+            font_size: template_title.font_size,
+            color: template_title.color.clone(),
+        }
+        match widevideo.core.Title.normalized(title.clone()) {
+            .Ok(_) => (),
+            .Err(err) => return .Err("caption text is not a valid title: $err"),
+        }
+        let duration = widevideo.core.Frame.new(cue.end.raw - cue.start.raw)
+        let source_id = next_numbered_id("caption".clone(), mut used)
+        let clip_id = next_numbered_id("caption-clip".clone(), mut used)
+        operations.push(widevideo.core.Operation.AddSource(widevideo.core.Source {
+            id: source_id.clone(),
+            service: widevideo.core.MLT_TITLE_SERVICE.clone(),
+            resource: "".clone(),
+            length: Option.Some(duration),
+            caption: Option.Some(summary_caption(title.text.clone())),
+            hash: Option.None,
+            extra: Map.new(),
+            title: Option.Some(title),
+        }))
+        operations.push(widevideo.core.Operation.AddClip {
+            track_id: track_id.clone(),
+            clip: widevideo.core.Clip {
+                id: clip_id.clone(),
+                source_id: Option.Some(source_id.clone()),
+                resource: Option.None,
+                start: cue.start,
+                duration: duration,
+                source_in: widevideo.core.FRAME_ZERO,
+                speed: 1.0,
+                effects: Vec.new(),
+                label: Option.None,
+                color: Option.None,
+            },
+        })
+    }
+    .Ok(operations)
+}
+
+/// Parse SRT and build import operations in one step.
+pub fn import_srt(
+    project: widevideo.core.Project,
+    text: str,
+    track_id: Option<str>,
+    font_size: u32,
+    color: str,
+) -> Result<(str, Vec<widevideo.core.Operation>, u64), str> {
+    let track = match track_id {
+        Option.Some(id) => id.clone(),
+        Option.None => match default_caption_track(project.clone()) {
+            Option.Some(t) => t.clone(),
+            Option.None => return .Err("project has no video track for captions"),
+        },
+    }
+    let cues = parse_srt_for_project(project.clone(), text.clone())?
+    let count = cues.len()
+    let operations = import_operations(project, cues, track.clone(), font_size, color)?
+    .Ok((track, operations, count))
+}
+
+/// Total duration in frames spanned by a cue list (0 when empty).
+pub fn cues_span(cues: Vec<widevideo.core.CaptionCue>) -> widevideo.core.Frame {
+    let max_end: i64 = 0
+    for i in 0..cues.len() {
+        if cues[i].end.raw > max_end {
+            max_end = cues[i].end.raw
+        }
+    }
+    widevideo.core.Frame.new(max_end)
+}
+
+/// Frame rate helper exported for callers formatting their own timestamps.
+pub fn project_rate(project: widevideo.core.Project) -> widevideo.core.FrameRate {
+    project.profile.frame_rate
+}
