@@ -1,0 +1,618 @@
+namespace widevideo.host.archive
+
+// Ports of the archive.rs unit tests.
+
+fn corpus(name: str) -> str {
+    "tests/corpus/kdenlive-dataset/${name}"
+}
+
+fn corpus_av() -> str {
+    corpus("av.kdenlive".clone())
+}
+
+fn apply(
+    session: widevideo.host.session.Session,
+    label: str,
+    operations: Vec<widevideo.core.Operation>,
+) -> Result<u64, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let state = widevideo.host.session.Session.state(session.clone())?
+    let base = widevideo.core.Engine.revision(state.engine.clone())
+    let tx = widevideo.core.Transaction.new(label.clone(), "human".clone(), operations.clone())
+    tx.base_revision = Option.Some(base)
+    let result = widevideo.host.session.Session.apply(session.clone(), tx.clone())?
+    .Ok(result.entry.applied_revision)
+}
+
+fn media_source(id: str, resource: str) -> widevideo.core.Source {
+    widevideo.core.Source {
+        id: id.clone(),
+        service: "avformat-novalidate".clone(),
+        resource: resource.clone(),
+        length: Option.Some(widevideo.core.Frame.new(5)),
+        caption: Option.None,
+        hash: Option.None,
+        extra: Map.new(),
+        title: Option.None,
+    }
+}
+
+fn add_clip(track: str, id: str, source: str, start: i64, duration: i64) -> widevideo.core.Operation {
+    widevideo.core.Operation.AddClip {
+        track_id: track.clone(),
+        clip: widevideo.core.Clip {
+            id: id.clone(),
+            source_id: Option.Some(source.clone()),
+            resource: Option.None,
+            start: widevideo.core.Frame.new(start),
+            duration: widevideo.core.Frame.new(duration),
+            source_in: widevideo.core.Frame.new(0),
+            speed: 1.0,
+            effects: Vec.new(),
+            label: Option.None,
+            color: Option.None,
+        },
+    }
+}
+
+fn copy_file_bytes(from: str, to: str) -> Result<(), widevideo.host.HostError> needs { std.sys.Fs } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read(from.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    let bytes = match read {
+        .Ok(b) => b,
+        .Err(e) => return .Err(widevideo.host.HostError.Io { context: "failed to read ${from}", source: "${e}" }),
+    }
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write(to.clone(), bytes.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match wrote {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(widevideo.host.HostError.Io { context: "failed to write ${to}", source: "${e}" }),
+    }
+}
+
+fn read_manifest(path: str) -> Result<ArchiveManifest, widevideo.host.HostError> needs { std.sys.Fs } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    let bytes = match read {
+        .Ok(b) => b,
+        .Err(e) => return .Err(widevideo.host.HostError.Io { context: "failed to read ${path}", source: "${e}" }),
+    }
+    if bytes.len() < 24 {
+        return .Err(widevideo.host.HostError.Session("manifest too short".clone()))
+    }
+    assert has_magic_at(bytes.clone(), 0)
+    assert has_magic_at(bytes.clone(), bytes.len() - 8)
+    let len = read_u64_le(bytes.clone(), bytes.len() - 16)
+    let start = bytes.len() - 16 - len
+    let chunk: Vec<u8> = Vec.new()
+    let i: u64 = start
+    while i < start + len {
+        chunk.push(bytes[i])
+        i += 1
+    }
+    let text: Option<str> = try {
+        .Some(std.text.from_utf8(chunk.clone())?)
+    } catch {
+        _ => .None,
+    }
+    let text_value = match text {
+        .Some(t) => t.clone(),
+        .None => return .Err(widevideo.host.HostError.Session("manifest not utf8".clone())),
+    }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(text_value.clone())?)
+    } catch {
+        _ => .None,
+    }
+    let value = match parsed {
+        .Some(v) => v.clone(),
+        .None => return .Err(widevideo.host.HostError.Session("manifest not json".clone())),
+    }
+    match archive_manifest_from_json(value.clone()) {
+        .Some(m) => .Ok(m),
+        .None => .Err(widevideo.host.HostError.Session("manifest fields missing".clone())),
+    }
+}
+
+fn craft_archive(
+    path: str,
+    manifest: ArchiveManifest,
+    data: [u8],
+) -> Result<(), widevideo.host.HostError> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = Vec.new()
+    let magic = std.bytes.of_str(MAGIC.clone())
+    for i in 0..magic.len() {
+        bytes.push(magic[i])
+    }
+    for i in 0..data.len() {
+        bytes.push(data[i])
+    }
+    let encoded_text = std.json.encode_pretty(archive_manifest_to_json(manifest.clone()))
+    let encoded = std.bytes.of_str(encoded_text.clone())
+    for i in 0..encoded.len() {
+        bytes.push(encoded[i])
+    }
+    push_u64_le(mut bytes, encoded.len())
+    for i in 0..magic.len() {
+        bytes.push(magic[i])
+    }
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write(path.clone(), bytes.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match wrote {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(widevideo.host.HostError.Io { context: "failed to write ${path}", source: "${e}" }),
+    }
+}
+
+fn empty_manifest(files: Vec<ArchiveFile>) -> ArchiveManifest {
+    ArchiveManifest {
+        format: ARCHIVE_FORMAT.clone(),
+        created_at: 0,
+        project: "test".clone(),
+        project_id: "test".clone(),
+        revision: 0,
+        journal_entries: 0,
+        files: files.clone(),
+        media: Vec.new(),
+        missing_media: Vec.new(),
+    }
+}
+
+fn error_message_restore(r: Result<(widevideo.host.session.Session, RestoreResult), widevideo.host.HostError>) -> str {
+    match r {
+        .Ok(_) => "expected error".clone(),
+        .Err(e) => widevideo.host.HostError.message(e.clone()),
+    }
+}
+
+fn error_message_archive(r: Result<ArchiveResult, widevideo.host.HostError>) -> str {
+    match r {
+        .Ok(_) => "expected error".clone(),
+        .Err(e) => widevideo.host.HostError.message(e.clone()),
+    }
+}
+
+test "crc32_matches_reference_vector" {
+    assert crc32_bytes(std.bytes.of_str("123456789".clone())) == 3421780262
+    let crc = Crc32.new()
+    Crc32.update(mut crc, std.bytes.of_str("1234".clone()))
+    Crc32.update(mut crc, std.bytes.of_str("56789".clone()))
+    assert Crc32.finish(crc.clone()) == 3421780262
+}
+
+test "archive_roundtrip_rewrites_media_and_stays_editable" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-archive-test-roundtrip-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let session = widevideo.host.session.Session.init(
+            corpus_av(),
+            std.path.join(root.clone(), "session"),
+        ).value()?
+        let media_dir = std.path.join(root.clone(), "media-src")
+        std.sys.Fs.make_dir_all(media_dir.clone())?
+        let blue = std.path.join(media_dir.clone(), "blue clip.mp4")
+        copy_file_bytes(corpus("blue.mp4".clone()), blue.clone()).value()?
+        let blue_text = blue.clone()
+
+        let ops_blue: Vec<widevideo.core.Operation> = Vec.new()
+        ops_blue.push(widevideo.core.Operation.AddSource(media_source("s-blue".clone(), blue_text.clone())))
+        let _r0 = apply(session.clone(), "import blue".clone(), ops_blue.clone()).value()?
+        let ops_clip: Vec<widevideo.core.Operation> = Vec.new()
+        ops_clip.push(add_clip("v1".clone(), "c-blue".clone(), "s-blue".clone(), 600, 5))
+        let _r1 = apply(session.clone(), "add clip".clone(), ops_clip.clone()).value()?
+        let ops_speed: Vec<widevideo.core.Operation> = Vec.new()
+        ops_speed.push(widevideo.core.Operation.SetClipSpeed {
+            track_id: "v1".clone(),
+            clip_id: "c-blue".clone(),
+            speed: 2.0,
+        })
+        let _r2 = apply(session.clone(), "speed".clone(), ops_speed.clone()).value()?
+        let snap = widevideo.host.session.Session.create_snapshot(
+            session.clone(),
+            "with media".clone(),
+            "before archive".clone(),
+        ).value()?
+
+        let archive = std.path.join(root.clone(), "bundle.widearchive")
+        let result = create_archive(session.clone(), archive.clone()).value()?
+        assert result.format == ARCHIVE_FORMAT
+        assert result.revision == 3
+        assert result.journal_entries == 3
+        assert result.media == 1
+        assert result.missing_media.is_empty()
+        let manifest = read_manifest(archive.clone()).value()?
+        assert manifest.media.len() == 1
+        assert manifest.media[0].path == "media/blue_clip.mp4"
+        let has_snap = false
+        for i in 0..manifest.files.len() {
+            if manifest.files[i].path == "snapshots/${snap.id}.kdenlive" {
+                has_snap = true
+            }
+        }
+        assert has_snap
+
+        std.sys.Fs.remove_tree(media_dir.clone())?
+        let moved_dir = std.path.join(root.clone(), "elsewhere")
+        std.sys.Fs.make_dir_all(moved_dir.clone())?
+        let moved = std.path.join(moved_dir.clone(), "bundle.widearchive")
+        std.sys.Fs.rename(archive.clone(), moved.clone())?
+
+        let restored_dir = std.path.join(root.clone(), "restored-session")
+        let pair = restore_archive(moved.clone(), restored_dir.clone()).value()?
+        let restored = pair.0.clone()
+        let restore_result = pair.1.clone()
+        assert restore_result.revision == 3
+        assert restore_result.journal_entries == 3
+        assert restore_result.media == 1
+        assert restore_result.session == restored_dir
+        assert widevideo.host.session.Session.source_dir(restored.clone()).is_none()
+        assert is_file(std.path.join(restored_dir.clone(), "media/blue_clip.mp4".clone()))
+
+        let status = widevideo.host.session.Session.status(restored.clone()).value()?
+        assert status.revision == 3
+        assert status.journal_entries == 3
+        let source_resource = ""
+        for i in 0..status.sources.len() {
+            if status.sources[i].id == "s-blue" {
+                source_resource = status.sources[i].resource.clone()
+            }
+        }
+        assert source_resource == "media/blue_clip.mp4"
+        let working_path = widevideo.host.session.Session.working_path(restored.clone())
+        let working = std.sys.Fs.read_text(working_path.clone())?
+        assert std.text.contains(working.clone(), "media/blue_clip.mp4".clone())
+        assert std.text.contains(working.clone(), "2:media/blue_clip.mp4".clone())
+        assert !std.text.contains(working.clone(), blue_text.clone())
+        let journal_path = widevideo.host.session.Session.journal_path(restored.clone())
+        let journal = std.sys.Fs.read_text(journal_path.clone())?
+        assert std.text.contains(journal.clone(), "media/blue_clip.mp4".clone())
+        assert !std.text.contains(journal.clone(), blue_text.clone())
+        let snapshot_path = std.path.join(restored_dir.clone(), "snapshots/${snap.id}.kdenlive")
+        let snapshot_text = std.sys.Fs.read_text(snapshot_path.clone())?
+        assert std.text.contains(snapshot_text.clone(), "media/blue_clip.mp4".clone())
+        assert !std.text.contains(snapshot_text.clone(), blue_text.clone())
+
+        let undo = widevideo.host.session.Session.undo(restored.clone(), "human".clone()).value()?
+        assert undo.entry.applied_revision == 4
+        let redo = widevideo.host.session.Session.redo(restored.clone(), "human".clone()).value()?
+        assert redo.entry.applied_revision == 5
+        let ops_second: Vec<widevideo.core.Operation> = Vec.new()
+        ops_second.push(add_clip("v1".clone(), "c-blue-2".clone(), "s-blue".clone(), 2000, 5))
+        let _r3 = apply(restored.clone(), "second clip".clone(), ops_second.clone()).value()?
+        assert widevideo.host.session.Session.status(restored.clone()).value()?.revision == 6
+
+        let second = create_archive(
+            restored.clone(),
+            std.path.join(root.clone(), "restored.widearchive"),
+        ).value()?
+        assert second.media == 1
+        assert second.missing_media.is_empty()
+    }
+}
+
+test "relative_resources_dedupe_and_snapshots_backups_are_rewritten" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-archive-test-relative-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let project_dir = std.path.join(root.clone(), "project")
+        std.sys.Fs.make_dir_all(project_dir.clone())?
+        copy_file_bytes(corpus_av(), std.path.join(project_dir.clone(), "project.kdenlive".clone())).value()?
+        copy_file_bytes(corpus("blue.mp4".clone()), std.path.join(project_dir.clone(), "blue.mp4".clone())).value()?
+        let session_dir = std.path.join(root.clone(), "session")
+        let session = widevideo.host.session.Session.init(
+            std.path.join(project_dir.clone(), "project.kdenlive".clone()),
+            session_dir.clone(),
+        ).value()?
+
+        let ops_rel: Vec<widevideo.core.Operation> = Vec.new()
+        ops_rel.push(widevideo.core.Operation.AddSource(media_source("s-rel".clone(), "blue.mp4".clone())))
+        let _r0 = apply(session.clone(), "relative source".clone(), ops_rel.clone()).value()?
+        let abs_blue = std.path.join(project_dir.clone(), "blue.mp4".clone())
+        let ops_abs: Vec<widevideo.core.Operation> = Vec.new()
+        ops_abs.push(widevideo.core.Operation.AddSource(media_source("s-abs".clone(), abs_blue.clone())))
+        let _r1 = apply(session.clone(), "absolute source".clone(), ops_abs.clone()).value()?
+        let ops_clip: Vec<widevideo.core.Operation> = Vec.new()
+        ops_clip.push(add_clip("v1".clone(), "c-rel".clone(), "s-rel".clone(), 600, 5))
+        let _r2 = apply(session.clone(), "add clip".clone(), ops_clip.clone()).value()?
+        let _snap = widevideo.host.session.Session.create_snapshot(
+            session.clone(),
+            "rel".clone(),
+            "".clone(),
+        ).value()?
+        let out = std.path.join(root.clone(), "cut.kdenlive")
+        let _saved1 = widevideo.host.session.Session.save(session.clone(), out.clone()).value()?
+        let second_save = widevideo.host.session.Session.save(session.clone(), out.clone()).value()?
+        let backup = match second_save.backup {
+            Option.Some(b) => b.clone(),
+            Option.None => {
+                assert false
+                "".clone()
+            },
+        }
+        assert is_file(backup.clone())
+
+        let archive = std.path.join(root.clone(), "relative.widearchive")
+        let result = create_archive(session.clone(), archive.clone()).value()?
+        assert result.media == 1
+        let manifest = read_manifest(archive.clone()).value()?
+        assert manifest.media.len() == 1
+        assert manifest.media[0].path == "media/blue.mp4"
+        let has_backup = false
+        for i in 0..manifest.files.len() {
+            let path = manifest.files[i].path.clone()
+            if std.text.starts_with(path.clone(), "backups/".clone())
+                && std.text.ends_with(path.clone(), ".kdenlive".clone())
+            {
+                has_backup = true
+            }
+        }
+        assert has_backup
+
+        std.sys.Fs.remove_tree(project_dir.clone())?
+        let restored_dir = std.path.join(root.clone(), "restored-relative")
+        let pair = restore_archive(archive.clone(), restored_dir.clone()).value()?
+        let restored = pair.0.clone()
+        let restore_result = pair.1.clone()
+        assert restore_result.media == 1
+        let status = widevideo.host.session.Session.status(restored.clone()).value()?
+        for id in ["s-rel", "s-abs"] {
+            let found_resource = ""
+            let found = false
+            for i in 0..status.sources.len() {
+                if status.sources[i].id == id {
+                    found = true
+                    found_resource = status.sources[i].resource.clone()
+                }
+            }
+            assert found
+            assert found_resource == "media/blue.mp4"
+        }
+        let backup_name = last_component(backup.clone())
+        let restored_backup_path = std.path.join(restored_dir.clone(), "backups/${backup_name}")
+        let restored_backup = std.sys.Fs.read_text(restored_backup_path.clone())?
+        assert std.text.contains(restored_backup.clone(), ">media/blue.mp4<".clone())
+        assert !std.text.contains(restored_backup.clone(), project_dir.clone())
+        let snapshots = widevideo.host.session.Session.list_snapshots(restored.clone()).value()?
+        assert snapshots.len() == 1
+        let snap_text = std.sys.Fs.read_text(snapshots[0].path.clone())?
+        assert std.text.contains(snap_text.clone(), ">media/blue.mp4<".clone())
+        let reopened = widevideo.host.session.Session.restore_backup(
+            restored.clone(),
+            backup_name.clone(),
+            std.path.join(root.clone(), "reopened"),
+        ).value()?
+        let reopened_status = widevideo.host.session.Session.status(reopened.clone()).value()?
+        let reopened_resource = ""
+        for i in 0..reopened_status.sources.len() {
+            if reopened_status.sources[i].id == "s-rel" {
+                reopened_resource = reopened_status.sources[i].resource.clone()
+            }
+        }
+        assert reopened_resource == "media/blue.mp4"
+    }
+}
+
+test "media_name_collisions_get_unique_suffixes" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-archive-test-collide-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let session = widevideo.host.session.Session.init(
+            corpus_av(),
+            std.path.join(root.clone(), "session"),
+        ).value()?
+        let dir_a = std.path.join(root.clone(), "a")
+        let dir_b = std.path.join(root.clone(), "b")
+        std.sys.Fs.make_dir_all(dir_a.clone())?
+        std.sys.Fs.make_dir_all(dir_b.clone())?
+        copy_file_bytes(corpus("blue.mp4".clone()), std.path.join(dir_a.clone(), "blue.mp4".clone())).value()?
+        copy_file_bytes(corpus("green.mp4".clone()), std.path.join(dir_b.clone(), "blue.mp4".clone())).value()?
+        let first = std.path.join(dir_a.clone(), "blue.mp4".clone())
+        let second = std.path.join(dir_b.clone(), "blue.mp4".clone())
+        let ops_first: Vec<widevideo.core.Operation> = Vec.new()
+        ops_first.push(widevideo.core.Operation.AddSource(media_source("s-1".clone(), first.clone())))
+        let _r0 = apply(session.clone(), "first".clone(), ops_first.clone()).value()?
+        let ops_second: Vec<widevideo.core.Operation> = Vec.new()
+        ops_second.push(widevideo.core.Operation.AddSource(media_source("s-2".clone(), second.clone())))
+        let _r1 = apply(session.clone(), "second".clone(), ops_second.clone()).value()?
+        let archive = std.path.join(root.clone(), "collide.widearchive")
+        let result = create_archive(session.clone(), archive.clone()).value()?
+        assert result.media == 2
+        let manifest = read_manifest(archive.clone()).value()?
+        let paths: Vec<str> = Vec.new()
+        for i in 0..manifest.media.len() {
+            paths.push(manifest.media[i].path.clone())
+        }
+        paths.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+        assert paths.len() == 2
+        assert paths[0] == "media/blue-2.mp4"
+        assert paths[1] == "media/blue.mp4"
+        let restored = restore_archive(
+            archive.clone(),
+            std.path.join(root.clone(), "restored"),
+        ).value()?.0.clone()
+        let restored_dir = widevideo.host.session.Session.dir(restored.clone())
+        assert is_file(std.path.join(restored_dir.clone(), "media/blue.mp4".clone()))
+        assert is_file(std.path.join(restored_dir.clone(), "media/blue-2.mp4".clone()))
+    }
+}
+
+test "archive_reports_missing_media_and_excludes_private_files" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-archive-test-missing-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let session = widevideo.host.session.Session.init(
+            corpus_av(),
+            std.path.join(root.clone(), "session"),
+        ).value()?
+        let missing_path = std.path.join(root.clone(), "gone/lost.mp4")
+        let missing_text = missing_path.clone()
+        let ops_missing: Vec<widevideo.core.Operation> = Vec.new()
+        ops_missing.push(widevideo.core.Operation.AddSource(media_source("s-missing".clone(), missing_text.clone())))
+        let _r0 = apply(session.clone(), "missing source".clone(), ops_missing.clone()).value()?
+        let session_dir = widevideo.host.session.Session.dir(session.clone())
+        std.sys.Fs.write(std.path.join(session_dir.clone(), "tokens.json".clone()), std.bytes.of_str("secret".clone()))?
+        let proxies_dir = std.path.join(session_dir.clone(), "proxies")
+        std.sys.Fs.make_dir_all(proxies_dir.clone())?
+        std.sys.Fs.write(std.path.join(proxies_dir.clone(), "index.json".clone()), std.bytes.of_str("{}".clone()))?
+        std.sys.Fs.write(std.path.join(session_dir.clone(), "autosave.kdenlive".clone()), std.bytes.of_str("autosave".clone()))?
+        std.sys.Fs.write(std.path.join(session_dir.clone(), "stale.tmp-1".clone()), std.bytes.of_str("temp".clone()))?
+
+        let base_path = widevideo.host.session.Session.base_path(session.clone())
+        let err = error_message_archive(create_archive(session.clone(), base_path.clone()))
+        assert std.text.contains(err.clone(), "refusing to overwrite".clone())
+        assert is_file(base_path.clone())
+
+        let archive = std.path.join(root.clone(), "missing.widearchive")
+        let result = create_archive(session.clone(), archive.clone()).value()?
+        assert result.media == 0
+        assert result.missing_media.len() == 1
+        assert result.missing_media[0] == missing_text
+        let manifest = read_manifest(archive.clone()).value()?
+        let any_private = false
+        let has_events = false
+        for i in 0..manifest.files.len() {
+            let path = manifest.files[i].path.clone()
+            if std.text.contains(path.clone(), "tokens.json".clone())
+                || std.text.starts_with(path.clone(), "proxies/".clone())
+                || std.text.contains(path.clone(), "autosave".clone())
+                || std.text.contains(path.clone(), ".tmp-".clone())
+            {
+                any_private = true
+            }
+            if path == "events.jsonl" {
+                has_events = true
+            }
+        }
+        assert !any_private
+        assert has_events
+        assert manifest.missing_media.len() == 1
+        assert manifest.missing_media[0] == missing_text
+
+        let restored_dir = std.path.join(root.clone(), "restored")
+        let pair = restore_archive(archive.clone(), restored_dir.clone()).value()?
+        let restored = pair.0.clone()
+        let restore_result = pair.1.clone()
+        assert restore_result.missing_media.len() == 1
+        assert restore_result.missing_media[0] == missing_text
+        let status = widevideo.host.session.Session.status(restored.clone()).value()?
+        let missing_resource = ""
+        for i in 0..status.sources.len() {
+            if status.sources[i].id == "s-missing" {
+                missing_resource = status.sources[i].resource.clone()
+            }
+        }
+        assert missing_resource == missing_text
+        let tokens = std.sys.Fs.read_text(std.path.join(restored_dir.clone(), "tokens.json".clone()))?
+        assert !std.text.contains(tokens.clone(), "secret".clone())
+        assert !path_exists(std.path.join(restored_dir.clone(), "proxies".clone()))
+        assert !path_exists(std.path.join(restored_dir.clone(), "autosave.kdenlive".clone()))
+
+        let err2 = error_message_restore(restore_archive(archive.clone(), restored_dir.clone()))
+        assert std.text.contains(err2.clone(), "already exists".clone())
+        assert widevideo.host.session.Session.status(restored.clone()).value()?.revision == 1
+    }
+}
+
+test "restore_rejects_bad_magic_tampering_and_unsafe_paths" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-archive-test-safety-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let session = widevideo.host.session.Session.init(
+            corpus_av(),
+            std.path.join(root.clone(), "session"),
+        ).value()?
+        let archive = std.path.join(root.clone(), "safe.widearchive")
+        let _created = create_archive(session.clone(), archive.clone()).value()?
+
+        let out = std.path.join(root.clone(), "out")
+        let bad = std.path.join(root.clone(), "bad.widearchive")
+        let bad_bytes: Vec<u8> = Vec.new()
+        let prefix = std.bytes.of_str("NOTANARC".clone())
+        for i in 0..prefix.len() {
+            bad_bytes.push(prefix[i])
+        }
+        for _ in 0..24 {
+            bad_bytes.push(0)
+        }
+        std.sys.Fs.write(bad.clone(), bad_bytes.clone())?
+        let err = error_message_restore(restore_archive(bad.clone(), out.clone()))
+        assert std.text.contains(err.clone(), "bad magic".clone())
+        let truncated = std.path.join(root.clone(), "short.widearchive")
+        std.sys.Fs.write(truncated.clone(), std.bytes.of_str("WDARCH01".clone()))?
+        let err_short = error_message_restore(restore_archive(truncated.clone(), out.clone()))
+        assert std.text.contains(err_short.clone(), "too short".clone())
+        assert !path_exists(out.clone())
+
+        let tampered = std.path.join(root.clone(), "tampered.widearchive")
+        let bytes = std.sys.Fs.read(archive.clone())?
+        bytes[8] = bytes[8] ^ 255
+        std.sys.Fs.write(tampered.clone(), bytes.clone())?
+        let err_crc = error_message_restore(restore_archive(tampered.clone(), out.clone()))
+        assert std.text.contains(err_crc.clone(), "CRC32".clone())
+        assert !path_exists(out.clone())
+        let staging_expected = "${out}.staging-${std.sys.Process.pid()}"
+        assert !path_exists(staging_expected.clone())
+
+        let case_paths = ["../evil.txt", "C:/evil.txt", "snapshots/..\\evil", "tokens.json"]
+        let case_needles = [
+            "unsafe archive path",
+            "unsafe archive path",
+            "unsafe archive path",
+            "outside the allowed session layout",
+        ]
+        for index in 0..case_paths.len() {
+            let files: Vec<ArchiveFile> = Vec.new()
+            files.push(ArchiveFile {
+                path: case_paths[index].clone(),
+                bytes: 1,
+                crc32: crc32_bytes(std.bytes.of_str("x".clone())),
+            })
+            let crafted = std.path.join(root.clone(), "crafted-${index}.widearchive")
+            let _ = craft_archive(crafted.clone(), empty_manifest(files.clone()), std.bytes.of_str("x".clone())).value()?
+            let err_case = error_message_restore(restore_archive(crafted.clone(), out.clone()))
+            assert std.text.contains(err_case.clone(), case_needles[index].clone())
+            assert !path_exists(out.clone())
+        }
+
+        let duplicate = std.path.join(root.clone(), "duplicate.widearchive")
+        let dup_files: Vec<ArchiveFile> = Vec.new()
+        dup_files.push(ArchiveFile {
+            path: "snapshots/a.kdenlive".clone(),
+            bytes: 0,
+            crc32: crc32_bytes(std.bytes.of_str("".clone())),
+        })
+        dup_files.push(ArchiveFile {
+            path: "snapshots/A.kdenlive".clone(),
+            bytes: 0,
+            crc32: crc32_bytes(std.bytes.of_str("".clone())),
+        })
+        let _ = craft_archive(duplicate.clone(), empty_manifest(dup_files.clone()), std.bytes.of_str("".clone())).value()?
+        let err_dup = error_message_restore(restore_archive(duplicate.clone(), out.clone()))
+        assert std.text.contains(err_dup.clone(), "duplicate file path".clone())
+
+        let wrong_format = std.path.join(root.clone(), "wrong-format.widearchive")
+        let manifest = empty_manifest(Vec.new())
+        manifest.format = "widevideo-archive/99".clone()
+        let _ = craft_archive(wrong_format.clone(), manifest.clone(), std.bytes.of_str("".clone())).value()?
+        let err_fmt = error_message_restore(restore_archive(wrong_format.clone(), out.clone()))
+        assert std.text.contains(err_fmt.clone(), "unsupported archive format".clone())
+    }
+}

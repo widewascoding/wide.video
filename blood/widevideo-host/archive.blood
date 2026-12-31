@@ -1,0 +1,1935 @@
+namespace widevideo.host.archive
+
+// Portable project archive (.widearchive). Mirrors
+// crates/widevideo-host/src/archive.rs.
+//
+// Container layout (all integers little-endian):
+//   "WDARCH01" | file data ... | manifest JSON | manifest length (u64) | "WDARCH01"
+
+pub const ARCHIVE_FORMAT: str = "widevideo-archive/1"
+pub const ARCHIVE_EXTENSION: str = "widearchive"
+const MAGIC: str = "WDARCH01"
+const MEDIA_DIR: str = "media"
+
+@derive(Eq)
+pub struct ArchiveManifest {
+    format: str
+    created_at: u64
+    project: str
+    project_id: str
+    revision: u64
+    journal_entries: u64
+    files: Vec<ArchiveFile>
+    media: Vec<ArchiveMedia>
+    missing_media: Vec<str>
+}
+
+@derive(Eq)
+pub struct ArchiveFile {
+    path: str
+    bytes: u64
+    crc32: u32
+}
+
+@derive(Eq)
+pub struct ArchiveMedia {
+    original: str
+    path: str
+    bytes: u64
+}
+
+@derive(Eq)
+pub struct ArchiveResult {
+    archive: str
+    format: str
+    project: str
+    project_id: str
+    revision: u64
+    journal_entries: u64
+    bytes: u64
+    files: u64
+    media: u64
+    missing_media: Vec<str>
+}
+
+@derive(Eq)
+pub struct RestoreResult {
+    archive: str
+    session: str
+    format: str
+    project: str
+    project_id: str
+    revision: u64
+    journal_entries: u64
+    files: u64
+    media: u64
+    missing_media: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// Manifest JSON codec (serde-compatible field names and order).
+
+fn archive_file_to_json(f: ArchiveFile) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("path".clone(), std.json.Value.Str { value: f.path.clone() }))
+    entries.push(("bytes".clone(), std.json.Value.from_u64(f.bytes)))
+    entries.push(("crc32".clone(), std.json.Value.from_u64(f.crc32.to_u64())))
+    widevideo.host.codec.json_obj(entries)
+}
+
+fn archive_file_from_json(v: std.json.Value) -> Option<ArchiveFile> {
+    let path = widevideo.host.codec.json_get(v.clone(), "path".clone())?.as_str()?
+    let bytes = widevideo.host.codec.json_get(v.clone(), "bytes".clone())?.as_u64()?
+    let crc = widevideo.host.codec.json_get(v.clone(), "crc32".clone())?.as_u64()?
+    Option.Some(ArchiveFile {
+        path: path.clone(),
+        bytes: bytes,
+        crc32: crc.to_u32(),
+    })
+}
+
+fn archive_media_to_json(m: ArchiveMedia) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("original".clone(), std.json.Value.Str { value: m.original.clone() }))
+    entries.push(("path".clone(), std.json.Value.Str { value: m.path.clone() }))
+    entries.push(("bytes".clone(), std.json.Value.from_u64(m.bytes)))
+    widevideo.host.codec.json_obj(entries)
+}
+
+fn archive_media_from_json(v: std.json.Value) -> Option<ArchiveMedia> {
+    let original = widevideo.host.codec.json_get(v.clone(), "original".clone())?.as_str()?
+    let path = widevideo.host.codec.json_get(v.clone(), "path".clone())?.as_str()?
+    let bytes = widevideo.host.codec.json_get(v.clone(), "bytes".clone())?.as_u64()?
+    Option.Some(ArchiveMedia {
+        original: original.clone(),
+        path: path.clone(),
+        bytes: bytes,
+    })
+}
+
+fn string_list_to_json(items: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new()
+    for i in 0..items.len() {
+        out.push(std.json.Value.Str { value: items[i].clone() })
+    }
+    widevideo.host.codec.json_list(out)
+}
+
+fn string_list_from_json(v: std.json.Value) -> Option<Vec<str>> {
+    let items = widevideo.host.codec.json_items(v)?
+    let out: Vec<str> = Vec.new()
+    for i in 0..items.len() {
+        out.push(items[i].as_str()?)
+    }
+    Option.Some(out)
+}
+
+pub fn archive_manifest_to_json(m: ArchiveManifest) -> std.json.Value {
+    let files_json: Vec<std.json.Value> = Vec.new()
+    for i in 0..m.files.len() {
+        files_json.push(archive_file_to_json(m.files[i].clone()))
+    }
+    let media_json: Vec<std.json.Value> = Vec.new()
+    for i in 0..m.media.len() {
+        media_json.push(archive_media_to_json(m.media[i].clone()))
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("format".clone(), std.json.Value.Str { value: m.format.clone() }))
+    entries.push(("created_at".clone(), std.json.Value.from_u64(m.created_at)))
+    entries.push(("project".clone(), std.json.Value.Str { value: m.project.clone() }))
+    entries.push(("project_id".clone(), std.json.Value.Str { value: m.project_id.clone() }))
+    entries.push(("revision".clone(), std.json.Value.from_u64(m.revision)))
+    entries.push(("journal_entries".clone(), std.json.Value.from_u64(m.journal_entries)))
+    entries.push(("files".clone(), widevideo.host.codec.json_list(files_json)))
+    entries.push(("media".clone(), widevideo.host.codec.json_list(media_json)))
+    entries.push(("missing_media".clone(), string_list_to_json(m.missing_media.clone())))
+    widevideo.host.codec.json_obj(entries)
+}
+
+pub fn archive_manifest_from_json(v: std.json.Value) -> Option<ArchiveManifest> {
+    let format = widevideo.host.codec.json_get(v.clone(), "format".clone())?.as_str()?
+    let created_at = widevideo.host.codec.json_get(v.clone(), "created_at".clone())?.as_u64()?
+    let project = widevideo.host.codec.json_get(v.clone(), "project".clone())?.as_str()?
+    let project_id = widevideo.host.codec.json_get(v.clone(), "project_id".clone())?.as_str()?
+    let revision = widevideo.host.codec.json_get(v.clone(), "revision".clone())?.as_u64()?
+    let journal_entries = widevideo.host.codec.json_get(v.clone(), "journal_entries".clone())?.as_u64()?
+    let files_v = widevideo.host.codec.json_get(v.clone(), "files".clone())?
+    let file_items = widevideo.host.codec.json_items(files_v)?
+    let files: Vec<ArchiveFile> = Vec.new()
+    for i in 0..file_items.len() {
+        files.push(archive_file_from_json(file_items[i].clone())?)
+    }
+    let media: Vec<ArchiveMedia> = Vec.new()
+    match widevideo.host.codec.json_get(v.clone(), "media".clone()) {
+        .Some(mv) => {
+            let media_items = widevideo.host.codec.json_items(mv)?
+            for i in 0..media_items.len() {
+                media.push(archive_media_from_json(media_items[i].clone())?)
+            }
+        },
+        .None => (),
+    }
+    let missing_media: Vec<str> = Vec.new()
+    match widevideo.host.codec.json_get(v.clone(), "missing_media".clone()) {
+        .Some(mv) => {
+            missing_media = string_list_from_json(mv)?
+        },
+        .None => (),
+    }
+    Option.Some(ArchiveManifest {
+        format: format.clone(),
+        created_at: created_at,
+        project: project.clone(),
+        project_id: project_id.clone(),
+        revision: revision,
+        journal_entries: journal_entries,
+        files: files.clone(),
+        media: media.clone(),
+        missing_media: missing_media.clone(),
+    })
+}
+
+pub fn archive_result_to_json(r: ArchiveResult) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("archive".clone(), std.json.Value.Str { value: r.archive.clone() }))
+    entries.push(("format".clone(), std.json.Value.Str { value: r.format.clone() }))
+    entries.push(("project".clone(), std.json.Value.Str { value: r.project.clone() }))
+    entries.push(("project_id".clone(), std.json.Value.Str { value: r.project_id.clone() }))
+    entries.push(("revision".clone(), std.json.Value.from_u64(r.revision)))
+    entries.push(("journal_entries".clone(), std.json.Value.from_u64(r.journal_entries)))
+    entries.push(("bytes".clone(), std.json.Value.from_u64(r.bytes)))
+    entries.push(("files".clone(), std.json.Value.from_u64(r.files)))
+    entries.push(("media".clone(), std.json.Value.from_u64(r.media)))
+    entries.push(("missing_media".clone(), string_list_to_json(r.missing_media.clone())))
+    widevideo.host.codec.json_obj(entries)
+}
+
+pub fn restore_result_to_json(r: RestoreResult) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("archive".clone(), std.json.Value.Str { value: r.archive.clone() }))
+    entries.push(("session".clone(), std.json.Value.Str { value: r.session.clone() }))
+    entries.push(("format".clone(), std.json.Value.Str { value: r.format.clone() }))
+    entries.push(("project".clone(), std.json.Value.Str { value: r.project.clone() }))
+    entries.push(("project_id".clone(), std.json.Value.Str { value: r.project_id.clone() }))
+    entries.push(("revision".clone(), std.json.Value.from_u64(r.revision)))
+    entries.push(("journal_entries".clone(), std.json.Value.from_u64(r.journal_entries)))
+    entries.push(("files".clone(), std.json.Value.from_u64(r.files)))
+    entries.push(("media".clone(), std.json.Value.from_u64(r.media)))
+    entries.push(("missing_media".clone(), string_list_to_json(r.missing_media.clone())))
+    widevideo.host.codec.json_obj(entries)
+}
+
+// ---------------------------------------------------------------------------
+// CRC32 (IEEE, reflected polynomial 0xEDB88320).
+
+pub struct Crc32 {
+    state: u32
+}
+
+pub fn Crc32.new() -> Crc32 {
+    Crc32 { state: 4294967295 }
+}
+
+fn crc32_step(crc_in: u32, byte: u8) -> u32 {
+    let crc: u32 = crc_in ^ byte.to_u32()
+    let bit: u32 = 0
+    while bit < 8 {
+        if (crc & 1) != 0 {
+            crc = 3988292384 ^ (crc >> 1)
+        } else {
+            crc = crc >> 1
+        }
+        bit += 1
+    }
+    crc
+}
+
+pub fn Crc32.update(mut c: Crc32, data: [u8]) {
+    let crc: u32 = c.state
+    for i in 0..data.len() {
+        crc = crc32_step(crc, data[i])
+    }
+    c.state = crc
+}
+
+pub fn Crc32.finish(c: Crc32) -> u32 {
+    c.state ^ 4294967295
+}
+
+pub fn crc32_bytes(data: [u8]) -> u32 {
+    let crc = Crc32.new()
+    Crc32.update(mut crc, data)
+    Crc32.finish(crc)
+}
+
+// ---------------------------------------------------------------------------
+// Small filesystem, byte and string helpers.
+
+fn io_error(context: str, err: std.sys.IoError) -> widevideo.host.HostError {
+    widevideo.host.HostError.Io { context: context.clone(), source: "${err}" }
+}
+
+fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    let result: Result<bool, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.exists(path.clone())?)
+    } catch {
+        _ => .Ok(false),
+    }
+    match result {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+fn stat_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path.clone())?)
+    } catch {
+        _ => .None,
+    }
+    match st {
+        .Some(s) => .Some(s.kind),
+        .None => .None,
+    }
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match stat_kind(path.clone()) {
+        .Some(k) => match k {
+            .File => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match stat_kind(path.clone()) {
+        .Some(k) => match k {
+            .Dir => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+fn file_len(path: str) -> u64 needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path.clone())?)
+    } catch {
+        _ => .None,
+    }
+    match st {
+        .Some(s) => s.len,
+        .None => 0,
+    }
+}
+
+fn read_text_host(path: str, context: str) -> Result<str, widevideo.host.HostError> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(io_error(context.clone(), std.sys.IoError {
+            kind: std.sys.IoKind.Other { code: 0 },
+            path: path.clone(),
+        })),
+        std.Malformed { .. } => .Err(widevideo.host.HostError.Io {
+            context: context.clone(),
+            source: "stream did not contain valid UTF-8",
+        }),
+    }
+}
+
+fn remove_path_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path.clone())? } catch { _ => () }
+}
+
+fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path.clone())? } catch { _ => () }
+}
+
+fn make_dir_all_host(path: str, context: str) -> Result<(), widevideo.host.HostError> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path.clone())?
+        .Ok(())
+    } catch {
+        err => .Err(io_error(context.clone(), err)),
+    }
+}
+
+fn write_bytes_host(path: str, bytes: Vec<u8>, context: str) -> Result<(), widevideo.host.HostError> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path.clone(), bytes.clone())?
+        .Ok(())
+    } catch {
+        err => .Err(io_error(context.clone(), err)),
+    }
+}
+
+fn read_bytes_host(path: str, context: str) -> Result<Vec<u8>, widevideo.host.HostError> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read(path.clone())?)
+    } catch {
+        err => .Err(io_error(context.clone(), err)),
+    }
+}
+
+fn last_component(path: str) -> str {
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            cut = i + 1
+        }
+        i += 1
+    }
+    path[cut..path.len()].clone()
+}
+
+fn path_extension_opt(path: str) -> Option<str> {
+    let name = last_component(path.clone())
+    let dot: Option<u64> = .None
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == 46 {
+            dot = .Some(i)
+        }
+        i += 1
+    }
+    match dot {
+        .Some(index) => {
+            if index == 0 {
+                .None
+            } else {
+                .Some(name[index + 1..name.len()].clone())
+            }
+        },
+        .None => .None,
+    }
+}
+
+fn is_absolute_path(path: str) -> bool {
+    if path.len() == 0 {
+        return false
+    }
+    let first = path.byte(0)
+    if first == 47 || first == 92 {
+        return true
+    }
+    if path.len() >= 3 && path.byte(1) == 58 && (path.byte(2) == 92 || path.byte(2) == 47) {
+        return true
+    }
+    false
+}
+
+fn path_key(path: str) -> str needs { std.sys.Fs } {
+    let resolved: Option<str> = try {
+        .Some(std.sys.Fs.resolve(path.clone())?)
+    } catch {
+        _ => .None,
+    }
+    let base = match resolved {
+        .Some(v) => v.clone(),
+        .None => path.clone(),
+    }
+    std.text.ascii_lower_str(std.text.replace(base, "/", "\\"))
+}
+
+fn comparable_path(path: str) -> str needs { std.sys.Fs } {
+    let resolved: Option<str> = try {
+        .Some(std.sys.Fs.resolve(path.clone())?)
+    } catch {
+        _ => .None,
+    }
+    let base = match resolved {
+        .Some(v) => v.clone(),
+        .None => path.clone(),
+    }
+    std.text.ascii_lower_str(std.text.replace(base, "/", "\\"))
+}
+
+fn push_u64_le(mut out: Vec<u8>, value: u64) {
+    let i: u64 = 0
+    while i < 8 {
+        out.push(((value >> (i * 8)) & 255).to_u8())
+        i += 1
+    }
+}
+
+fn read_u64_le(bytes: [u8], at: u64) -> u64 {
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        value = value | (bytes[at + i].to_u64() << (i * 8))
+        i += 1
+    }
+    value
+}
+
+fn has_magic_at(bytes: [u8], at: u64) -> bool {
+    let expected = std.bytes.of_str(MAGIC.clone())
+    if at + 8 > bytes.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < 8 {
+        if bytes[at + i] != expected[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn contains_byte(s: str, target: u8) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == target {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn ends_with_byte(s: str, target: u8) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    s.byte(s.len() - 1) == target
+}
+
+fn find_colon(s: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 58 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn trim_trailing_spaces(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 32 {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+// ---------------------------------------------------------------------------
+// Generator detection and JSON value helpers.
+
+fn is_generator_service(service: str) -> bool {
+    let s = std.text.ascii_lower_str(std.text.trim(service.clone())).clone()
+    if s == "color" || s == "colour" || s == "blipflash" || s == "kdenlivetitle" {
+        return true
+    }
+    if s == "pango" || s == "qtext" || s == "count" || s == "noise" || s == "tone" {
+        return true
+    }
+    false
+}
+
+fn is_generator_resource(resource: str) -> bool {
+    let r = std.text.trim(resource.clone())
+    if r.len() == 0 || std.text.starts_with(r.clone(), "<".clone()) || std.text.contains(r.clone(), "://".clone()) {
+        return true
+    }
+    let s = std.text.ascii_lower_str(r.clone()).clone()
+    if s == "black" || s == "white" || s == "red" || s == "green" || s == "blue" || s == "yellow" {
+        return true
+    }
+    if s == "transparent" || s == "colour" || s == "color" || s == "0" {
+        return true
+    }
+    false
+}
+
+fn parse_f64_ok(s: str) -> bool {
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(std.text.trim(s.clone()))?)
+    } catch {
+        _ => .None,
+    }
+    match parsed {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn json_object_parts(v: std.json.Value) -> Option<(Vec<str>, Vec<std.json.Value>)> {
+    match v {
+        .Object { keys, values } => {
+            let kout: Vec<str> = Vec.new()
+            let vout: Vec<std.json.Value> = Vec.new()
+            for i in 0..keys.len() {
+                kout.push(keys[i].clone())
+                vout.push(values[i].clone())
+            }
+            Option.Some((kout, vout))
+        },
+        _ => Option.None,
+    }
+}
+
+fn json_object_from_parts(keys: Vec<str>, values: Vec<std.json.Value>) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    for i in 0..keys.len() {
+        entries.push((keys[i].clone(), values[i].clone()))
+    }
+    widevideo.host.codec.json_obj(entries)
+}
+
+// ---------------------------------------------------------------------------
+// Media registry.
+
+struct MediaEntry {
+    original: str
+    source_path: str
+    archive_path: str
+    bytes: u64
+}
+
+struct MediaRegistry {
+    session_dir: str
+    source_dir: Option<str>
+    entries: Vec<MediaEntry>
+    by_key: Map<str, u64>
+    missing: Vec<str>
+    missing_seen: Map<str, bool>
+    used_names: Map<str, bool>
+}
+
+fn MediaRegistry.new(session_dir: str, source_dir: Option<str>) -> MediaRegistry {
+    MediaRegistry {
+        session_dir: session_dir.clone(),
+        source_dir: source_dir.clone(),
+        entries: Vec.new(),
+        by_key: Map.new(),
+        missing: Vec.new(),
+        missing_seen: Map.new(),
+        used_names: Map.new(),
+    }
+}
+
+fn MediaRegistry.resolve_path(reg: MediaRegistry, resource: str) -> Option<str> needs { std.sys.Fs } {
+    let trimmed = std.text.trim(resource.clone())
+    if is_absolute_path(trimmed.clone()) {
+        if is_file(trimmed.clone()) {
+            return Option.Some(trimmed.clone())
+        }
+        return Option.None
+    }
+    match reg.source_dir {
+        .Some(dir) => {
+            let joined = std.path.join(dir.clone(), trimmed.clone())
+            if is_file(joined.clone()) {
+                return Option.Some(joined.clone())
+            }
+        },
+        .None => (),
+    }
+    let joined = std.path.join(reg.session_dir.clone(), trimmed.clone())
+    if is_file(joined.clone()) {
+        return Option.Some(joined.clone())
+    }
+    Option.None
+}
+
+fn MediaRegistry.note_missing(mut reg: MediaRegistry, resource: str) {
+    let display = std.text.trim(resource.clone())
+    if display.len() == 0 {
+        return
+    }
+    let seen = reg.missing_seen.clone()
+    if seen.contains_str(display.clone()) {
+        return
+    }
+    let _ = seen.put(display.clone(), true)
+    reg.missing_seen = seen
+    let missing = reg.missing.clone()
+    missing.push(display.clone())
+    reg.missing = missing
+}
+
+fn MediaRegistry.register_plain(mut reg: MediaRegistry, resource: str) needs { std.sys.Fs } {
+    if is_generator_resource(resource.clone()) {
+        return
+    }
+    let resolved = match MediaRegistry.resolve_path(reg.clone(), resource.clone()) {
+        .Some(p) => p.clone(),
+        .None => {
+            MediaRegistry.note_missing(mut reg, resource.clone())
+            return
+        },
+    }
+    let key = path_key(resolved.clone())
+    if reg.by_key.contains_str(key.clone()) {
+        return
+    }
+    let bytes = file_len(resolved.clone())
+    let name = unique_media_name(resolved.clone(), mut reg)
+    let archive_path = "${MEDIA_DIR}/${name}"
+    let index = reg.entries.len()
+    let entries = reg.entries.clone()
+    entries.push(MediaEntry {
+        original: std.text.trim(resource.clone()),
+        source_path: resolved.clone(),
+        archive_path: archive_path.clone(),
+        bytes: bytes,
+    })
+    reg.entries = entries
+    let by_key = reg.by_key.clone()
+    let _ = by_key.put(key.clone(), index)
+    reg.by_key = by_key
+}
+
+fn MediaRegistry.collect_source(mut reg: MediaRegistry, service: str, resource: str) needs { std.sys.Fs } {
+    if is_generator_service(service.clone()) {
+        return
+    }
+    MediaRegistry.collect_value(mut reg, resource.clone(), service.clone())
+}
+
+fn MediaRegistry.collect_value(mut reg: MediaRegistry, resource: str, service: str) needs { std.sys.Fs } {
+    if std.text.trim(service.clone()) == "timewarp" {
+        let split: Option<std.text.Pair> = try {
+            .Some(std.text.split_once(resource.clone(), ":".clone())?)
+        } catch {
+            _ => .None,
+        }
+        match split {
+            .Some(pair) => {
+                if parse_f64_ok(pair.before.clone()) {
+                    MediaRegistry.register_plain(mut reg, pair.after.clone())
+                    return
+                }
+            },
+            .None => (),
+        }
+    }
+    MediaRegistry.register_plain(mut reg, resource.clone())
+}
+
+fn MediaRegistry.collect_xml(mut reg: MediaRegistry, xml: str) needs { std.sys.Fs } {
+    let body = if std.text.starts_with(xml.clone(), "\u{feff}") {
+        xml[3..xml.len()].clone()
+    } else {
+        xml.clone()
+    }
+    let parsed = widevideo.project.XmlDocument.parse(body.clone())
+    match parsed {
+        .Ok(doc) => MediaRegistry.collect_element(mut reg, doc.root.clone()),
+        .Err(_) => (),
+    }
+}
+
+fn MediaRegistry.collect_element(mut reg: MediaRegistry, el: widevideo.project.XmlElement) needs { std.sys.Fs } {
+    if el.name == "producer" || el.name == "chain" {
+        let service = match widevideo.project.XmlElement.property_owned(el.clone(), "mlt_service".clone()) {
+            .Some(s) => std.text.trim(s.clone()),
+            .None => "".clone(),
+        }
+        if !is_generator_service(service.clone()) {
+            match widevideo.project.XmlElement.property_owned(el.clone(), "resource".clone()) {
+                .Some(resource) => MediaRegistry.collect_value(mut reg, resource.clone(), service.clone()),
+                .None => (),
+            }
+            match widevideo.project.XmlElement.property_owned(el.clone(), "warp_resource".clone()) {
+                .Some(warp) => MediaRegistry.register_plain(mut reg, warp.clone()),
+                .None => (),
+            }
+        }
+    }
+    let children = widevideo.project.XmlElement.child_elements(el.clone())
+    for i in 0..children.len() {
+        MediaRegistry.collect_element(mut reg, children[i].clone())
+    }
+}
+
+fn source_operation(op: std.json.Value) -> Option<(str, str)> {
+    let kind = match widevideo.host.codec.json_get(op.clone(), "op".clone()) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => return Option.None,
+        },
+        .None => return Option.None,
+    }
+    if kind != "add_source" && kind != "restore_source" {
+        return Option.None
+    }
+    let source = widevideo.host.codec.json_get(op.clone(), "source".clone())?
+    let service = match widevideo.host.codec.json_get(source.clone(), "service".clone()) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => "".clone(),
+        },
+        .None => "".clone(),
+    }
+    let resource = widevideo.host.codec.json_get(source.clone(), "resource".clone())?.as_str()?
+    Option.Some((service.clone(), resource.clone()))
+}
+
+fn MediaRegistry.collect_journal(mut reg: MediaRegistry, raw: str) needs { std.sys.Fs } {
+    let lines = std.text.split(raw.clone(), "\n".clone())
+    for i in 0..lines.len() {
+        let line = std.text.trim(lines[i].clone())
+        if line.len() == 0 {
+            continue
+        }
+        let parsed: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(line.clone())?)
+        } catch {
+            _ => .None,
+        }
+        let value = match parsed {
+            .Some(v) => v.clone(),
+            .None => continue,
+        }
+        for key in ["operations", "inverse_ops"] {
+            match widevideo.host.codec.json_get(value.clone(), key.clone()) {
+                .Some(field) => {
+                    match widevideo.host.codec.json_items(field) {
+                        .Some(ops) => {
+                            for j in 0..ops.len() {
+                                match source_operation(ops[j].clone()) {
+                                    .Some(pair) => {
+                                        MediaRegistry.collect_source(
+                                            mut reg,
+                                            pair.0.clone(),
+                                            pair.1.clone(),
+                                        )
+                                    },
+                                    .None => (),
+                                }
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+}
+
+fn MediaRegistry.rewrite_plain(reg: MediaRegistry, resource: str) -> Option<str> needs { std.sys.Fs } {
+    if is_generator_resource(resource.clone()) {
+        return Option.None
+    }
+    let resolved = MediaRegistry.resolve_path(reg.clone(), resource.clone())?
+    let key = path_key(resolved.clone())
+    match reg.by_key.lookup_str(key.clone()) {
+        .Some(index) => Option.Some(reg.entries[index].archive_path.clone()),
+        .None => Option.None,
+    }
+}
+
+fn MediaRegistry.rewrite_value(reg: MediaRegistry, resource: str, service: str) -> Option<str> needs { std.sys.Fs } {
+    if std.text.trim(service.clone()) == "timewarp" {
+        let split: Option<std.text.Pair> = try {
+            .Some(std.text.split_once(resource.clone(), ":".clone())?)
+        } catch {
+            _ => .None,
+        }
+        match split {
+            .Some(pair) => {
+                if parse_f64_ok(pair.before.clone()) {
+                    let rewritten = MediaRegistry.rewrite_plain(reg.clone(), pair.after.clone())?
+                    return Option.Some("${pair.before}:${rewritten}")
+                }
+            },
+            .None => (),
+        }
+    }
+    MediaRegistry.rewrite_plain(reg.clone(), resource.clone())
+}
+
+fn is_reserved_windows_name(segment: str) -> bool {
+    let parts = std.text.split(segment.clone(), ".".clone())
+    let first = if parts.len() > 0 { parts[0].clone() } else { segment.clone() }
+    let stem = std.text.ascii_lower_str(trim_trailing_spaces(first.clone())).clone()
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" {
+        return true
+    }
+    if stem.len() == 4 && (std.text.starts_with(stem.clone(), "com".clone()) || std.text.starts_with(stem.clone(), "lpt".clone())) {
+        let digit = stem.byte(3)
+        if digit >= 49 && digit <= 57 {
+            return true
+        }
+    }
+    false
+}
+
+fn sanitize_media_name(name: str) -> str {
+    let out = ""
+    for ch in name.chars() {
+        let keep = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+            || ch == 46 || ch == 45 || ch == 95
+        if keep {
+            std.text.push_char(mut out, ch)
+        } else {
+            std.text.push_char(mut out, std.text.Char(95))
+        }
+    }
+    let trimmed = std.text.trim_matches(out.clone(), "._ ".clone())
+    let cleaned = if trimmed.len() == 0 { "media".clone() } else { trimmed.clone() }
+    let result = cleaned.clone()
+    if result.len() > 120 {
+        let dot: Option<u64> = last_dot_index(result.clone())
+        match dot {
+            .Some(index) => {
+                let stem = result[0..index].clone()
+                let extension = result[index..result.len()].clone()
+                let keep = 120 - extension.len()
+                let cut = if stem.len() < keep { stem.len() } else { keep }
+                result = "${stem[0..cut]}${extension}"
+            },
+            .None => {
+                result = result[0..120].clone()
+            },
+        }
+    }
+    if is_reserved_windows_name(result.clone()) {
+        return "m-${result}"
+    }
+    result
+}
+
+fn last_dot_index(s: str) -> Option<u64> {
+    let dot: Option<u64> = Option.None
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 46 {
+            dot = Option.Some(i)
+        }
+        i += 1
+    }
+    dot
+}
+
+fn unique_media_name(source: str, mut reg: MediaRegistry) -> str {
+    let raw = last_component(source.clone())
+    let raw_name = if raw.len() == 0 { "media".clone() } else { raw.clone() }
+    let base = sanitize_media_name(raw_name.clone())
+    let dot: Option<u64> = last_dot_index(base.clone())
+    let stem = match dot {
+        .Some(index) => {
+            if index > 0 {
+                base[0..index].clone()
+            } else {
+                base.clone()
+            }
+        },
+        .None => base.clone(),
+    }
+    let extension = match dot {
+        .Some(index) => {
+            if index > 0 {
+                base[index..base.len()].clone()
+            } else {
+                "".clone()
+            }
+        },
+        .None => "".clone(),
+    }
+    let candidate = base.clone()
+    let suffix: u64 = 2
+    while true {
+        let key = std.text.ascii_lower_str(candidate.clone())
+        let used = reg.used_names.clone()
+        if !used.contains_str(key.clone()) {
+            let _ = used.put(key.clone(), true)
+            reg.used_names = used
+            return candidate.clone()
+        }
+        candidate = "${stem}-${suffix}${extension}"
+        suffix += 1
+    }
+    "media".clone()
+}
+
+// ---------------------------------------------------------------------------
+// Tree collection and metadata/XML/journal rewriting.
+
+fn collect_tree_files(root: str, prefix: str) -> Result<Vec<(str, str)>, widevideo.host.HostError> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = Vec.new()
+    let base = std.path.join(root.clone(), prefix.clone())
+    if !is_dir(base.clone()) {
+        return .Ok(out)
+    }
+    let stack_dir: Vec<str> = Vec.new()
+    let stack_rel: Vec<str> = Vec.new()
+    stack_dir.push(base.clone())
+    stack_rel.push(prefix.clone())
+    let index: u64 = 0
+    while index < stack_dir.len() {
+        let dir = stack_dir[index].clone()
+        let rel = stack_rel[index].clone()
+        index += 1
+        let listed = try {
+            std.sys.Fs.list(dir.clone())?
+        } catch {
+            err => return .Err(io_error("failed to read ${dir}", err)),
+        }
+        let entries = listed.clone()
+        entries.sort_by { a, b => std.text.cmp(a.name.clone(), b.name.clone()) }
+        for i in 0..entries.len() {
+            let name = entries[i].name.clone()
+            if std.text.contains(name.clone(), ".tmp-".clone()) {
+                continue
+            }
+            let path = std.path.join(dir.clone(), name.clone())
+            match entries[i].kind.clone() {
+                .Dir => {
+                    let new_rel = "${rel}/${name}"
+                    stack_dir.push(path.clone())
+                    stack_rel.push(new_rel.clone())
+                },
+                .File => {
+                    let new_rel = "${rel}/${name}"
+                    out.push((new_rel.clone(), path.clone()))
+                },
+                _ => (),
+            }
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a.0.clone(), b.0.clone()) }
+    .Ok(out)
+}
+
+fn rewrite_session_meta(raw: str) -> Result<Vec<u8>, widevideo.host.HostError> {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(raw.clone())?)
+    } catch {
+        _ => .None,
+    }
+    let value = match parsed {
+        .Some(v) => v.clone(),
+        .None => return .Err(widevideo.host.HostError.Session("invalid session.json: bad JSON".clone())),
+    }
+    let parts = match json_object_parts(value.clone()) {
+        .Some(p) => p.clone(),
+        .None => return .Err(widevideo.host.HostError.Session(
+            "invalid session.json: expected an object".clone(),
+        )),
+    }
+    let keys = parts.0.clone()
+    let values = parts.1.clone()
+    let new_keys: Vec<str> = Vec.new()
+    let new_values: Vec<std.json.Value> = Vec.new()
+    for i in 0..keys.len() {
+        if keys[i] == "source_dir" {
+            continue
+        }
+        new_keys.push(keys[i].clone())
+        new_values.push(values[i].clone())
+    }
+    let encoded = std.json.encode_pretty(json_object_from_parts(new_keys.clone(), new_values.clone()))
+    .Ok(std.bytes.of_str(encoded))
+}
+
+fn rewrite_element(
+    el: widevideo.project.XmlElement,
+    registry: MediaRegistry,
+) -> (widevideo.project.XmlElement, bool) needs { std.sys.Fs } {
+    let out = el.clone()
+    let changed = false
+    if out.name == "producer" || out.name == "chain" {
+        let service = match widevideo.project.XmlElement.property_owned(out.clone(), "mlt_service".clone()) {
+            .Some(s) => std.text.trim(s.clone()),
+            .None => "".clone(),
+        }
+        if !is_generator_service(service.clone()) {
+            match widevideo.project.XmlElement.property_owned(out.clone(), "resource".clone()) {
+                .Some(resource) => {
+                    match MediaRegistry.rewrite_value(registry.clone(), resource.clone(), service.clone()) {
+                        .Some(new_resource) => {
+                            if new_resource != resource {
+                                widevideo.project.XmlElement.set_property(
+                                    mut out,
+                                    "resource".clone(),
+                                    new_resource.clone(),
+                                )
+                                changed = true
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+            match widevideo.project.XmlElement.property_owned(out.clone(), "warp_resource".clone()) {
+                .Some(warp) => {
+                    match MediaRegistry.rewrite_plain(registry.clone(), warp.clone()) {
+                        .Some(new_warp) => {
+                            if new_warp != warp {
+                                widevideo.project.XmlElement.set_property(
+                                    mut out,
+                                    "warp_resource".clone(),
+                                    new_warp.clone(),
+                                )
+                                changed = true
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    let new_children: Vec<widevideo.project.XmlNode> = Vec.new()
+    for i in 0..out.children.len() {
+        let node = out.children[i].clone()
+        match node.clone() {
+            .Element(child) => {
+                let rewritten = rewrite_element(child.clone(), registry.clone())
+                if rewritten.1 {
+                    changed = true
+                }
+                new_children.push(widevideo.project.XmlNode.Element(rewritten.0.clone()))
+            },
+            _ => new_children.push(node.clone()),
+        }
+    }
+    out.children = new_children.clone()
+    (out.clone(), changed)
+}
+
+fn rewrite_xml(xml: str, registry: MediaRegistry) -> Result<str, widevideo.host.HostError> needs { std.sys.Fs } {
+    let body = if std.text.starts_with(xml.clone(), "\u{feff}") {
+        xml[3..xml.len()].clone()
+    } else {
+        xml.clone()
+    }
+    let doc = match widevideo.project.XmlDocument.parse(body.clone()) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(widevideo.host.HostError.Project(e.clone())),
+    }
+    let root = doc.root.clone()
+    let rewritten = rewrite_element(root.clone(), registry.clone())
+    if !rewritten.1 {
+        return .Ok(xml.clone())
+    }
+    let updated = doc.clone()
+    updated.root = rewritten.0.clone()
+    .Ok(widevideo.project.XmlDocument.serialize(updated.clone()))
+}
+
+fn update_object_string(v: std.json.Value, key: str, value: str) -> Option<std.json.Value> {
+    let parts = json_object_parts(v.clone())?
+    let keys = parts.0.clone()
+    let values = parts.1.clone()
+    let found = false
+    let new_values: Vec<std.json.Value> = Vec.new()
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            new_values.push(std.json.Value.Str { value: value.clone() })
+            found = true
+        } else {
+            new_values.push(values[i].clone())
+        }
+    }
+    if !found {
+        return Option.None
+    }
+    Option.Some(json_object_from_parts(keys.clone(), new_values.clone()))
+}
+
+fn rewrite_operation(
+    op: std.json.Value,
+    registry: MediaRegistry,
+) -> (std.json.Value, bool) needs { std.sys.Fs } {
+    let source = match source_operation(op.clone()) {
+        .Some(pair) => pair.clone(),
+        .None => return (op.clone(), false),
+    }
+    let service = source.0.clone()
+    let resource = source.1.clone()
+    if is_generator_service(service.clone()) {
+        return (op.clone(), false)
+    }
+    let new_resource = match MediaRegistry.rewrite_value(registry.clone(), resource.clone(), service.clone()) {
+        .Some(r) => r.clone(),
+        .None => return (op.clone(), false),
+    }
+    if new_resource == resource {
+        return (op.clone(), false)
+    }
+    let parts = match json_object_parts(op.clone()) {
+        .Some(p) => p.clone(),
+        .None => return (op.clone(), false),
+    }
+    let keys = parts.0.clone()
+    let values = parts.1.clone()
+    let updated = false
+    let new_values: Vec<std.json.Value> = Vec.new()
+    for i in 0..keys.len() {
+        if keys[i] == "source" {
+            match update_object_string(values[i].clone(), "resource".clone(), new_resource.clone()) {
+                .Some(source_value) => {
+                    new_values.push(source_value)
+                    updated = true
+                },
+                .None => new_values.push(values[i].clone()),
+            }
+        } else {
+            new_values.push(values[i].clone())
+        }
+    }
+    if !updated {
+        return (op.clone(), false)
+    }
+    (json_object_from_parts(keys.clone(), new_values.clone()), true)
+}
+
+fn rewrite_ops_field(
+    field: std.json.Value,
+    registry: MediaRegistry,
+) -> (std.json.Value, bool) needs { std.sys.Fs } {
+    let items = match widevideo.host.codec.json_items(field.clone()) {
+        .Some(v) => v.clone(),
+        .None => return (field.clone(), false),
+    }
+    let changed = false
+    let new_items: Vec<std.json.Value> = Vec.new()
+    for i in 0..items.len() {
+        let rewritten = rewrite_operation(items[i].clone(), registry.clone())
+        if rewritten.1 {
+            changed = true
+        }
+        new_items.push(rewritten.0.clone())
+    }
+    (widevideo.host.codec.json_list(new_items.clone()), changed)
+}
+
+fn rewrite_entry_value(
+    v: std.json.Value,
+    registry: MediaRegistry,
+) -> (std.json.Value, bool) needs { std.sys.Fs } {
+    let parts = match json_object_parts(v.clone()) {
+        .Some(p) => p.clone(),
+        .None => return (v.clone(), false),
+    }
+    let keys = parts.0.clone()
+    let values = parts.1.clone()
+    let changed = false
+    let new_values: Vec<std.json.Value> = Vec.new()
+    for i in 0..keys.len() {
+        if keys[i] == "operations" || keys[i] == "inverse_ops" {
+            let rewritten = rewrite_ops_field(values[i].clone(), registry.clone())
+            if rewritten.1 {
+                changed = true
+            }
+            new_values.push(rewritten.0.clone())
+        } else {
+            new_values.push(values[i].clone())
+        }
+    }
+    (json_object_from_parts(keys.clone(), new_values.clone()), changed)
+}
+
+fn rewrite_journal(raw: str, registry: MediaRegistry) -> Result<str, widevideo.host.HostError> needs { std.sys.Fs } {
+    if std.text.trim(raw.clone()).len() == 0 {
+        return .Ok("".clone())
+    }
+    let lines = std.text.split(raw.clone(), "\n".clone())
+    let out = ""
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1
+        if ends_with_byte(line.clone(), 13) {
+            line = line[0..line.len() - 1].clone()
+        }
+        if std.text.trim(line.clone()).len() == 0 {
+            continue
+        }
+        let parsed: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(line.clone())?)
+        } catch {
+            _ => .None,
+        }
+        let value = match parsed {
+            .Some(v) => v.clone(),
+            .None => break,
+        }
+        let rewritten = rewrite_entry_value(value.clone(), registry.clone())
+        if rewritten.1 {
+            let encoded = std.json.encode(rewritten.0.clone())
+            out.push(encoded)
+        } else {
+            out.push(line.clone())
+        }
+        out.push("\n".clone())
+    }
+    .Ok(out)
+}
+// ---------------------------------------------------------------------------
+// Manifest validation.
+
+fn is_allowed_archive_path(path: str) -> bool {
+    if path == widevideo.host.session.META_FILE
+        || path == widevideo.host.session.BASE_FILE
+        || path == widevideo.host.session.JOURNAL_FILE
+        || path == widevideo.host.session.WORKING_FILE
+    {
+        return true
+    }
+    if path == "control.json" || path == "events.jsonl" || path == "events.1.jsonl" {
+        return true
+    }
+    let parts = std.text.split(path.clone(), "/".clone())
+    if parts.len() < 2 {
+        return false
+    }
+    let first = parts[0].clone()
+    first == "snapshots" || first == "backups" || first == "media"
+}
+
+fn validate_archive_rel_path(path: str) -> Result<(), widevideo.host.HostError> {
+    if path.len() == 0 {
+        return .Err(widevideo.host.HostError.Session(
+            "unsafe archive path '${path}': empty path".clone(),
+        ))
+    }
+    if path.byte(0) == 47 || path.byte(0) == 92 {
+        return .Err(widevideo.host.HostError.Session(
+            "unsafe archive path '${path}': absolute path".clone(),
+        ))
+    }
+    if contains_byte(path.clone(), 92) || contains_byte(path.clone(), 58) || contains_byte(path.clone(), 0) {
+        return .Err(widevideo.host.HostError.Session(
+            "unsafe archive path '${path}': path separator or drive prefix".clone(),
+        ))
+    }
+    let segments = std.text.split(path.clone(), "/".clone())
+    for i in 0..segments.len() {
+        let segment = segments[i].clone()
+        if segment.len() == 0 || segment == "." || segment == ".." {
+            return .Err(widevideo.host.HostError.Session(
+                "unsafe archive path '${path}': empty, dot or parent segment".clone(),
+            ))
+        }
+        if ends_with_byte(segment.clone(), 46) || ends_with_byte(segment.clone(), 32) {
+            return .Err(widevideo.host.HostError.Session(
+                "unsafe archive path '${path}': segment ends with a dot or space".clone(),
+            ))
+        }
+        let j: u64 = 0
+        while j < segment.len() {
+            let b = segment.byte(j)
+            if b < 32 || b == 60 || b == 62 || b == 34 || b == 124 || b == 63 || b == 42 {
+                return .Err(widevideo.host.HostError.Session(
+                    "unsafe archive path '${path}': reserved character".clone(),
+                ))
+            }
+            j += 1
+        }
+        if is_reserved_windows_name(segment.clone()) {
+            return .Err(widevideo.host.HostError.Session(
+                "unsafe archive path '${path}': reserved device name".clone(),
+            ))
+        }
+    }
+    .Ok(())
+}
+
+fn validate_manifest(manifest: ArchiveManifest, data_len: u64) -> Result<(), widevideo.host.HostError> {
+    if manifest.format != ARCHIVE_FORMAT {
+        return .Err(widevideo.host.HostError.Session(
+            "unsupported archive format '${manifest.format}' (expected ${ARCHIVE_FORMAT})".clone(),
+        ))
+    }
+    let seen: Map<str, bool> = Map.new()
+    let total: u64 = 0
+    for i in 0..manifest.files.len() {
+        let entry = manifest.files[i].clone()
+        validate_archive_rel_path(entry.path.clone())?
+        if !is_allowed_archive_path(entry.path.clone()) {
+            return .Err(widevideo.host.HostError.Session(
+                "archive contains a file outside the allowed session layout: ${entry.path}".clone(),
+            ))
+        }
+        let key = std.text.ascii_lower_str(entry.path.clone())
+        if seen.contains_str(key.clone()) {
+            return .Err(widevideo.host.HostError.Session(
+                "archive contains a duplicate file path: ${entry.path}".clone(),
+            ))
+        }
+        let _ = seen.put(key.clone(), true)
+        if total > data_len || entry.bytes > data_len - total {
+            return .Err(widevideo.host.HostError.Session(
+                "archive file sizes exceed the data region".clone(),
+            ))
+        }
+        total += entry.bytes
+    }
+    for required in [widevideo.host.session.META_FILE, widevideo.host.session.BASE_FILE, widevideo.host.session.JOURNAL_FILE, widevideo.host.session.WORKING_FILE] {
+        let key = std.text.ascii_lower_str(required.clone())
+        if !seen.contains_str(key.clone()) {
+            return .Err(widevideo.host.HostError.Session(
+                "archive is missing required session file ${required}".clone(),
+            ))
+        }
+    }
+    for i in 0..manifest.media.len() {
+        let media = manifest.media[i].clone()
+        validate_archive_rel_path(media.path.clone())?
+        if !std.text.starts_with(media.path.clone(), "${MEDIA_DIR}/") {
+            return .Err(widevideo.host.HostError.Session(
+                "archive media entry has an unexpected path: ${media.path}".clone(),
+            ))
+        }
+        let key = std.text.ascii_lower_str(media.path.clone())
+        if !seen.contains_str(key.clone()) {
+            return .Err(widevideo.host.HostError.Session(
+                "archive media entry ${media.path} is not in the file list".clone(),
+            ))
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Archive writing.
+
+enum PlannedData {
+    Bytes(Vec<u8>)
+    Disk(str)
+}
+
+struct PlannedFile {
+    path: str
+    data: PlannedData
+}
+
+fn write_archive(
+    path: str,
+    planned: Vec<PlannedFile>,
+    project: str,
+    project_id: str,
+    revision: u64,
+    journal_entries: u64,
+    media_entries: Vec<MediaEntry>,
+    missing_media: Vec<str>,
+) -> Result<ArchiveManifest, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock } {
+    let data: Vec<u8> = Vec.new()
+    let magic_bytes = std.bytes.of_str(MAGIC.clone())
+    for i in 0..magic_bytes.len() {
+        data.push(magic_bytes[i])
+    }
+    let files: Vec<ArchiveFile> = Vec.new()
+    for i in 0..planned.len() {
+        let item = planned[i].clone()
+        let bytes: Vec<u8> = match item.data.clone() {
+            .Bytes(chunk) => {
+                let content = chunk.clone()
+                for j in 0..content.len() {
+                    data.push(content[j])
+                }
+                content
+            },
+            .Disk(source) => {
+                let content = read_bytes_host(source.clone(), "failed to read ${source}")?
+                for j in 0..content.len() {
+                    data.push(content[j])
+                }
+                content
+            },
+        }
+        files.push(ArchiveFile {
+            path: item.path.clone(),
+            bytes: bytes.len(),
+            crc32: crc32_bytes(bytes.clone()),
+        })
+    }
+    let media: Vec<ArchiveMedia> = Vec.new()
+    for i in 0..media_entries.len() {
+        let entry = media_entries[i].clone()
+        let size: u64 = 0
+        let found = false
+        for j in 0..files.len() {
+            if files[j].path == entry.archive_path {
+                size = files[j].bytes
+                found = true
+            }
+        }
+        let final_size = if found { size } else { entry.bytes }
+        media.push(ArchiveMedia {
+            original: entry.original.clone(),
+            path: entry.archive_path.clone(),
+            bytes: final_size,
+        })
+    }
+    let manifest = ArchiveManifest {
+        format: ARCHIVE_FORMAT.clone(),
+        created_at: widevideo.host.journal.now_unix(),
+        project: project.clone(),
+        project_id: project_id.clone(),
+        revision: revision,
+        journal_entries: journal_entries,
+        files: files.clone(),
+        media: media.clone(),
+        missing_media: missing_media.clone(),
+    }
+    let manifest_text = std.json.encode_pretty(archive_manifest_to_json(manifest.clone()))
+    let manifest_bytes = std.bytes.of_str(manifest_text.clone())
+    for i in 0..manifest_bytes.len() {
+        data.push(manifest_bytes[i])
+    }
+    push_u64_le(mut data, manifest_bytes.len())
+    for i in 0..magic_bytes.len() {
+        data.push(magic_bytes[i])
+    }
+    write_bytes_host(path.clone(), data.clone(), "failed to write ${path}")?
+    .Ok(manifest.clone())
+}
+
+fn path_parent_opt(path: str) -> Option<str> {
+    let out: Option<str> = try {
+        Option.Some(std.path.parent(path.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    out
+}
+
+fn is_kdenlive(path: str) -> bool {
+    match path_extension_opt(path.clone()) {
+        .Some(ext) => std.text.ascii_lower_str(ext.clone()) == "kdenlive",
+        .None => false,
+    }
+}
+
+pub fn create_archive(
+    session: widevideo.host.session.Session,
+    out: str,
+) -> Result<ArchiveResult, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let registry = widevideo.host.lock.LockRegistry.new()
+    let guard = match widevideo.host.lock.lock_operation(mut registry, session.dir.clone()) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = create_archive_locked(session.clone(), out.clone())
+    widevideo.host.lock.release_lock(mut registry, move guard)
+    result
+}
+
+fn create_archive_locked(
+    session: widevideo.host.session.Session,
+    out: str,
+) -> Result<ArchiveResult, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let dir = session.dir.clone()
+    let state = widevideo.host.session.Session.state(session.clone())?
+    let project = widevideo.core.Engine.project(state.engine.clone())
+    let revision = widevideo.core.Engine.revision(state.engine.clone())
+    let journal_entries = state.entries.len()
+    let project_name = project.name.clone()
+    let project_id = project.id.clone()
+
+    let meta_raw = read_text_host(
+        std.path.join(dir.clone(), widevideo.host.session.META_FILE.clone()),
+        "failed to read session meta in ${dir}",
+    )?
+    let base_path = std.path.join(dir.clone(), widevideo.host.session.BASE_FILE.clone())
+    let base_raw = read_text_host(base_path.clone(), "failed to read ${base_path}")?
+    let journal_path = std.path.join(dir.clone(), widevideo.host.session.JOURNAL_FILE.clone())
+    let journal_raw = read_text_host(journal_path.clone(), "failed to read ${journal_path}")?
+    let working_raw = widevideo.host.session.materialize(state.base_doc.clone(), project.clone())?
+
+    let snapshot_files = collect_tree_files(dir.clone(), widevideo.host.session.SNAPSHOT_DIR.clone())?
+    let backup_files = collect_tree_files(dir.clone(), widevideo.host.session.BACKUP_DIR.clone())?
+
+    let registry = MediaRegistry.new(dir.clone(), widevideo.host.session.Session.source_dir(session.clone()))
+    MediaRegistry.collect_xml(mut registry, base_raw.clone())
+    MediaRegistry.collect_xml(mut registry, working_raw.clone())
+    for i in 0..project.bin.len() {
+        let source = project.bin[i].clone()
+        MediaRegistry.collect_source(mut registry, source.service.clone(), source.resource.clone())
+    }
+    MediaRegistry.collect_journal(mut registry, journal_raw.clone())
+    let all_tree_files: Vec<(str, str)> = Vec.new()
+    for i in 0..snapshot_files.len() {
+        all_tree_files.push(snapshot_files[i].clone())
+    }
+    for i in 0..backup_files.len() {
+        all_tree_files.push(backup_files[i].clone())
+    }
+    for i in 0..all_tree_files.len() {
+        let path = all_tree_files[i].1.clone()
+        if is_kdenlive(path.clone()) {
+            let text: Option<str> = try {
+                .Some(std.sys.Fs.read_text(path.clone())?)
+            } catch {
+                _ => .None,
+            }
+            match text {
+                .Some(t) => MediaRegistry.collect_xml(mut registry, t.clone()),
+                .None => (),
+            }
+        }
+    }
+
+    let optional_names = ["control.json", "events.jsonl", "events.1.jsonl"]
+    let input_paths: Vec<str> = Vec.new()
+    input_paths.push(std.path.join(dir.clone(), widevideo.host.session.META_FILE.clone()))
+    input_paths.push(std.path.join(dir.clone(), widevideo.host.session.BASE_FILE.clone()))
+    input_paths.push(std.path.join(dir.clone(), widevideo.host.session.JOURNAL_FILE.clone()))
+    input_paths.push(std.path.join(dir.clone(), widevideo.host.session.WORKING_FILE.clone()))
+    for i in 0..all_tree_files.len() {
+        input_paths.push(all_tree_files[i].1.clone())
+    }
+    for i in 0..registry.entries.len() {
+        input_paths.push(registry.entries[i].source_path.clone())
+    }
+    for i in 0..optional_names.len() {
+        let path = std.path.join(dir.clone(), optional_names[i].clone())
+        if is_file(path.clone()) {
+            input_paths.push(path.clone())
+        }
+    }
+    let out_key = comparable_path(out.clone())
+    for i in 0..input_paths.len() {
+        if comparable_path(input_paths[i].clone()) == out_key {
+            let clash = input_paths[i].clone()
+            return .Err(widevideo.host.HostError.Session(
+                "refusing to overwrite input file ${clash} with the archive".clone(),
+            ))
+        }
+    }
+
+    let planned: Vec<PlannedFile> = Vec.new()
+    let session_meta = rewrite_session_meta(meta_raw.clone())?
+    planned.push(PlannedFile {
+        path: widevideo.host.session.META_FILE.clone(),
+        data: PlannedData.Bytes(session_meta.clone()),
+    })
+    let base_xml = rewrite_xml(base_raw.clone(), registry.clone())?
+    planned.push(PlannedFile {
+        path: widevideo.host.session.BASE_FILE.clone(),
+        data: PlannedData.Bytes(std.bytes.of_str(base_xml.clone())),
+    })
+    let journal_xml = rewrite_journal(journal_raw.clone(), registry.clone())?
+    planned.push(PlannedFile {
+        path: widevideo.host.session.JOURNAL_FILE.clone(),
+        data: PlannedData.Bytes(std.bytes.of_str(journal_xml.clone())),
+    })
+    let working_xml = rewrite_xml(working_raw.clone(), registry.clone())?
+    planned.push(PlannedFile {
+        path: widevideo.host.session.WORKING_FILE.clone(),
+        data: PlannedData.Bytes(std.bytes.of_str(working_xml.clone())),
+    })
+    for i in 0..optional_names.len() {
+        let name = optional_names[i].clone()
+        let path = std.path.join(dir.clone(), name.clone())
+        if is_file(path.clone()) {
+            let bytes = read_bytes_host(path.clone(), "failed to read ${path}")?
+            planned.push(PlannedFile {
+                path: name.clone(),
+                data: PlannedData.Bytes(bytes.clone()),
+            })
+        }
+    }
+    for i in 0..all_tree_files.len() {
+        let rel = all_tree_files[i].0.clone()
+        let path = all_tree_files[i].1.clone()
+        let bytes = read_bytes_host(path.clone(), "failed to read ${path}")?
+        let data_out: Vec<u8> = if is_kdenlive(path.clone()) {
+            let text: Option<str> = try {
+                .Some(std.text.from_utf8(bytes.clone())?)
+            } catch {
+                _ => .None,
+            }
+            match text {
+                .Some(t) => std.bytes.of_str(rewrite_xml(t.clone(), registry.clone())?),
+                .None => bytes.clone(),
+            }
+        } else {
+            bytes.clone()
+        }
+        planned.push(PlannedFile {
+            path: rel.clone(),
+            data: PlannedData.Bytes(data_out.clone()),
+        })
+    }
+    let media_entries = registry.entries.clone()
+    media_entries.sort_by { a, b => std.text.cmp(a.archive_path.clone(), b.archive_path.clone()) }
+    for i in 0..media_entries.len() {
+        let entry = media_entries[i].clone()
+        planned.push(PlannedFile {
+            path: entry.archive_path.clone(),
+            data: PlannedData.Disk(entry.source_path.clone()),
+        })
+    }
+
+    match path_parent_opt(out.clone()) {
+        .Some(parent) => {
+            if parent.len() > 0 {
+                make_dir_all_host(parent.clone(), "failed to create ${parent}")?
+            }
+        },
+        .None => (),
+    }
+    let tmp = "${out}.tmp-${std.sys.Process.pid()}"
+    let manifest = match write_archive(
+        tmp.clone(),
+        planned.clone(),
+        project_name.clone(),
+        project_id.clone(),
+        revision,
+        journal_entries,
+        media_entries.clone(),
+        registry.missing.clone(),
+    ) {
+        .Ok(m) => m.clone(),
+        .Err(err) => {
+            remove_path_quiet(tmp.clone())
+            return .Err(err)
+        },
+    }
+    let renamed: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename(tmp.clone(), out.clone())?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match renamed {
+        .Ok(()) => (),
+        .Err(err) => {
+            remove_path_quiet(tmp.clone())
+            return .Err(io_error("failed to replace ${out}", err))
+        },
+    }
+    let bytes = file_len(out.clone())
+    .Ok(ArchiveResult {
+        archive: out.clone(),
+        format: ARCHIVE_FORMAT.clone(),
+        project: project_name.clone(),
+        project_id: project_id.clone(),
+        revision: revision,
+        journal_entries: journal_entries,
+        bytes: bytes,
+        files: manifest.files.len(),
+        media: manifest.media.len(),
+        missing_media: manifest.missing_media.clone(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Restore.
+
+fn extract_archive(
+    archive: Vec<u8>,
+    manifest: ArchiveManifest,
+    manifest_start: u64,
+    staging: str,
+) -> Result<(), widevideo.host.HostError> needs { std.sys.Fs } {
+    make_dir_all_host(staging.clone(), "failed to create ${staging}")?
+    let position: u64 = 8
+    for i in 0..manifest.files.len() {
+        let entry = manifest.files[i].clone()
+        let target = staging.clone()
+        let segments = std.text.split(entry.path.clone(), "/".clone())
+        for j in 0..segments.len() {
+            target = std.path.join(target.clone(), segments[j].clone())
+        }
+        match path_parent_opt(target.clone()) {
+            .Some(parent) => {
+                make_dir_all_host(parent.clone(), "failed to create ${parent}")?
+            },
+            .None => (),
+        }
+        if position > archive.len() || entry.bytes > archive.len() - position {
+            return .Err(widevideo.host.HostError.Session(
+                "archive is truncated while reading ${entry.path}".clone(),
+            ))
+        }
+        let chunk: Vec<u8> = Vec.new()
+        let end = position + entry.bytes
+        let k: u64 = position
+        while k < end {
+            chunk.push(archive[k])
+            k += 1
+        }
+        if crc32_bytes(chunk.clone()) != entry.crc32 {
+            return .Err(widevideo.host.HostError.Session(
+                "archive entry ${entry.path} failed its CRC32 check".clone(),
+            ))
+        }
+        write_bytes_host(target.clone(), chunk.clone(), "failed to write ${target}")?
+        position += entry.bytes
+        if position > manifest_start {
+            return .Err(widevideo.host.HostError.Session(
+                "archive data runs past the manifest".clone(),
+            ))
+        }
+    }
+    if position != manifest_start {
+        return .Err(widevideo.host.HostError.Session(
+            "archive data size does not match its manifest".clone(),
+        ))
+    }
+    .Ok(())
+}
+
+fn verify_staged(staging: str) -> Result<(), widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    widevideo.host.control.init_control(staging.clone())?
+    let staged = widevideo.host.session.Session.open(staging.clone())?
+    let _status = widevideo.host.session.Session.state(staged.clone())?
+    .Ok(())
+}
+
+pub fn restore_archive(
+    archive_path: str,
+    out_dir: str,
+) -> Result<(widevideo.host.session.Session, RestoreResult), widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let archive = read_bytes_host(
+        archive_path.clone(),
+        "failed to open archive ${archive_path}",
+    )?
+    let total_len = archive.len()
+    if total_len < 24 {
+        return .Err(widevideo.host.HostError.Session(
+            "${archive_path} is not a valid widevideo archive (too short)".clone(),
+        ))
+    }
+    if !has_magic_at(archive.clone(), 0) {
+        return .Err(widevideo.host.HostError.Session(
+            "${archive_path} is not a valid widevideo archive (bad magic)".clone(),
+        ))
+    }
+    if !has_magic_at(archive.clone(), total_len - 8) {
+        return .Err(widevideo.host.HostError.Session(
+            "${archive_path} is not a valid widevideo archive (missing end marker)".clone(),
+        ))
+    }
+    let manifest_len = read_u64_le(archive.clone(), total_len - 16)
+    let trailer_end = total_len - 16
+    if manifest_len > trailer_end || trailer_end - manifest_len < 8 {
+        return .Err(widevideo.host.HostError.Session(
+            "${archive_path} is not a valid widevideo archive (bad manifest length)".clone(),
+        ))
+    }
+    let manifest_start = trailer_end - manifest_len
+    let manifest_bytes: Vec<u8> = Vec.new()
+    let mi: u64 = manifest_start
+    while mi < manifest_start + manifest_len {
+        manifest_bytes.push(archive[mi])
+        mi += 1
+    }
+    let manifest_text: Option<str> = try {
+        .Some(std.text.from_utf8(manifest_bytes.clone())?)
+    } catch {
+        _ => .None,
+    }
+    let manifest_text_value = match manifest_text {
+        .Some(t) => t.clone(),
+        .None => return .Err(widevideo.host.HostError.Session(
+            "${archive_path} has an invalid archive manifest: not UTF-8".clone(),
+        )),
+    }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(manifest_text_value.clone())?)
+    } catch {
+        _ => .None,
+    }
+    let manifest_value = match parsed {
+        .Some(v) => v.clone(),
+        .None => return .Err(widevideo.host.HostError.Session(
+            "${archive_path} has an invalid archive manifest: bad JSON".clone(),
+        )),
+    }
+    let manifest = match archive_manifest_from_json(manifest_value.clone()) {
+        .Some(m) => m.clone(),
+        .None => return .Err(widevideo.host.HostError.Session(
+            "${archive_path} has an invalid archive manifest: missing fields".clone(),
+        )),
+    }
+    validate_manifest(manifest.clone(), manifest_start - 8)?
+
+    if path_exists(out_dir.clone()) {
+        let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.list(out_dir.clone())?)
+        } catch {
+            err => .Err(err),
+        }
+        let empty = match listed {
+            .Ok(items) => items.len() == 0,
+            .Err(_) => false,
+        }
+        if !empty {
+            return .Err(widevideo.host.HostError.Session(
+                "destination ${out_dir} already exists and is not empty".clone(),
+            ))
+        }
+    }
+    let staging = "${out_dir}.staging-${std.sys.Process.pid()}"
+    if path_exists(staging.clone()) {
+        remove_tree_quiet(staging.clone())
+    }
+    match extract_archive(archive.clone(), manifest.clone(), manifest_start, staging.clone()) {
+        .Ok(()) => (),
+        .Err(err) => {
+            remove_tree_quiet(staging.clone())
+            return .Err(err)
+        },
+    }
+    match verify_staged(staging.clone()) {
+        .Ok(()) => (),
+        .Err(err) => {
+            remove_tree_quiet(staging.clone())
+            return .Err(err)
+        },
+    }
+    if path_exists(out_dir.clone()) {
+        remove_path_quiet(out_dir.clone())
+    }
+    match path_parent_opt(out_dir.clone()) {
+        .Some(parent) => {
+            if parent.len() > 0 {
+                match make_dir_all_host(parent.clone(), "failed to create ${parent}") {
+                    .Ok(()) => (),
+                    .Err(err) => {
+                        remove_tree_quiet(staging.clone())
+                        return .Err(err)
+                    },
+                }
+            }
+        },
+        .None => (),
+    }
+    let renamed: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename(staging.clone(), out_dir.clone())?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match renamed {
+        .Ok(()) => (),
+        .Err(err) => {
+            remove_tree_quiet(staging.clone())
+            return .Err(io_error("failed to move restored session into ${out_dir}", err))
+        },
+    }
+    let session = widevideo.host.session.Session.open(out_dir.clone())?
+    let status = widevideo.host.session.Session.status(session.clone())?
+    .Ok((
+        session.clone(),
+        RestoreResult {
+            archive: archive_path.clone(),
+            session: out_dir.clone(),
+            format: manifest.format.clone(),
+            project: manifest.project.clone(),
+            project_id: manifest.project_id.clone(),
+            revision: status.revision,
+            journal_entries: status.journal_entries,
+            files: manifest.files.len(),
+            media: manifest.media.len(),
+            missing_media: manifest.missing_media.clone(),
+        },
+    ))
+}

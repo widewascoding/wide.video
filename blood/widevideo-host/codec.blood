@@ -340,6 +340,93 @@ fn effects_from_json(v: std.json.Value) -> Option<Vec<widevideo.core.Effect>> {
     }
 }
 
+fn title_to_json(t: widevideo.core.Title) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("text".clone(), std.json.Value.Str { value: t.text.clone() }))
+    entries.push(("font_size".clone(), std.json.Value.from_u64(t.font_size.to_u64())))
+    entries.push(("color".clone(), std.json.Value.Str { value: t.color.clone() }))
+    json_obj(entries)
+}
+
+fn title_from_json(v: std.json.Value) -> Option<widevideo.core.Title> {
+    let text = json_get(v.clone(), "text")?.as_str()?
+    let font_size = json_get(v.clone(), "font_size")?.as_u64()?.to_u32()
+    let color = json_get(v.clone(), "color")?.as_str()?
+    Option.Some(widevideo.core.Title {
+        text: text.clone(),
+        font_size: font_size,
+        color: color.clone(),
+    })
+}
+
+pub fn source_to_json(s: widevideo.core.Source) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("id".clone(), std.json.Value.Str { value: s.id.clone() }))
+    entries.push(("service".clone(), std.json.Value.Str { value: s.service.clone() }))
+    entries.push(("resource".clone(), std.json.Value.Str { value: s.resource.clone() }))
+    match s.length {
+        .Some(f) => entries.push(("length".clone(), frame_to_json(f))),
+        .None => entries.push(("length".clone(), std.json.Value.Null)),
+    }
+    entries.push(("caption".clone(), opt_str_to_json(s.caption)))
+    entries.push(("hash".clone(), opt_str_to_json(s.hash)))
+    let raw = s.extra.entries()
+    let extra_entries: Vec<(str, std.json.Value)> = Vec.new()
+    for i in 0..raw.len() {
+        extra_entries.push((raw[i].0.clone(), std.json.Value.Str { value: raw[i].1.clone() }))
+    }
+    entries.push(("extra".clone(), json_obj(sort_string_entries(extra_entries))))
+    match s.title {
+        .Some(t) => entries.push(("title".clone(), title_to_json(t))),
+        .None => (),
+    }
+    json_obj(entries)
+}
+
+pub fn source_from_json(v: std.json.Value) -> Option<widevideo.core.Source> {
+    let id = json_get(v.clone(), "id")?.as_str()?
+    let service = json_get(v.clone(), "service")?.as_str()?
+    let resource = json_get(v.clone(), "resource")?.as_str()?
+    let length: Option<widevideo.core.Frame> = match json_get(v.clone(), "length") {
+        .Some(lv) => if lv.is_null() { Option.None } else { Option.Some(frame_from_json(lv)?) },
+        .None => Option.None,
+    }
+    let caption: Option<str> = match json_get(v.clone(), "caption") {
+        .Some(cv) => opt_str_from_json(cv)?,
+        .None => Option.None,
+    }
+    let hash: Option<str> = match json_get(v.clone(), "hash") {
+        .Some(hv) => opt_str_from_json(hv)?,
+        .None => Option.None,
+    }
+    let extra: Map<str, str> = Map.new()
+    match json_get(v.clone(), "extra") {
+        .Some(ev) => match ev {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    extra.put(keys[i].clone(), values[i].as_str()?.clone())
+                }
+            },
+            _ => return Option.None,
+        },
+        .None => (),
+    }
+    let title: Option<widevideo.core.Title> = match json_get(v.clone(), "title") {
+        .Some(tv) => if tv.is_null() { Option.None } else { Option.Some(title_from_json(tv)?) },
+        .None => Option.None,
+    }
+    Option.Some(widevideo.core.Source {
+        id: id.clone(),
+        service: service.clone(),
+        resource: resource.clone(),
+        length: length,
+        caption: caption,
+        hash: hash,
+        extra: extra.clone(),
+        title: title,
+    })
+}
+
 pub fn clip_to_json(c: widevideo.core.Clip) -> std.json.Value {
     let entries: Vec<(str, std.json.Value)> = Vec.new()
     entries.push(("id".clone(), std.json.Value.Str { value: c.id.clone() }))
@@ -755,6 +842,44 @@ pub fn operation_to_json(op: widevideo.core.Operation) -> Option<std.json.Value>
             entries.push(("path".clone(), std.json.Value.Str { value: path.clone() }))
             Option.Some(json_obj(entries))
         },
+        .AddSource(source) => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "add_source".clone() }))
+            entries.push(("source".clone(), source_to_json(source)))
+            Option.Some(json_obj(entries))
+        },
+        .UpdateTitle { source_id: source_id, title: title } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "update_title".clone() }))
+            entries.push(("source_id".clone(), std.json.Value.Str { value: source_id.clone() }))
+            entries.push(("title".clone(), title_to_json(title)))
+            Option.Some(json_obj(entries))
+        },
+        .SetSourceMetadata { source_id: source_id, favorite: favorite, keywords: keywords } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "set_source_metadata".clone() }))
+            entries.push(("source_id".clone(), std.json.Value.Str { value: source_id.clone() }))
+            entries.push(("favorite".clone(), std.json.Value.Bool { value: favorite }))
+            let items: Vec<std.json.Value> = Vec.new()
+            for i in 0..keywords.len() {
+                items.push(std.json.Value.Str { value: keywords[i].clone() })
+            }
+            entries.push(("keywords".clone(), json_list(items)))
+            Option.Some(json_obj(entries))
+        },
+        .RemoveSource(source_id) => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "remove_source".clone() }))
+            entries.push(("source_id".clone(), std.json.Value.Str { value: source_id.clone() }))
+            Option.Some(json_obj(entries))
+        },
+        .RestoreSource { index: index, source: source } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "restore_source".clone() }))
+            entries.push(("index".clone(), std.json.Value.from_u64(index)))
+            entries.push(("source".clone(), source_to_json(source)))
+            Option.Some(json_obj(entries))
+        },
         _ => Option.None,
     }
 }
@@ -1024,6 +1149,44 @@ pub fn operation_from_json(v: std.json.Value) -> Option<widevideo.core.Operation
             track_id: track_id.clone(),
             clip_id: clip_id.clone(),
             path: path.clone(),
+        })
+    }
+    if tag == "add_source" {
+        let source = source_from_json(json_get(v.clone(), "source")?)? 
+        return Option.Some(widevideo.core.Operation.AddSource(source))
+    }
+    if tag == "update_title" {
+        let source_id = req_str(v.clone(), "source_id")?
+        let title = title_from_json(json_get(v.clone(), "title")?)? 
+        return Option.Some(widevideo.core.Operation.UpdateTitle {
+            source_id: source_id.clone(),
+            title: title,
+        })
+    }
+    if tag == "set_source_metadata" {
+        let source_id = req_str(v.clone(), "source_id")?
+        let favorite = json_get(v.clone(), "favorite")?.as_bool()?
+        let keywords: Vec<str> = Vec.new()
+        let items = json_items(json_get(v.clone(), "keywords")?)? 
+        for i in 0..items.len() {
+            keywords.push(items[i].as_str()?)
+        }
+        return Option.Some(widevideo.core.Operation.SetSourceMetadata {
+            source_id: source_id.clone(),
+            favorite: favorite,
+            keywords: keywords.clone(),
+        })
+    }
+    if tag == "remove_source" {
+        let source_id = req_str(v.clone(), "source_id")?
+        return Option.Some(widevideo.core.Operation.RemoveSource(source_id.clone()))
+    }
+    if tag == "restore_source" {
+        let index = json_get(v.clone(), "index")?.as_u64()?
+        let source = source_from_json(json_get(v.clone(), "source")?)? 
+        return Option.Some(widevideo.core.Operation.RestoreSource {
+            index: index,
+            source: source,
         })
     }
     Option.None

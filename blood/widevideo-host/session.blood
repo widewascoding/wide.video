@@ -1796,7 +1796,7 @@ fn project_duration(project: widevideo.core.Project) -> widevideo.core.Frame {
     end.clone()
 }
 
-fn materialize(
+pub fn materialize(
     base_doc: widevideo.project.XmlDocument,
     project: widevideo.core.Project,
 ) -> Result<str, widevideo.host.HostError> {
