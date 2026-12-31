@@ -343,3 +343,86 @@ test "merge_ranges_combines_overlapping_and_adjacent" {
     assert merged[1].start.raw == 10
     assert merged[1].duration.raw == 10
 }
+
+test "proposal_diff_reports_split_delta_and_range" {
+    let project = Project.empty("Diff", Profile.hd_1080p25())
+    project.bin.push(Source {
+        id: "src-1",
+        service: "avformat",
+        resource: "clip.mp4",
+        length: .Some(Frame.new(500)),
+        caption: .None,
+        hash: .None,
+        extra: Map.new(),
+        title: .None,
+    })
+    let clips: Vec<Clip> = Vec.new()
+    clips.push(Clip {
+        id: "a",
+        source_id: .Some("src-1"),
+        resource: .None,
+        start: Frame.new(0),
+        duration: Frame.new(100),
+        source_in: Frame.new(0),
+        speed: 1.0,
+        effects: Vec.new(),
+        label: .None,
+        color: .None,
+    })
+    project.sequence.tracks.push(Track {
+        id: "v1",
+        kind: TrackKind.Video,
+        name: "V1",
+        muted: false,
+        hidden: false,
+        locked: false,
+        height: 67,
+        clips: clips,
+        effects: Vec.new(),
+    })
+    let engine: Engine = match Engine.new(project) {
+        .Ok(e) => e,
+        .Err(_) => {
+            assert false
+            Engine.new(Project.empty("Diff", Profile.hd_1080p25()))?
+        },
+    }
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.SplitClip {
+        track_id: "v1",
+        clip_id: "a",
+        at: Frame.new(40),
+        new_clip_id: "right",
+    })
+    let tx = Transaction.new("split a", "tester", ops)
+    let proposal = engine.propose(tx.clone())
+    assert proposal.valid
+    let diff = match proposal.diff {
+        .Some(d) => d,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert diff.duration_before == 100
+    assert diff.duration_after == 100
+    assert diff.tracks.len() == 1
+    let track = diff.tracks[0].clone()
+    assert track.clips_added.len() == 1
+    assert track.clips_added[0] == "right"
+    assert track.clips_changed.len() == 1
+    assert track.clips_changed[0].clip_id == "a"
+    assert track.clips_changed[0].changed.contains("duration".clone())
+    assert track.clips_changed[0].after.duration == 40
+    assert diff.affected_ranges.len() == 1
+    assert diff.affected_ranges[0].start.raw == 0
+    assert diff.affected_ranges[0].duration.raw == 100
+    assert diff.warnings.is_empty()
+
+    // Invalid proposals carry no diff.
+    let stale_tx = tx.clone()
+    stale_tx.base_revision = .Some(9)
+    let stale = engine.propose(stale_tx)
+    assert !stale.valid
+    assert stale.diff.is_none()
+}

@@ -241,3 +241,183 @@ test "metadata_helpers_normalize_read_and_reject" {
     assert parsed.keywords[1] == "b"
     assert encode_keywords(parsed.keywords) == "a, b"
 }
+
+fn library_engine_with_source(source: Source) -> Engine {
+    let project = Project.empty("Library", Profile.hd_1080p25())
+    project.bin.push(source.clone())
+    let clips: Vec<Clip> = Vec.new()
+    clips.push(Clip {
+        id: "clip-a",
+        source_id: .Some("src-1"),
+        resource: .None,
+        start: Frame.new(0),
+        duration: Frame.new(100),
+        source_in: Frame.new(0),
+        speed: 1.0,
+        effects: Vec.new(),
+        label: .None,
+        color: .None,
+    })
+    project.sequence.tracks.push(Track {
+        id: "v1",
+        kind: TrackKind.Video,
+        name: "V1",
+        muted: false,
+        hidden: false,
+        locked: false,
+        height: 67,
+        clips: clips,
+        effects: Vec.new(),
+    })
+    match Engine.new(project) {
+        .Ok(e) => e,
+        .Err(_) => {
+            assert false
+            Engine {
+                project: Project.empty("Library", Profile.hd_1080p25()),
+                undo_stack: Vec.new(),
+                redo_stack: Vec.new(),
+            }
+        },
+    }
+}
+
+test "set_source_metadata_is_atomic_undoable_and_preserves_other_extra" {
+  provide { std.sys.Clock.Test } {
+    let engine = library_engine_with_source(library_source_with_extra())
+    let before = engine.project().bin[0].extra.clone()
+
+    let keywords: Vec<str> = Vec.new()
+    keywords.push("  Hero ".clone())
+    keywords.push("hero".clone())
+    keywords.push("Night".clone())
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.SetSourceMetadata {
+        source_id: "src-1",
+        favorite: true,
+        keywords: keywords,
+    })
+    match engine.apply(Transaction.new("favorite and tag", "human", ops)) {
+        .Ok(_) => (),
+        .Err(_) => assert false,
+    }
+    let stored = engine.project().bin[0].clone()
+    assert stored.extra.lookup_str("widevideo:producer") == .Some("chain7".clone())
+    assert stored.extra.lookup_str(WIDEVIDEO_FAVORITE_PROPERTY.clone()) == .Some("1".clone())
+    assert stored.extra.lookup_str(WIDEVIDEO_KEYWORDS_PROPERTY.clone()) == .Some("Hero, Night".clone())
+
+    let noop_keywords: Vec<str> = Vec.new()
+    noop_keywords.push("hero".clone())
+    noop_keywords.push("night".clone())
+    let noop_ops: Vec<Operation> = Vec.new()
+    noop_ops.push(Operation.SetSourceMetadata {
+        source_id: "src-1",
+        favorite: true,
+        keywords: noop_keywords,
+    })
+    match engine.apply(Transaction.new("no-op", "human", noop_ops)) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            match err {
+                .InvalidOperation(_) => (),
+                _ => assert false,
+            }
+            assert EngineError.message(err).contains("unchanged")
+        },
+    }
+
+    let missing_ops: Vec<Operation> = Vec.new()
+    missing_ops.push(Operation.SetSourceMetadata {
+        source_id: "missing",
+        favorite: true,
+        keywords: Vec.new(),
+    })
+    match engine.apply(Transaction.new("unknown source", "human", missing_ops)) {
+        .Ok(_) => assert false,
+        .Err(_) => (),
+    }
+    let bad_keywords: Vec<str> = Vec.new()
+    bad_keywords.push("bad, keyword".clone())
+    let bad_ops: Vec<Operation> = Vec.new()
+    bad_ops.push(Operation.SetSourceMetadata {
+        source_id: "src-1",
+        favorite: false,
+        keywords: bad_keywords,
+    })
+    match engine.apply(Transaction.new("bad keyword", "human", bad_ops)) {
+        .Ok(_) => assert false,
+        .Err(_) => (),
+    }
+    // Rejections leave the committed metadata untouched.
+    let expected = before.clone()
+    expected.insert(WIDEVIDEO_FAVORITE_PROPERTY.clone(), "1".clone())
+    expected.insert(WIDEVIDEO_KEYWORDS_PROPERTY.clone(), "Hero, Night".clone())
+    assert engine.project().bin[0].extra == expected
+
+    // Undo restores the previous typed metadata (canonicalized) and keeps
+    // every other extra key intact.
+    match engine.undo("human") {
+        .Ok(_) => (),
+        .Err(_) => assert false,
+    }
+    let expected_previous: Map<str, str> = Map.new()
+    expected_previous.insert("widevideo:producer".clone(), "chain7".clone())
+    expected_previous.insert(WIDEVIDEO_FAVORITE_PROPERTY.clone(), "1".clone())
+    expected_previous.insert(WIDEVIDEO_KEYWORDS_PROPERTY.clone(), "Interview, B-Roll".clone())
+    assert engine.project().bin[0].extra == expected_previous
+    match engine.redo("human") {
+        .Ok(_) => (),
+        .Err(_) => assert false,
+    }
+    assert engine.project().bin[0].extra.lookup_str(WIDEVIDEO_KEYWORDS_PROPERTY.clone()) == .Some("Hero, Night".clone())
+
+    // Clearing both keys removes them and undo restores them exactly.
+    let clear_ops: Vec<Operation> = Vec.new()
+    clear_ops.push(Operation.SetSourceMetadata {
+        source_id: "src-1",
+        favorite: false,
+        keywords: Vec.new(),
+    })
+    match engine.apply(Transaction.new("clear metadata", "human", clear_ops)) {
+        .Ok(_) => (),
+        .Err(_) => assert false,
+    }
+    assert !engine.project().bin[0].extra.contains_str(WIDEVIDEO_FAVORITE_PROPERTY.clone())
+    assert !engine.project().bin[0].extra.contains_str(WIDEVIDEO_KEYWORDS_PROPERTY.clone())
+    match engine.undo("human") {
+        .Ok(_) => (),
+        .Err(_) => assert false,
+    }
+    let restored = engine.project().bin[0].extra.clone()
+    assert restored.lookup_str(WIDEVIDEO_FAVORITE_PROPERTY.clone()) == .Some("1".clone())
+    assert restored.lookup_str(WIDEVIDEO_KEYWORDS_PROPERTY.clone()) == .Some("Hero, Night".clone())
+  }
+}
+
+test "add_source_canonicalizes_library_metadata" {
+  provide { std.sys.Clock.Test } {
+    let engine = library_engine_with_source(library_source_with_extra())
+    let source = library_source_with_extra()
+    source.id = "src-2".clone()
+    source.extra.insert(WIDEVIDEO_FAVORITE_PROPERTY.clone(), "yes".clone())
+    source.extra.insert(WIDEVIDEO_KEYWORDS_PROPERTY.clone(), " A , a ,b ".clone())
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.AddSource(source))
+    match engine.apply(Transaction.new("add tagged source", "human", ops)) {
+        .Ok(_) => (),
+        .Err(_) => assert false,
+    }
+    let project = engine.project()
+    let added_found = false
+    let added = project.bin[0].clone()
+    for i in 0..project.bin.len() {
+        if project.bin[i].id == "src-2" {
+            added = project.bin[i].clone()
+            added_found = true
+        }
+    }
+    assert added_found
+    assert !added.extra.contains_str(WIDEVIDEO_FAVORITE_PROPERTY.clone())
+    assert added.extra.lookup_str(WIDEVIDEO_KEYWORDS_PROPERTY.clone()) == .Some("A, b".clone())
+  }
+}
