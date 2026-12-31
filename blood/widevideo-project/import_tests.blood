@@ -1,0 +1,246 @@
+namespace widevideo.project
+
+// Tests ported from crates/widevideo-project/src/import.rs.
+
+fn import_test_parse_filter(body: str) -> Result<XmlElement, ProjectError> {
+    let xml = "<mlt><entry producer=\"p\">$body</entry></mlt>"
+    let doc = XmlDocument.parse(xml)?
+    let entries = XmlElement.children_named(doc.root.clone(), "entry")
+    let entry = entries[0].clone()
+    let filters = XmlElement.children_named(entry, "filter")
+    .Ok(filters[0].clone())
+}
+
+test "imports_old_av_project" {
+    provide { std.sys.Host } {
+        let xml = std.sys.Fs.read_text("tests/corpus/kdenlive-dataset/av.kdenlive")?
+        let imported = import_kdenlive(xml)?
+        let p = imported.project.clone()
+        assert p.profile.width == 1920
+        assert p.profile.height == 1080
+        assert p.profile.frame_rate.num == 25
+        assert p.revision == 0
+        assert p.sequence.tracks.len() == 4
+        let ids: Vec<str> = Vec.new()
+        let i: u64 = 0
+        while i < p.sequence.tracks.len() {
+            ids.push(p.sequence.tracks[i].id.clone())
+            i += 1
+        }
+        let expected: Vec<str> = Vec.new()
+        expected.push("a1".clone())
+        expected.push("a2".clone())
+        expected.push("v1".clone())
+        expected.push("v2".clone())
+        assert ids == expected
+        assert p.sequence.tracks[0].kind == widevideo.core.TrackKind.Audio
+        assert p.sequence.tracks[2].kind == widevideo.core.TrackKind.Video
+        assert p.sequence.tracks[1].clips.len() == 1
+        assert p.sequence.tracks[1].clips[0].duration == widevideo.core.Frame.new(500)
+        assert p.sequence.tracks[2].clips.len() == 1
+        assert p.sequence.tracks[2].clips[0].duration == widevideo.core.Frame.new(500)
+        assert p.sequence.tracks[0].clips.len() == 0
+        assert p.bin.len() == 3
+        let clip = p.sequence.tracks[2].clips[0].clone()
+        let source_idx: u64 = 0
+        let found: u64 = 0
+        let i: u64 = 0
+        while i < p.bin.len() {
+            if p.bin[i].id == match clip.source_id.clone() {
+                .Some(v) => v,
+                .None => "",
+            } {
+                source_idx = i
+                found = 1
+            }
+            i += 1
+        }
+        assert found == 1
+        let source = p.bin[source_idx].clone()
+        assert source.service == "blipflash"
+        assert source.extra.lookup_str(WIDEVIDEO_SOURCE_PROPERTY.clone()) == .Some("producer2".clone())
+        assert imported.report.ignored_filters > 0
+        assert imported.report.ignored_transitions == 0
+        assert p.sequence.transitions.len() == 0
+    }
+}
+
+test "imports_newer_uuid_sequence_with_chains" {
+    provide { std.sys.Host } {
+        let xml = std.sys.Fs.read_text("tests/corpus/kdenlive-dataset/clip-ids.kdenlive")?
+        let imported = import_kdenlive(xml)?
+        let p = imported.project.clone()
+        assert p.profile.width == 1280
+        assert p.sequence.tracks.len() == 4
+        assert p.zone == .Some(widevideo.core.TimeRange.new(widevideo.core.Frame.new(0), widevideo.core.Frame.new(76)))
+        let a1 = p.sequence.tracks[0].clone()
+        assert a1.clips.len() == 4
+        assert a1.clips[0].start == widevideo.core.Frame.new(16)
+        assert a1.clips[0].duration == widevideo.core.Frame.new(5)
+        assert a1.clips[1].start == widevideo.core.Frame.new(21)
+        let used_ids: Set<str> = Set.new()
+        let t: u64 = 0
+        while t < p.sequence.tracks.len() {
+            let track = p.sequence.tracks[t].clone()
+            let c: u64 = 0
+            while c < track.clips.len() {
+                let clip = track.clips[c].clone()
+                assert clip.source_id.is_some()
+                assert used_ids.insert(clip.id.clone())
+                c += 1
+            }
+            t += 1
+        }
+        assert p.bin.len() == 20
+    }
+}
+
+test "imports_timeline_markers_from_guides_json" {
+    provide { std.sys.Host } {
+        let xml = std.sys.Fs.read_text("tests/corpus/kdenlive-dataset/test-keyframes.kdenlive")?
+        let marker = "kdenlive:sequenceproperties.guides\">"
+        let start = std.text.find(xml.clone(), marker.clone())? + marker.len()
+        let tail = xml[start..].clone()
+        let close = start + std.text.find(tail.clone(), "]")?
+        let guides = r#"[{"pos": 12, "comment": "Chapter 1", "type": 0, "duration": 0}, {"pos": 40, "comment": "Range", "type": 12, "duration": 8, "widevideo:id": "chapter-one"}]"#
+        let before = xml[0..start].clone()
+        let after = xml[close + 1..].clone()
+        let patched = "$before$guides$after"
+        let imported = import_kdenlive(patched)?
+        let p = imported.project.clone()
+        assert p.marker_categories.len() == 9
+        assert p.marker_categories[3].name == "Category 4"
+        assert p.markers.len() == 2
+        let first = p.markers[0].clone()
+        assert first.id == "marker-12"
+        assert first.frame == widevideo.core.Frame.new(12)
+        assert first.text == "Chapter 1"
+        assert first.category == .Some("Category 1".clone())
+        assert first.color == .Some("#9b59b6".clone())
+        assert first.duration.is_none()
+        let second = p.markers[1].clone()
+        assert second.id == "chapter-one"
+        assert second.frame == widevideo.core.Frame.new(40)
+        assert second.duration == .Some(widevideo.core.Frame.new(8))
+        assert second.category == .Some("Category 4".clone())
+        assert second.color == .Some("#1cdc9a".clone())
+        assert !imported.report.ignored_markers
+    }
+}
+
+test "imports_all_fixtures" {
+    provide { std.sys.Host } {
+        let names: [str; 5] = [
+            "av.kdenlive",
+            "clip-ids.kdenlive",
+            "missing-proxy.kdenlive",
+            "test-keyframes.kdenlive",
+            "test-nesting.kdenlive",
+        ]
+        let i: u64 = 0
+        while i < 5 {
+            let name = names[i].clone()
+            let path = "tests/corpus/kdenlive-dataset/$name"
+            let xml = std.sys.Fs.read_text(path)?
+            let imported = import_kdenlive(xml)?
+            assert imported.project.sequence.tracks.len() == 4
+            assert imported.report.clips > 0
+            i += 1
+        }
+    }
+}
+
+test "imports_clip_and_track_effects_from_keyframes_fixture" {
+    provide { std.sys.Host } {
+        let xml = std.sys.Fs.read_text("tests/corpus/kdenlive-dataset/test-keyframes.kdenlive")?
+        let imported = import_kdenlive(xml)?
+        let p = imported.project.clone()
+        assert imported.report.effects == 2
+        assert imported.report.ignored_filters == 8
+        let v1 = p.sequence.track("v1").get()?
+        assert v1.effects.len() == 1
+        let track_effect = v1.effects[0].clone()
+        assert track_effect.id == "filter7"
+        assert track_effect.service == "brightness"
+        assert !track_effect.disabled
+        assert track_effect.keyframe_param == .Some("level".clone())
+        let expected_frames: Vec<(i64, f64)> = Vec.new()
+        expected_frames.push((0, 1.0))
+        expected_frames.push((4, 2.51))
+        let frames: Vec<(i64, f64)> = Vec.new()
+        let k: u64 = 0
+        while k < track_effect.keyframes.len() {
+            let keyframe = track_effect.keyframes[k].clone()
+            frames.push((keyframe.frame.get(), keyframe.value))
+            k += 1
+        }
+        assert frames == expected_frames
+        assert track_effect.in_range == .Some(widevideo.core.TimeRange.new(widevideo.core.Frame.new(0), widevideo.core.Frame.new(6)))
+        assert track_effect.params.lookup_str("start".clone()) == .Some(widevideo.core.ParamValue.Number(1.0))
+        let managed: [str; 4] = ["level", "mlt_service", "kdenlive_id", "kdenlive:collapsed"]
+        let m: u64 = 0
+        while m < 4 {
+            assert !track_effect.params.contains_str(managed[m].clone())
+            m += 1
+        }
+        let clip = v1.clips[0].clone()
+        assert clip.effects.len() == 1
+        let clip_effect = clip.effects[0].clone()
+        assert clip_effect.id == "filter6"
+        assert clip_effect.service == "brightness"
+        assert !clip_effect.disabled
+        assert clip_effect.keyframe_param == .Some("level".clone())
+        let expected_frames: Vec<(i64, f64)> = Vec.new()
+        expected_frames.push((0, 1.0))
+        expected_frames.push((1, 2.17))
+        expected_frames.push((2, 1.48))
+        expected_frames.push((4, 0.86))
+        let frames: Vec<(i64, f64)> = Vec.new()
+        let k: u64 = 0
+        while k < clip_effect.keyframes.len() {
+            let keyframe = clip_effect.keyframes[k].clone()
+            frames.push((keyframe.frame.get(), keyframe.value))
+            k += 1
+        }
+        assert frames == expected_frames
+        assert clip_effect.in_range.is_none()
+        assert clip_effect.params.lookup_str("start".clone()) == .Some(widevideo.core.ParamValue.Number(1.0))
+    }
+}
+
+test "filter_user_effect_criteria_match_kdenlive" {
+    assert is_user_filter(import_test_parse_filter("<filter id=\"f\"><property name=\"kdenlive_id\">brightness</property></filter>")?)
+    assert !is_user_filter(import_test_parse_filter("<filter id=\"f\"><property name=\"mlt_service\">volume</property><property name=\"internal_added\">237</property><property name=\"kdenlive_id\">volume</property></filter>")?)
+    assert !is_user_filter(import_test_parse_filter("<filter id=\"f\"><property name=\"mlt_service\">volume</property></filter>")?)
+    assert !is_user_filter(import_test_parse_filter("<filter id=\"f\"><property name=\"kdenlive_id\">brightness</property><property name=\"kdenlive:builtin\">1</property><property name=\"disable\">1</property></filter>")?)
+    assert is_user_filter(import_test_parse_filter("<filter id=\"f\"><property name=\"kdenlive_id\">brightness</property><property name=\"kdenlive:builtin\">1</property><property name=\"disable\">0</property></filter>")?)
+}
+
+test "keyframe_strings_are_rebased_to_clip_start" {
+    provide { std.sys.Host } {
+        let xml = std.sys.Fs.read_text("tests/corpus/kdenlive-dataset/test-keyframes.kdenlive")?
+        let patched = std.text.replace(
+            xml.clone(),
+            "<entry producer=\"chain1\" in=\"00:00:00.000\" out=\"00:00:00.160\">",
+            "<entry producer=\"chain1\" in=\"00:00:00.400\" out=\"00:00:00.560\">",
+        )
+        assert patched != xml
+        let imported = import_kdenlive(patched)?
+        let p = imported.project.clone()
+        let clip = p.sequence.track("v1").get()?.clips[0].clone()
+        assert clip.source_in == widevideo.core.Frame.new(10)
+        let effect = clip.effects[0].clone()
+        let expected: Vec<i64> = Vec.new()
+        expected.push(-10)
+        expected.push(-9)
+        expected.push(-8)
+        expected.push(-6)
+        let frames: Vec<i64> = Vec.new()
+        let k: u64 = 0
+        while k < effect.keyframes.len() {
+            frames.push(effect.keyframes[k].frame.get())
+            k += 1
+        }
+        assert frames == expected
+    }
+}
