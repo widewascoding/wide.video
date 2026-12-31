@@ -26,6 +26,7 @@ pub fn EntryKind.from_str(text: str) -> Option<EntryKind> {
     }
 }
 
+@derive(Eq)
 pub struct JournalEntry {
     seq: u64
     kind: EntryKind

@@ -1,0 +1,826 @@
+namespace widevideo.host.session
+
+// Ports of the session.rs unit tests.
+
+fn corpus_av() -> str {
+    "tests/corpus/kdenlive-dataset/av.kdenlive".clone()
+}
+
+fn corpus_clip_ids() -> str {
+    "tests/corpus/kdenlive-dataset/clip-ids.kdenlive".clone()
+}
+
+fn split_ops(clip: str, at: i64, new_id: str) -> Vec<widevideo.core.Operation> {
+    let ops: Vec<widevideo.core.Operation> = Vec.new()
+    ops.push(widevideo.core.Operation.SplitClip {
+        track_id: "v1".clone(),
+        clip_id: clip.clone(),
+        at: widevideo.core.Frame.new(at),
+        new_clip_id: new_id.clone(),
+    })
+    ops
+}
+
+fn split_tx(clip: str, at: i64, new_id: str) -> widevideo.core.Transaction {
+    widevideo.core.Transaction.new(
+        "split".clone(),
+        "test".clone(),
+        split_ops(clip.clone(), at, new_id.clone()),
+    )
+}
+
+fn error_message(r: Result<widevideo.host.session.SessionStatus, widevideo.host.HostError>) -> str {
+    match r {
+        .Ok(_) => "expected error".clone(),
+        .Err(e) => widevideo.host.HostError.message(e.clone()),
+    }
+}
+
+test "split_undo_redo_across_reopen" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-session-test-flow-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.path.join(t.path(), "session")
+        let session = Session.init(corpus_av(), dir.clone()).value()?
+        let status = Session.status(session.clone()).value()?
+        assert status.revision == 0
+        assert status.tracks.len() == 4
+        assert status.duration_frames == 500
+        let clip = status.tracks[2].clips[0].clone()
+        assert clip.duration == widevideo.core.Frame.new(500)
+
+        let ops: Vec<widevideo.core.Operation> = Vec.new()
+        ops.push(widevideo.core.Operation.SplitClip {
+            track_id: "v1".clone(),
+            clip_id: clip.id.clone(),
+            at: widevideo.core.Frame.new(100),
+            new_clip_id: "clip-right".clone(),
+        })
+        let split = widevideo.core.Transaction.new(
+            "split video at 100".clone(),
+            "test".clone(),
+            ops,
+        )
+        let proposed = Session.propose(session.clone(), split.clone()).value()?
+        assert proposed.valid
+        assert Session.history(session.clone()).value()?.len() == 0
+        let commit = Session.apply(session.clone(), split.clone()).value()?
+        assert commit.entry.seq == 1
+        assert commit.entry.base_revision == 0
+        assert commit.entry.applied_revision == 1
+        assert commit.undo_depth == 1
+        assert commit.duration_frames == 500
+        assert commit.entry.inverse_ops.len() >= 2
+
+        let journal_path = std.path.join(dir.clone(), JOURNAL_FILE)
+        let journal_after_first = std.sys.Fs.read(journal_path.clone())?
+
+        let reopened = Session.open(dir.clone()).value()?
+        let st = Session.status(reopened.clone()).value()?
+        assert st.revision == 1
+        assert st.tracks[2].clips.len() == 2
+        assert st.tracks[2].clips[0].duration == widevideo.core.Frame.new(100)
+        assert st.tracks[2].clips[1].id == "clip-right"
+        assert st.tracks[2].clips[1].start == widevideo.core.Frame.new(100)
+        assert st.tracks[2].clips[1].duration == widevideo.core.Frame.new(400)
+        assert st.tracks[2].clips[1].source_in == widevideo.core.Frame.new(100)
+
+        let undone = Session.undo(reopened.clone(), "test".clone()).value()?
+        assert undone.entry.seq == 2
+        assert undone.entry.kind == widevideo.host.journal.EntryKind.Undo
+        assert undone.entry.applied_revision == 2
+        assert undone.undo_depth == 0
+        assert undone.redo_depth == 1
+        assert undone.duration_frames == 500
+        let journal_after_undo = std.sys.Fs.read(journal_path.clone())?
+        assert std.bytes.common_prefix_len(
+            journal_after_undo.clone(),
+            journal_after_first.clone(),
+        ) == journal_after_first.len()
+
+        let after_undo = Session.status(Session.open(dir.clone()).value()?).value()?
+        assert after_undo.revision == 2
+        assert after_undo.tracks[2].clips.len() == 1
+        assert after_undo.tracks[2].clips[0].duration == widevideo.core.Frame.new(500)
+
+        let redone = Session.redo(Session.open(dir.clone()).value()?, "test".clone()).value()?
+        assert redone.entry.seq == 3
+        assert redone.entry.kind == widevideo.host.journal.EntryKind.Redo
+        assert redone.undo_depth == 1
+        assert redone.redo_depth == 0
+        let after_redo = Session.status(Session.open(dir.clone()).value()?).value()?
+        assert after_redo.revision == 3
+        assert after_redo.tracks[2].clips.len() == 2
+        assert after_redo.tracks[2].clips[1].id == "clip-right"
+
+        let history = Session.history(Session.open(dir.clone()).value()?).value()?
+        assert history.len() == 3
+        assert history[0].kind == widevideo.host.journal.EntryKind.Apply
+        assert history[1].kind == widevideo.host.journal.EntryKind.Undo
+        assert history[2].kind == widevideo.host.journal.EntryKind.Redo
+        assert history[2].operations == history[1].inverse_ops
+        assert history[2].inverse_ops == history[1].operations
+    }
+}
+
+test "stale_transaction_is_rejected_without_side_effects" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-session-test-stale-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.path.join(t.path(), "session")
+        let session = Session.init(corpus_av(), dir.clone()).value()?
+        let clip = Session.status(session.clone()).value()?.tracks[2].clips[0].clone()
+        let first = split_tx(clip.id.clone(), 50, "r0".clone())
+        first.base_revision = Option.Some(0)
+        Session.apply(session.clone(), first.clone()).value()?
+        let journal_path = std.path.join(dir.clone(), JOURNAL_FILE)
+        let working_path = std.path.join(dir.clone(), WORKING_FILE)
+        let journal_before = std.sys.Fs.read(journal_path.clone())?
+        let working_before = std.sys.Fs.read(working_path.clone())?
+
+        let stale = split_tx(clip.id.clone(), 50, "r0".clone())
+        stale.base_revision = Option.Some(0)
+        let proposal = Session.propose(session.clone(), stale.clone()).value()?
+        assert !proposal.valid
+        let perr = match proposal.error {
+            Option.Some(e) => e.clone(),
+            Option.None => "".clone(),
+        }
+        assert std.text.contains(perr.clone(), "revision conflict".clone())
+        let err = match Session.apply(session.clone(), stale.clone()) {
+            .Ok(_) => "expected error".clone(),
+            .Err(e) => widevideo.host.HostError.message(e.clone()),
+        }
+        assert std.text.contains(err.clone(), "revision conflict".clone())
+
+        let bad_ops: Vec<widevideo.core.Operation> = Vec.new()
+        bad_ops.push(widevideo.core.Operation.SplitClip {
+            track_id: "v1".clone(),
+            clip_id: clip.id.clone(),
+            at: widevideo.core.Frame.new(5000),
+            new_clip_id: "nope".clone(),
+        })
+        let bad = widevideo.core.Transaction.new(
+            "bad split".clone(),
+            "test".clone(),
+            bad_ops,
+        )
+        bad.base_revision = Option.Some(1)
+        let err2 = match Session.apply(session.clone(), bad.clone()) {
+            .Ok(_) => "expected error".clone(),
+            .Err(e) => widevideo.host.HostError.message(e.clone()),
+        }
+        assert std.text.contains(err2.clone(), "strictly inside".clone())
+
+        let journal_after = std.sys.Fs.read(journal_path.clone())?
+        let working_after = std.sys.Fs.read(working_path.clone())?
+        assert std.bytes.eq(journal_after.clone(), journal_before.clone())
+        assert std.bytes.eq(working_after.clone(), working_before.clone())
+        let st = Session.status(session.clone()).value()?
+        assert st.revision == 1
+        assert st.journal_entries == 1
+        assert st.duration_frames == 500
+    }
+}
+
+test "multi_step_edit_materialises_valid_project" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-session-test-multi-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.path.join(t.path(), "session")
+        let session = Session.init(corpus_av(), dir.clone()).value()?
+        let status = Session.status(session.clone()).value()?
+        let a2 = status.tracks[1].clips[0].clone()
+        let v1 = status.tracks[2].clips[0].clone()
+        let state0 = Session.state(session.clone()).value()?
+        let bin_source = widevideo.core.Engine.project(state0.engine.clone()).bin[0].id.clone()
+
+        let trim_ops: Vec<widevideo.core.Operation> = Vec.new()
+        trim_ops.push(widevideo.core.Operation.TrimClip {
+            track_id: "a2".clone(),
+            clip_id: a2.id.clone(),
+            start: widevideo.core.Frame.new(5),
+            duration: widevideo.core.Frame.new(20),
+            source_in: widevideo.core.Frame.new(10),
+        })
+        Session.apply(
+            session.clone(),
+            widevideo.core.Transaction.new("trim audio".clone(), "test".clone(), trim_ops),
+        ).value()?
+
+        let split_move_ops: Vec<widevideo.core.Operation> = Vec.new()
+        split_move_ops.push(widevideo.core.Operation.SplitClip {
+            track_id: "v1".clone(),
+            clip_id: v1.id.clone(),
+            at: widevideo.core.Frame.new(100),
+            new_clip_id: "right".clone(),
+        })
+        split_move_ops.push(widevideo.core.Operation.MoveClip {
+            from_track: "v1".clone(),
+            clip_id: "right".clone(),
+            to_track: "v2".clone(),
+            start: widevideo.core.Frame.new(0),
+        })
+        Session.apply(
+            session.clone(),
+            widevideo.core.Transaction.new("split and move".clone(), "test".clone(), split_move_ops),
+        ).value()?
+
+        let add_title_ops: Vec<widevideo.core.Operation> = Vec.new()
+        add_title_ops.push(widevideo.core.Operation.AddTrack(widevideo.core.Track {
+            id: "v3".clone(),
+            kind: widevideo.core.TrackKind.Video,
+            name: "Titles".clone(),
+            muted: false,
+            hidden: false,
+            locked: false,
+            height: 50,
+            clips: Vec.new(),
+            effects: Vec.new(),
+        }))
+        add_title_ops.push(widevideo.core.Operation.AddClip {
+            track_id: "v3".clone(),
+            clip: widevideo.core.Clip {
+                id: "title".clone(),
+                source_id: Option.Some(bin_source.clone()),
+                resource: Option.None,
+                start: widevideo.core.Frame.new(30),
+                duration: widevideo.core.Frame.new(15),
+                source_in: widevideo.core.Frame.new(0),
+                speed: 1.0,
+                effects: Vec.new(),
+                label: Option.None,
+                color: Option.None,
+            },
+        })
+        Session.apply(
+            session.clone(),
+            widevideo.core.Transaction.new("add title track".clone(), "test".clone(), add_title_ops),
+        ).value()?
+
+        let st = Session.status(session.clone()).value()?
+        assert st.revision == 3
+        assert st.journal_entries == 3
+        assert st.undo_depth == 3
+        assert st.duration_frames == 400
+        assert st.tracks.len() == 5
+        assert st.tracks[0].id == "a1"
+        assert st.tracks[1].id == "a2"
+        assert st.tracks[2].id == "v1"
+        assert st.tracks[3].id == "v2"
+        assert st.tracks[4].id == "v3"
+        assert st.tracks[1].clips[0].start == widevideo.core.Frame.new(5)
+        assert st.tracks[1].clips[0].duration == widevideo.core.Frame.new(20)
+        assert st.tracks[1].clips[0].source_in == widevideo.core.Frame.new(10)
+        assert st.tracks[2].clips.len() == 1
+        assert st.tracks[3].clips.len() == 1
+        assert st.tracks[3].clips[0].start == widevideo.core.Frame.new(0)
+        assert st.tracks[3].clips[0].duration == widevideo.core.Frame.new(400)
+        assert st.tracks[4].clips.len() == 1
+
+        let working = std.sys.Fs.read_text(Session.working_path(session.clone()))?
+        let imported = widevideo.project.import_kdenlive(working.clone()).value()?
+        let state = Session.state(session.clone()).value()?
+        let current = widevideo.core.Engine.project(state.engine.clone())
+        assert imported.project == current
+        assert std.text.contains(working.clone(), "name=\"kdenlive:trackname\">Titles</property>".clone())
+        assert std.text.contains(working.clone(), "name=\"set.test_image\"".clone())
+
+        let export_dir = std.path.join(dir.clone(), "export")
+        let out = std.path.join(export_dir, "cut.kdenlive")
+        let saved = Session.save(session.clone(), out.clone()).value()?
+        assert saved.revision == 3
+        assert saved.journal_entries == 3
+        let saved_text = std.sys.Fs.read_text(out.clone())?
+        assert saved_text == working
+    }
+}
+
+test "corrupt_journal_or_replaced_base_is_detected" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-session-test-corrupt-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.path.join(t.path(), "session")
+        let session = Session.init(corpus_av(), dir.clone()).value()?
+        let clip = Session.status(session.clone()).value()?.tracks[2].clips[0].clone()
+        let ops: Vec<widevideo.core.Operation> = Vec.new()
+        ops.push(widevideo.core.Operation.SplitClip {
+            track_id: "v1".clone(),
+            clip_id: clip.id.clone(),
+            at: widevideo.core.Frame.new(100),
+            new_clip_id: "right".clone(),
+        })
+        Session.apply(
+            session.clone(),
+            widevideo.core.Transaction.new("split".clone(), "test".clone(), ops),
+        ).value()?
+
+        let journal_path = std.path.join(dir.clone(), JOURNAL_FILE)
+        let original = std.sys.Fs.read_text(journal_path.clone())?
+        let tampered = std.text.replace(
+            original.clone(),
+            "\"new_clip_id\":\"right\"".clone(),
+            "\"new_clip_id\":\"evil\"".clone(),
+        )
+        assert original != tampered
+        std.sys.Fs.write(journal_path.clone(), std.bytes.of_str(tampered.clone()))?
+        let err = error_message(Session.status(Session.open(dir.clone()).value()?))
+        assert std.text.contains(err.clone(), "entry 1".clone())
+
+        std.sys.Fs.write(journal_path.clone(), std.bytes.of_str(original.clone()))?
+        assert Session.status(Session.open(dir.clone()).value()?).is_ok()
+        let base_path = std.path.join(dir.clone(), BASE_FILE)
+        let replacement = std.sys.Fs.read(corpus_clip_ids())?
+        std.sys.Fs.write(base_path.clone(), replacement.clone())?
+        let err2 = error_message(Session.status(Session.open(dir.clone()).value()?))
+        assert std.text.contains(err2.clone(), "entry 1".clone())
+    }
+}
+
+test "init_refuses_existing_session_and_non_kdenlive_input" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-session-test-init-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.path.join(t.path(), "session")
+        let _session = Session.init(corpus_av(), dir.clone()).value()?
+        let err = match Session.init(corpus_av(), dir.clone()) {
+            .Ok(_) => "expected error".clone(),
+            .Err(e) => widevideo.host.HostError.message(e.clone()),
+        }
+        assert std.text.contains(err.clone(), "already exists".clone())
+
+        let bad = std.path.join(t.path(), "bad")
+        std.sys.Fs.make_dir_all(bad.clone())?
+        let bad_file = std.path.join(bad.clone(), "not-a-project.kdenlive")
+        std.sys.Fs.write(bad_file.clone(), std.bytes.of_str("<html/>".clone()))?
+        let bad_session = std.path.join(bad.clone(), "session")
+        let err2 = match Session.init(bad_file.clone(), bad_session.clone()) {
+            .Ok(_) => "expected error".clone(),
+            .Err(e) => widevideo.host.HostError.message(e.clone()),
+        }
+        assert err2.len() > 0
+        let journal_here = std.path.join(bad_session, JOURNAL_FILE)
+        let exists_now: bool = try {
+            std.sys.Fs.exists(journal_here.clone())?
+        } catch {
+            _ => false,
+        }
+        assert !exists_now
+    }
+}
+
+test "saved_project_reimports_and_resaves_identically" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-session-test-reimport-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.path.join(t.path(), "session")
+        let session = Session.init(corpus_av(), dir.clone()).value()?
+        let ops: Vec<widevideo.core.Operation> = Vec.new()
+        ops.push(widevideo.core.Operation.SplitClip {
+            track_id: "v1".clone(),
+            clip_id: "c2-2".clone(),
+            at: widevideo.core.Frame.new(100),
+            new_clip_id: "right".clone(),
+        })
+        ops.push(widevideo.core.Operation.TrimClip {
+            track_id: "a2".clone(),
+            clip_id: "c2".clone(),
+            start: widevideo.core.Frame.new(5),
+            duration: widevideo.core.Frame.new(20),
+            source_in: widevideo.core.Frame.new(10),
+        })
+        ops.push(widevideo.core.Operation.MoveClip {
+            from_track: "v1".clone(),
+            clip_id: "right".clone(),
+            to_track: "v2".clone(),
+            start: widevideo.core.Frame.new(0),
+        })
+        let commit = Session.apply(
+            session.clone(),
+            widevideo.core.Transaction.new("split, trim, move".clone(), "test".clone(), ops),
+        ).value()?
+        assert commit.duration_frames == 400
+
+        let cut = std.path.join(dir.clone(), "cut.kdenlive")
+        let saved = Session.save(session.clone(), cut.clone()).value()?
+        assert saved.revision == 1
+        let working_bytes = std.sys.Fs.read(Session.working_path(session.clone()))?
+        let cut_bytes = std.sys.Fs.read(cut.clone())?
+        assert std.bytes.eq(working_bytes.clone(), cut_bytes.clone())
+
+        let reimport_dir = std.path.join(t.path(), "reimport-second")
+        let reimported = Session.init(cut.clone(), reimport_dir.clone()).value()?
+        let status = Session.status(reimported.clone()).value()?
+        assert status.revision == 1
+        assert status.duration_frames == 400
+        assert status.tracks[2].clips.len() == 1
+        assert status.tracks[2].clips[0].duration == widevideo.core.Frame.new(100)
+        assert status.tracks[3].clips.len() == 1
+        assert status.tracks[3].clips[0].id == "right"
+        assert status.tracks[3].clips[0].duration == widevideo.core.Frame.new(400)
+        assert status.tracks[1].clips[0].start == widevideo.core.Frame.new(5)
+        assert status.tracks[1].clips[0].source_in == widevideo.core.Frame.new(10)
+        let reencoded = std.path.join(reimport_dir.clone(), "reencoded.kdenlive")
+        Session.save(reimported.clone(), reencoded.clone()).value()?
+        let reencoded_bytes = std.sys.Fs.read(reencoded.clone())?
+        assert std.bytes.eq(cut_bytes.clone(), reencoded_bytes.clone())
+    }
+}
+
+test "idempotency_key_makes_retries_safe" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-session-test-idem-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.path.join(t.path(), "session")
+        let session = Session.init(corpus_av(), dir.clone()).value()?
+        let tx = split_tx("c2-2".clone(), 100, "right".clone())
+        tx.idempotency_key = Option.Some("cut-001".clone())
+
+        let first = Session.apply(session.clone(), tx.clone()).value()?
+        assert !first.idempotent_replay
+        assert first.entry.seq == 1
+        assert first.entry.idempotency_key == Option.Some("cut-001".clone())
+        let journal_path = Session.journal_path(session.clone())
+        let journal_after_first = std.sys.Fs.read(journal_path.clone())?
+
+        let retry = Session.apply(session.clone(), tx.clone()).value()?
+        assert retry.idempotent_replay
+        assert retry.entry == first.entry
+        assert retry.undo_depth == 1
+        assert retry.duration_frames == first.duration_frames
+        let journal_after_retry = std.sys.Fs.read(journal_path.clone())?
+        assert std.bytes.eq(journal_after_retry.clone(), journal_after_first.clone())
+        assert Session.status(session.clone()).value()?.revision == 1
+
+        let different_ops: Vec<widevideo.core.Operation> = Vec.new()
+        different_ops.push(widevideo.core.Operation.SplitClip {
+            track_id: "v1".clone(),
+            clip_id: "c2-2".clone(),
+            at: widevideo.core.Frame.new(250),
+            new_clip_id: "other".clone(),
+        })
+        let different = widevideo.core.Transaction.new(
+            "split".clone(),
+            "test".clone(),
+            different_ops,
+        )
+        different.base_revision = Option.None
+        different.idempotency_key = Option.Some("cut-001".clone())
+        let err = match Session.apply(session.clone(), different.clone()) {
+            .Ok(_) => "expected error".clone(),
+            .Err(e) => widevideo.host.HostError.message(e.clone()),
+        }
+        assert std.text.contains(err.clone(), "idempotency key".clone())
+        assert Session.status(session.clone()).value()?.revision == 1
+        let journal_after_bad = std.sys.Fs.read(journal_path.clone())?
+        assert std.bytes.eq(journal_after_bad.clone(), journal_after_first.clone())
+
+        let blank = split_tx("c2-2".clone(), 200, "blank".clone())
+        blank.idempotency_key = Option.Some("   ".clone())
+        assert Session.apply(session.clone(), blank.clone()).is_err()
+        assert Session.status(session.clone()).value()?.revision == 1
+
+        Session.undo(session.clone(), "human".clone()).value()?
+        let journal_after_undo = std.sys.Fs.read(journal_path.clone())?
+        let after_undo = tx.clone()
+        after_undo.base_revision = Option.Some(2)
+        let replay = Session.apply(session.clone(), after_undo.clone()).value()?
+        assert replay.idempotent_replay
+        assert replay.entry.seq == 1
+        assert replay.undo_depth == 0
+        assert replay.redo_depth == 1
+        let journal_after_replay = std.sys.Fs.read(journal_path.clone())?
+        assert std.bytes.eq(journal_after_replay.clone(), journal_after_undo.clone())
+        assert Session.status(session.clone()).value()?.revision == 2
+
+        let second = split_tx("c2-2".clone(), 200, "second".clone())
+        second.idempotency_key = Option.Some("cut-002".clone())
+        let committed = Session.apply(session.clone(), second.clone()).value()?
+        assert !committed.idempotent_replay
+        assert committed.entry.seq == 3
+        assert Session.status(session.clone()).value()?.revision == 3
+        let entries = Session.history(session.clone()).value()?
+        assert entries[0].idempotency_key == Option.Some("cut-001".clone())
+        assert entries[1].idempotency_key == Option.None
+        assert entries[2].idempotency_key == Option.Some("cut-002".clone())
+
+        let original = std.sys.Fs.read_text(journal_path.clone())?
+        let tampered = std.text.replace(
+            original.clone(),
+            "\"idempotency_key\":\"cut-002\"".clone(),
+            "\"idempotency_key\":\"cut-001\"".clone(),
+        )
+        assert original != tampered
+        std.sys.Fs.write(journal_path.clone(), std.bytes.of_str(tampered.clone()))?
+        let err2 = match Session.status(session.clone()) {
+            .Ok(_) => "expected error".clone(),
+            .Err(e) => widevideo.host.HostError.message(e.clone()),
+        }
+        assert std.text.contains(err2.clone(), "reuses idempotency key".clone())
+        std.sys.Fs.write(journal_path.clone(), std.bytes.of_str(original.clone()))?
+    }
+}
+
+test "torn_journal_tail_is_ignored_and_repaired" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-session-test-torn-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.path.join(t.path(), "session")
+        let session = Session.init(corpus_av(), dir.clone()).value()?
+        let clip = Session.status(session.clone()).value()?.tracks[2].clips[0].clone()
+        Session.apply(session.clone(), split_tx(clip.id.clone(), 100, "right".clone())).value()?
+        let journal_path = Session.journal_path(session.clone())
+        let clean = std.sys.Fs.read(journal_path.clone())?
+
+        let torn = std.bytes.of_str("{\"seq\":2,\"kind\":\"apply\",\"label\":\"half".clone())
+        let bytes = clean.clone()
+        for i in 0..torn.len() {
+            bytes.push(torn[i])
+        }
+        std.sys.Fs.write(journal_path.clone(), bytes.clone())?
+
+        let status = Session.status(session.clone()).value()?
+        assert status.revision == 1
+        assert status.journal_entries == 1
+        let pending = Session.pending_recovery(session.clone()).value()?
+        assert pending.pending
+        assert pending.torn_journal_bytes == torn.len()
+        assert !pending.working_stale
+
+        let recovered = Session.recover(session.clone()).value()?
+        assert recovered.recovered
+        assert recovered.torn_journal_bytes == torn.len()
+        assert recovered.journal_entries == 1
+        assert !recovered.working_rewritten
+        let cleaned = std.sys.Fs.read(journal_path.clone())?
+        assert std.bytes.eq(cleaned.clone(), clean.clone())
+
+        let commit = Session.apply(session.clone(), split_tx("right".clone(), 200, "tail".clone())).value()?
+        assert commit.entry.seq == 2
+        assert Session.status(session.clone()).value()?.revision == 2
+        let again = Session.recover(session.clone()).value()?
+        assert !again.recovered
+        assert std.text.contains(again.detail.clone(), "already clean".clone())
+
+        let full = std.sys.Fs.read(journal_path.clone())?
+        let newline_at: u64 = 0
+        let found_nl = false
+        for i in 0..full.len() {
+            if !found_nl && full[i] == 10 {
+                newline_at = i
+                found_nl = true
+            }
+        }
+        assert found_nl
+        let first_line_end = newline_at + 1
+        let corrupt: Vec<u8> = Vec.new()
+        for i in 0..first_line_end {
+            corrupt.push(full[i])
+        }
+        let bad_line = std.bytes.of_str("not a journal entry\n".clone())
+        for i in 0..bad_line.len() {
+            corrupt.push(bad_line[i])
+        }
+        std.sys.Fs.write(journal_path.clone(), corrupt.clone())?
+        let err = match Session.recover(session.clone()) {
+            .Ok(_) => "expected error".clone(),
+            .Err(e) => widevideo.host.HostError.message(e.clone()),
+        }
+        assert std.text.contains(err.clone(), "cannot recover".clone())
+    }
+}
+
+test "save_keeps_bounded_rotating_backups" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-session-test-backup-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.path.join(t.path(), "session")
+        let session = Session.init(corpus_av(), dir.clone()).value()?
+        let clip = Session.status(session.clone()).value()?.tracks[2].clips[0].clone()
+        let export_dir = std.path.join(dir.clone(), "export")
+        let out = std.path.join(export_dir.clone(), "cut.kdenlive")
+        std.sys.Fs.make_dir_all(export_dir.clone())?
+
+        let first = Session.save(session.clone(), out.clone()).value()?
+        assert first.backup.is_none()
+        let previous_contents: Vec<Vec<u8>> = Vec.new()
+        previous_contents.push(std.sys.Fs.read(out.clone())?)
+
+        let current = clip.id.clone()
+        let at: i64 = 100
+        for step in 1..8 {
+            let before = std.sys.Fs.read(out.clone())?
+            let new_id = "piece-${step}"
+            let commit = Session.apply(
+                session.clone(),
+                split_tx(current.clone(), at, new_id.clone()),
+            ).value()?
+            current = new_id.clone()
+            at += 20
+            assert commit.entry.seq == step
+            let saved = Session.save(session.clone(), out.clone()).value()?
+            let backup = match saved.backup {
+                Option.Some(b) => b.clone(),
+                Option.None => {
+                    assert false
+                    "".clone()
+                },
+            }
+            let backup_bytes = std.sys.Fs.read(backup.clone())?
+            assert std.bytes.eq(backup_bytes.clone(), before.clone())
+            previous_contents.push(before.clone())
+        }
+
+        let backup_dir = std.path.join(dir.clone(), BACKUP_DIR)
+        let listed = std.sys.Fs.list(backup_dir.clone())?
+        let names: Vec<str> = Vec.new()
+        for i in 0..listed.len() {
+            names.push(listed[i].name.clone())
+        }
+        names.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+        assert names.len() == MAX_SAVE_BACKUPS
+        assert vec_has_text(names.clone(), "cut.backup-0007.kdenlive".clone())
+        assert !vec_has_text(names.clone(), "cut.backup-0001.kdenlive".clone())
+        let newest_path = std.path.join(backup_dir.clone(), "cut.backup-0007.kdenlive")
+        let newest = std.sys.Fs.read(newest_path.clone())?
+        assert std.bytes.eq(newest.clone(), previous_contents[previous_contents.len() - 1].clone())
+
+        let sibling_entries = std.sys.Fs.list(export_dir.clone())?
+        assert sibling_entries.len() == 1
+        assert sibling_entries[0].name == "cut.kdenlive"
+    }
+}
+
+test "autosave_is_idempotent_and_recovery_archives_leftovers" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-session-test-autosave-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.path.join(t.path(), "session")
+        let session = Session.init(corpus_av(), dir.clone()).value()?
+        let clip = Session.status(session.clone()).value()?.tracks[2].clips[0].clone()
+
+        let export_dir = std.path.join(dir.clone(), "export")
+        let export = std.path.join(export_dir, "check.kdenlive")
+        Session.save(session.clone(), export.clone()).value()?
+        let first = Session.autosave(session.clone()).value()?
+        assert first.written
+        assert first.revision == 0
+        assert first.previous_revision == Option.None
+        let autosave_path = std.path.join(dir.clone(), AUTOSAVE_FILE)
+        let autosave_text = std.sys.Fs.read_text(autosave_path.clone())?
+        let export_text = std.sys.Fs.read_text(export.clone())?
+        assert autosave_text == export_text
+
+        let events_path = std.path.join(dir.clone(), "events.jsonl")
+        let events_before_second = std.sys.Fs.read_text(events_path.clone())?
+        let again = Session.autosave(session.clone()).value()?
+        assert !again.written
+        assert again.timestamp == first.timestamp
+        let events_after_second = std.sys.Fs.read_text(events_path.clone())?
+        assert events_before_second == events_after_second
+
+        Session.apply(session.clone(), split_tx(clip.id.clone(), 100, "right".clone())).value()?
+        let third = Session.autosave(session.clone()).value()?
+        assert third.written
+        assert third.revision == 1
+        assert third.previous_revision == Option.Some(0)
+        let meta_opt = read_autosave_meta(dir.clone()).value()?
+        let meta = match meta_opt {
+            Option.Some(m) => m.clone(),
+            Option.None => {
+                assert false
+                AutosaveMeta {
+                    revision: 0,
+                    journal_entries: 0,
+                    timestamp: 0,
+                    name: "".clone(),
+                }
+            },
+        }
+        assert meta.revision == 1
+        assert meta.journal_entries == 1
+
+        let pending = Session.pending_recovery(session.clone()).value()?
+        assert pending.pending
+        assert pending.autosave_current
+        assert !pending.working_stale
+        assert std.text.contains(pending.note.clone(), "autosave at revision 1".clone())
+
+        let recovered = Session.recover(session.clone()).value()?
+        assert recovered.recovered
+        assert recovered.autosave_revision == Option.Some(1)
+        let archived = match recovered.autosave_archived {
+            Option.Some(a) => a.clone(),
+            Option.None => {
+                assert false
+                "".clone()
+            },
+        }
+        let archived_exists: bool = try {
+            std.sys.Fs.exists(archived.clone())?
+        } catch {
+            _ => false
+        }
+        assert archived_exists
+        let autosave_left: bool = try {
+            std.sys.Fs.exists(autosave_path.clone())?
+        } catch {
+            _ => false
+        }
+        assert !autosave_left
+        let meta_left: bool = try {
+            std.sys.Fs.exists(std.path.join(dir.clone(), AUTOSAVE_META_FILE))?
+        } catch {
+            _ => false
+        }
+        assert !meta_left
+        assert Session.status(session.clone()).value()?.revision == 1
+        let clean = Session.pending_recovery(session.clone()).value()?
+        assert !clean.pending
+        assert std.text.contains(clean.note.clone(), "clean".clone())
+
+        Session.autosave(session.clone()).value()?
+        let out = std.path.join(export_dir, "cut.kdenlive")
+        Session.save(session.clone(), out.clone()).value()?
+        let autosave_after_save: bool = try {
+            std.sys.Fs.exists(autosave_path.clone())?
+        } catch {
+            _ => false
+        }
+        assert !autosave_after_save
+        let meta_after_save: bool = try {
+            std.sys.Fs.exists(std.path.join(dir.clone(), AUTOSAVE_META_FILE))?
+        } catch {
+            _ => false
+        }
+        assert !meta_after_save
+    }
+}
+
+test "recover_rewrites_stale_working_copy_and_clears_temp_files" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-session-test-recover-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.path.join(t.path(), "session")
+        let session = Session.init(corpus_av(), dir.clone()).value()?
+        let clip = Session.status(session.clone()).value()?.tracks[2].clips[0].clone()
+        Session.apply(session.clone(), split_tx(clip.id.clone(), 100, "right".clone())).value()?
+        let working_path = Session.working_path(session.clone())
+        let expected_working = std.sys.Fs.read_text(working_path.clone())?
+
+        std.sys.Fs.remove(working_path.clone())?
+        std.sys.Fs.write(working_path.clone(), std.bytes.of_str("stale".clone()))?
+        let stale_temp = std.path.join(dir.clone(), "working.kdenlive.tmp-99999")
+        std.sys.Fs.write(stale_temp.clone(), std.bytes.of_str("partial".clone()))?
+        std.sys.Fs.write(
+            std.path.join(dir.clone(), AUTOSAVE_META_FILE),
+            std.bytes.of_str(r#"{"revision":0,"journal_entries":0,"timestamp":1,"name":"old"}"#.clone()),
+        )?
+        std.sys.Fs.write(
+            std.path.join(dir.clone(), AUTOSAVE_FILE),
+            std.bytes.of_str("<old autosave/>".clone()),
+        )?
+
+        let pending = Session.pending_recovery(session.clone()).value()?
+        assert pending.pending
+        assert pending.working_stale
+        assert vec_has_text(pending.stale_temp_files.clone(), "working.kdenlive.tmp-99999".clone())
+        let pending_autosave_rev: u64 = match pending.autosave {
+            Option.Some(m) => m.revision,
+            Option.None => 999,
+        }
+        assert pending_autosave_rev == 0
+
+        let recovered = Session.recover(session.clone()).value()?
+        assert recovered.recovered
+        assert recovered.working_rewritten
+        assert recovered.working_was_stale
+        assert recovered.stale_temp_files.len() == 1
+        assert recovered.stale_temp_files[0] == "working.kdenlive.tmp-99999"
+        assert recovered.revision == 1
+        assert recovered.autosave_revision == Option.Some(0)
+        assert std.text.contains(recovered.detail.clone(), "working.kdenlive".clone())
+        let temp_exists: bool = try {
+            std.sys.Fs.exists(stale_temp.clone())?
+        } catch {
+            _ => false
+        }
+        assert !temp_exists
+        let working_now = std.sys.Fs.read_text(working_path.clone())?
+        assert working_now == expected_working
+        let archived = match recovered.autosave_archived {
+            Option.Some(a) => a.clone(),
+            Option.None => {
+                assert false
+                "".clone()
+            },
+        }
+        assert std.text.contains(archived.clone(), "autosave-rev-0".clone())
+
+        let status = Session.status(Session.open(dir.clone()).value()?).value()?
+        assert status.revision == 1
+        assert status.tracks[2].clips.len() == 2
+        let commit = Session.apply(session.clone(), split_tx("right".clone(), 200, "tail".clone())).value()?
+        assert commit.entry.seq == 2
+    }
+}

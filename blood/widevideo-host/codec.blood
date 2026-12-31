@@ -2,7 +2,7 @@ namespace widevideo.host.codec
 
 // JSON codecs for host journal/session records. Mirrors the serde-derived
 // formats of widevideo-core model types. The operation codec grows as host
-// modules need more variants; SetZone is used by the journal tests now.
+// modules need more variants.
 
 pub fn json_obj(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
     let out = std.json.object()
@@ -42,6 +42,44 @@ pub fn json_items(v: std.json.Value) -> Option<Vec<std.json.Value>> {
     }
 }
 
+pub fn opt_str_to_json(v: Option<str>) -> std.json.Value {
+    match v {
+        .Some(s) => std.json.Value.Str { value: s.clone() },
+        .None => std.json.Value.Null,
+    }
+}
+
+pub fn opt_str_from_json(v: std.json.Value) -> Option<Option<str>> {
+    if v.is_null() {
+        return Option.Some(Option.None)
+    }
+    match v.as_str() {
+        Option.Some(s) => Option.Some(Option.Some(s.clone())),
+        Option.None => Option.None,
+    }
+}
+
+pub fn frame_to_json(f: widevideo.core.Frame) -> std.json.Value {
+    std.json.Value.from_i64(f.get())
+}
+
+pub fn frame_from_json(v: std.json.Value) -> Option<widevideo.core.Frame> {
+    match v.as_i64() {
+        Option.Some(n) => Option.Some(widevideo.core.Frame.new(n)),
+        Option.None => Option.None,
+    }
+}
+
+fn f64_from_json(v: std.json.Value) -> Option<f64> {
+    match v.as_f64() {
+        Option.Some(n) => Option.Some(n),
+        Option.None => match v.as_i64() {
+            Option.Some(i) => Option.Some(i.to_f64()),
+            Option.None => Option.None,
+        },
+    }
+}
+
 fn time_range_to_json(r: widevideo.core.TimeRange) -> std.json.Value {
     let entries: Vec<(str, std.json.Value)> = Vec.new()
     entries.push(("start".clone(), std.json.Value.from_i64(r.start.get())))
@@ -60,16 +98,661 @@ fn time_range_from_json(v: std.json.Value) -> Option<widevideo.core.TimeRange> {
     ))
 }
 
+fn interpolation_to_str(i: widevideo.core.Interpolation) -> str {
+    match i {
+        .Linear => "linear",
+        .Discrete => "discrete",
+        .Smooth => "smooth",
+        .SmoothLoose => "smooth_loose",
+        .SmoothNatural => "smooth_natural",
+        .SmoothTight => "smooth_tight",
+        .SinusoidalIn => "sinusoidal_in",
+        .SinusoidalOut => "sinusoidal_out",
+        .SinusoidalInOut => "sinusoidal_in_out",
+        .QuadraticIn => "quadratic_in",
+        .QuadraticOut => "quadratic_out",
+        .QuadraticInOut => "quadratic_in_out",
+        .CubicIn => "cubic_in",
+        .CubicOut => "cubic_out",
+        .CubicInOut => "cubic_in_out",
+        .QuarticIn => "quartic_in",
+        .QuarticOut => "quartic_out",
+        .QuarticInOut => "quartic_in_out",
+        .QuinticIn => "quintic_in",
+        .QuinticOut => "quintic_out",
+        .QuinticInOut => "quintic_in_out",
+        .ExponentialIn => "exponential_in",
+        .ExponentialOut => "exponential_out",
+        .ExponentialInOut => "exponential_in_out",
+        .CircularIn => "circular_in",
+        .CircularOut => "circular_out",
+        .CircularInOut => "circular_in_out",
+        .BackIn => "back_in",
+        .BackOut => "back_out",
+        .BackInOut => "back_in_out",
+        .ElasticIn => "elastic_in",
+        .ElasticOut => "elastic_out",
+        .ElasticInOut => "elastic_in_out",
+        .BounceIn => "bounce_in",
+        .BounceOut => "bounce_out",
+        .BounceInOut => "bounce_in_out",
+    }
+}
+
+fn interpolation_from_str(s: str) -> Option<widevideo.core.Interpolation> {
+    match s {
+        "linear" => Option.Some(widevideo.core.Interpolation.Linear),
+        "discrete" => Option.Some(widevideo.core.Interpolation.Discrete),
+        "smooth" => Option.Some(widevideo.core.Interpolation.Smooth),
+        "smooth_loose" => Option.Some(widevideo.core.Interpolation.SmoothLoose),
+        "smooth_natural" => Option.Some(widevideo.core.Interpolation.SmoothNatural),
+        "smooth_tight" => Option.Some(widevideo.core.Interpolation.SmoothTight),
+        "sinusoidal_in" => Option.Some(widevideo.core.Interpolation.SinusoidalIn),
+        "sinusoidal_out" => Option.Some(widevideo.core.Interpolation.SinusoidalOut),
+        "sinusoidal_in_out" => Option.Some(widevideo.core.Interpolation.SinusoidalInOut),
+        "quadratic_in" => Option.Some(widevideo.core.Interpolation.QuadraticIn),
+        "quadratic_out" => Option.Some(widevideo.core.Interpolation.QuadraticOut),
+        "quadratic_in_out" => Option.Some(widevideo.core.Interpolation.QuadraticInOut),
+        "cubic_in" => Option.Some(widevideo.core.Interpolation.CubicIn),
+        "cubic_out" => Option.Some(widevideo.core.Interpolation.CubicOut),
+        "cubic_in_out" => Option.Some(widevideo.core.Interpolation.CubicInOut),
+        "quartic_in" => Option.Some(widevideo.core.Interpolation.QuarticIn),
+        "quartic_out" => Option.Some(widevideo.core.Interpolation.QuarticOut),
+        "quartic_in_out" => Option.Some(widevideo.core.Interpolation.QuarticInOut),
+        "quintic_in" => Option.Some(widevideo.core.Interpolation.QuinticIn),
+        "quintic_out" => Option.Some(widevideo.core.Interpolation.QuinticOut),
+        "quintic_in_out" => Option.Some(widevideo.core.Interpolation.QuinticInOut),
+        "exponential_in" => Option.Some(widevideo.core.Interpolation.ExponentialIn),
+        "exponential_out" => Option.Some(widevideo.core.Interpolation.ExponentialOut),
+        "exponential_in_out" => Option.Some(widevideo.core.Interpolation.ExponentialInOut),
+        "circular_in" => Option.Some(widevideo.core.Interpolation.CircularIn),
+        "circular_out" => Option.Some(widevideo.core.Interpolation.CircularOut),
+        "circular_in_out" => Option.Some(widevideo.core.Interpolation.CircularInOut),
+        "back_in" => Option.Some(widevideo.core.Interpolation.BackIn),
+        "back_out" => Option.Some(widevideo.core.Interpolation.BackOut),
+        "back_in_out" => Option.Some(widevideo.core.Interpolation.BackInOut),
+        "elastic_in" => Option.Some(widevideo.core.Interpolation.ElasticIn),
+        "elastic_out" => Option.Some(widevideo.core.Interpolation.ElasticOut),
+        "elastic_in_out" => Option.Some(widevideo.core.Interpolation.ElasticInOut),
+        "bounce_in" => Option.Some(widevideo.core.Interpolation.BounceIn),
+        "bounce_out" => Option.Some(widevideo.core.Interpolation.BounceOut),
+        "bounce_in_out" => Option.Some(widevideo.core.Interpolation.BounceInOut),
+        _ => Option.None,
+    }
+}
+
+fn param_value_to_json(p: widevideo.core.ParamValue) -> std.json.Value {
+    match p {
+        .Text(s) => std.json.Value.Str { value: s.clone() },
+        .Number(n) => std.json.Value.from_f64(n),
+        .Bool(b) => std.json.Value.Bool { value: b },
+    }
+}
+
+fn param_value_from_json(v: std.json.Value) -> Option<widevideo.core.ParamValue> {
+    match v {
+        .Str { value } => Option.Some(widevideo.core.ParamValue.Text(value.clone())),
+        .Bool { value } => Option.Some(widevideo.core.ParamValue.Bool(value)),
+        .Number { .. } => {
+            let n = f64_from_json(v.clone())?
+            Option.Some(widevideo.core.ParamValue.Number(n))
+        },
+        _ => Option.None,
+    }
+}
+
+fn params_to_json(params: Map<str, widevideo.core.ParamValue>) -> std.json.Value {
+    let raw = params.entries()
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    for i in 0..raw.len() {
+        entries.push((raw[i].0.clone(), param_value_to_json(raw[i].1.clone())))
+    }
+    json_obj(sort_string_entries(entries))
+}
+
+fn params_from_json(v: std.json.Value) -> Option<Map<str, widevideo.core.ParamValue>> {
+    let out: Map<str, widevideo.core.ParamValue> = Map.new()
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                out.put(keys[i].clone(), param_value_from_json(values[i].clone())?)
+            }
+            Option.Some(out)
+        },
+        .Null => Option.Some(out),
+        _ => Option.None,
+    }
+}
+
+fn keyframe_to_json(k: widevideo.core.Keyframe) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("frame".clone(), frame_to_json(k.frame)))
+    entries.push(("value".clone(), std.json.Value.from_f64(k.value)))
+    entries.push(("interpolation".clone(), std.json.Value.Str { value: interpolation_to_str(k.interpolation).clone() }))
+    json_obj(entries)
+}
+
+fn keyframe_from_json(v: std.json.Value) -> Option<widevideo.core.Keyframe> {
+    let frame = frame_from_json(json_get(v.clone(), "frame")?)?
+    let value = f64_from_json(json_get(v.clone(), "value")?)?
+    let interpolation = match json_get(v.clone(), "interpolation") {
+        .Some(iv) => interpolation_from_str(iv.as_str()?)?,
+        .None => widevideo.core.Interpolation.Linear,
+    }
+    Option.Some(widevideo.core.Keyframe {
+        frame: frame,
+        value: value,
+        interpolation: interpolation,
+    })
+}
+
+fn effect_to_json(e: widevideo.core.Effect) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("id".clone(), std.json.Value.Str { value: e.id.clone() }))
+    entries.push(("service".clone(), std.json.Value.Str { value: e.service.clone() }))
+    entries.push(("params".clone(), params_to_json(e.params.clone())))
+    match e.keyframe_param {
+        .Some(kp) => entries.push(("keyframe_param".clone(), std.json.Value.Str { value: kp.clone() })),
+        .None => (),
+    }
+    let kfs: Vec<std.json.Value> = Vec.new()
+    for i in 0..e.keyframes.len() {
+        kfs.push(keyframe_to_json(e.keyframes[i]))
+    }
+    entries.push(("keyframes".clone(), json_list(kfs)))
+    entries.push(("disabled".clone(), std.json.Value.Bool { value: e.disabled }))
+    match e.in_range {
+        .Some(r) => entries.push(("in_range".clone(), time_range_to_json(r))),
+        .None => entries.push(("in_range".clone(), std.json.Value.Null)),
+    }
+    json_obj(entries)
+}
+
+fn effect_from_json(v: std.json.Value) -> Option<widevideo.core.Effect> {
+    let id = json_get(v.clone(), "id")?.as_str()?
+    let service = json_get(v.clone(), "service")?.as_str()?
+    let params = match json_get(v.clone(), "params") {
+        .Some(pv) => params_from_json(pv)?,
+        .None => Map.new(),
+    }
+    let keyframe_param: Option<str> = match json_get(v.clone(), "keyframe_param") {
+        .Some(kv) => opt_str_from_json(kv)?,
+        .None => Option.None,
+    }
+    let keyframes: Vec<widevideo.core.Keyframe> = Vec.new()
+    match json_get(v.clone(), "keyframes") {
+        .Some(kv) => {
+            let items = json_items(kv)?
+            for i in 0..items.len() {
+                keyframes.push(keyframe_from_json(items[i].clone())?)
+            }
+        },
+        .None => (),
+    }
+    let disabled = match json_get(v.clone(), "disabled") {
+        .Some(dv) => match dv.as_bool() {
+            Option.Some(b) => b,
+            Option.None => return Option.None,
+        },
+        .None => false,
+    }
+    let in_range: Option<widevideo.core.TimeRange> = match json_get(v.clone(), "in_range") {
+        .Some(rv) => {
+            if rv.is_null() {
+                Option.None
+            } else {
+                Option.Some(time_range_from_json(rv)?)
+            }
+        },
+        .None => Option.None,
+    }
+    Option.Some(widevideo.core.Effect {
+        id: id.clone(),
+        service: service.clone(),
+        params: params.clone(),
+        keyframe_param: keyframe_param,
+        keyframes: keyframes.clone(),
+        disabled: disabled,
+        in_range: in_range,
+    })
+}
+
+fn effects_to_json(effects: [widevideo.core.Effect]) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    for i in 0..effects.len() {
+        items.push(effect_to_json(effects[i].clone()))
+    }
+    json_list(items)
+}
+
+fn effects_from_json(v: std.json.Value) -> Option<Vec<widevideo.core.Effect>> {
+    let out: Vec<widevideo.core.Effect> = Vec.new()
+    match v {
+        .Null => Option.Some(out),
+        .List { .. } => {
+            let items = json_items(v)?
+            for i in 0..items.len() {
+                out.push(effect_from_json(items[i].clone())?)
+            }
+            Option.Some(out)
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn clip_to_json(c: widevideo.core.Clip) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("id".clone(), std.json.Value.Str { value: c.id.clone() }))
+    entries.push(("source_id".clone(), opt_str_to_json(c.source_id)))
+    entries.push(("resource".clone(), opt_str_to_json(c.resource)))
+    entries.push(("start".clone(), frame_to_json(c.start)))
+    entries.push(("duration".clone(), frame_to_json(c.duration)))
+    entries.push(("source_in".clone(), frame_to_json(c.source_in)))
+    entries.push(("speed".clone(), std.json.Value.from_f64(c.speed)))
+    entries.push(("effects".clone(), effects_to_json(c.effects)))
+    entries.push(("label".clone(), opt_str_to_json(c.label)))
+    entries.push(("color".clone(), opt_str_to_json(c.color)))
+    json_obj(entries)
+}
+
+pub fn clip_from_json(v: std.json.Value) -> Option<widevideo.core.Clip> {
+    let id = json_get(v.clone(), "id")?.as_str()?
+    let source_id: Option<str> = match json_get(v.clone(), "source_id") {
+        .Some(sv) => opt_str_from_json(sv)?,
+        .None => Option.None,
+    }
+    let resource: Option<str> = match json_get(v.clone(), "resource") {
+        .Some(rv) => opt_str_from_json(rv)?,
+        .None => Option.None,
+    }
+    let start = frame_from_json(json_get(v.clone(), "start")?)?
+    let duration = frame_from_json(json_get(v.clone(), "duration")?)?
+    let source_in = match json_get(v.clone(), "source_in") {
+        .Some(v0) => frame_from_json(v0)?,
+        .None => widevideo.core.FRAME_ZERO,
+    }
+    let speed = match json_get(v.clone(), "speed") {
+        .Some(v0) => f64_from_json(v0)?,
+        .None => 1.0,
+    }
+    let effects = match json_get(v.clone(), "effects") {
+        .Some(v0) => effects_from_json(v0)?,
+        .None => Vec.new(),
+    }
+    let label: Option<str> = match json_get(v.clone(), "label") {
+        .Some(v0) => opt_str_from_json(v0)?,
+        .None => Option.None,
+    }
+    let color: Option<str> = match json_get(v.clone(), "color") {
+        .Some(v0) => opt_str_from_json(v0)?,
+        .None => Option.None,
+    }
+    Option.Some(widevideo.core.Clip {
+        id: id.clone(),
+        start: start,
+        duration: duration,
+        source_id: source_id,
+        resource: resource,
+        source_in: source_in,
+        speed: speed,
+        effects: effects.clone(),
+        label: label,
+        color: color,
+    })
+}
+
+fn track_kind_to_str(k: widevideo.core.TrackKind) -> str {
+    match k {
+        .Video => "video",
+        .Audio => "audio",
+    }
+}
+
+fn track_kind_from_str(s: str) -> Option<widevideo.core.TrackKind> {
+    match s {
+        "video" => Option.Some(widevideo.core.TrackKind.Video),
+        "audio" => Option.Some(widevideo.core.TrackKind.Audio),
+        _ => Option.None,
+    }
+}
+
+pub fn track_to_json(t: widevideo.core.Track) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("id".clone(), std.json.Value.Str { value: t.id.clone() }))
+    entries.push(("kind".clone(), std.json.Value.Str { value: track_kind_to_str(t.kind).clone() }))
+    entries.push(("name".clone(), std.json.Value.Str { value: t.name.clone() }))
+    entries.push(("muted".clone(), std.json.Value.Bool { value: t.muted }))
+    entries.push(("hidden".clone(), std.json.Value.Bool { value: t.hidden }))
+    entries.push(("locked".clone(), std.json.Value.Bool { value: t.locked }))
+    entries.push(("height".clone(), std.json.Value.from_u64(t.height.to_u64())))
+    let clips: Vec<std.json.Value> = Vec.new()
+    for i in 0..t.clips.len() {
+        clips.push(clip_to_json(t.clips[i].clone()))
+    }
+    entries.push(("clips".clone(), json_list(clips)))
+    entries.push(("effects".clone(), effects_to_json(t.effects)))
+    json_obj(entries)
+}
+
+pub fn track_from_json(v: std.json.Value) -> Option<widevideo.core.Track> {
+    let id = json_get(v.clone(), "id")?.as_str()?
+    let kind = track_kind_from_str(json_get(v.clone(), "kind")?.as_str()?)?
+    let name = json_get(v.clone(), "name")?.as_str()?
+    let muted = match json_get(v.clone(), "muted") {
+        .Some(bv) => bv.as_bool()?,
+        .None => false,
+    }
+    let hidden = match json_get(v.clone(), "hidden") {
+        .Some(bv) => bv.as_bool()?,
+        .None => false,
+    }
+    let locked = match json_get(v.clone(), "locked") {
+        .Some(bv) => bv.as_bool()?,
+        .None => false,
+    }
+    let height = match json_get(v.clone(), "height") {
+        .Some(hv) => hv.as_u64()?.to_u32(),
+        .None => 67,
+    }
+    let clips: Vec<widevideo.core.Clip> = Vec.new()
+    match json_get(v.clone(), "clips") {
+        .Some(cv) => {
+            let items = json_items(cv)?
+            for i in 0..items.len() {
+                clips.push(clip_from_json(items[i].clone())?)
+            }
+        },
+        .None => (),
+    }
+    let effects = match json_get(v.clone(), "effects") {
+        .Some(ev) => effects_from_json(ev)?,
+        .None => Vec.new(),
+    }
+    Option.Some(widevideo.core.Track {
+        id: id.clone(),
+        kind: kind,
+        name: name.clone(),
+        muted: muted,
+        hidden: hidden,
+        locked: locked,
+        height: height,
+        clips: clips.clone(),
+        effects: effects.clone(),
+    })
+}
+
+fn req_str(v: std.json.Value, key: str) -> Option<str> {
+    Option.Some(json_get(v, key)?.as_str()?.clone())
+}
+
+fn req_frame(v: std.json.Value, key: str) -> Option<widevideo.core.Frame> {
+    frame_from_json(json_get(v, key)?)
+}
+
+fn opt_opt_str_field(v: std.json.Value, key: str) -> Option<Option<str>> {
+    match json_get(v, key) {
+        .Some(fv) => opt_str_from_json(fv),
+        .None => Option.Some(Option.None),
+    }
+}
+
+fn req_track(v: std.json.Value, key: str) -> Option<widevideo.core.Track> {
+    track_from_json(json_get(v, key)?)
+}
+
+fn req_clip(v: std.json.Value, key: str) -> Option<widevideo.core.Clip> {
+    clip_from_json(json_get(v, key)?)
+}
+
 /// Serialise one Operation in serde's internally tagged form.
 pub fn operation_to_json(op: widevideo.core.Operation) -> Option<std.json.Value> {
     match op {
         .SetZone(zone) => {
             let entries: Vec<(str, std.json.Value)> = Vec.new()
-            entries.push(("op".clone(), std.json.Value.Str { value: "set_zone" }))
+            entries.push(("op".clone(), std.json.Value.Str { value: "set_zone".clone() }))
             match zone {
                 .Some(r) => entries.push(("zone".clone(), time_range_to_json(r))),
                 .None => entries.push(("zone".clone(), std.json.Value.Null)),
             }
+            Option.Some(json_obj(entries))
+        },
+        .AddTrack(track) => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "add_track".clone() }))
+            entries.push(("track".clone(), track_to_json(track)))
+            Option.Some(json_obj(entries))
+        },
+        .RemoveTrack(track_id) => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "remove_track".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            Option.Some(json_obj(entries))
+        },
+        .RestoreTrack { index: index, track: track } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "restore_track".clone() }))
+            entries.push(("index".clone(), std.json.Value.from_u64(index)))
+            entries.push(("track".clone(), track_to_json(track)))
+            Option.Some(json_obj(entries))
+        },
+        .AddClip { track_id: track_id, clip: clip } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "add_clip".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            entries.push(("clip".clone(), clip_to_json(clip)))
+            Option.Some(json_obj(entries))
+        },
+        .RemoveClip { track_id: track_id, clip_id: clip_id } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "remove_clip".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            entries.push(("clip_id".clone(), std.json.Value.Str { value: clip_id.clone() }))
+            Option.Some(json_obj(entries))
+        },
+        .LiftClip { track_id: track_id, clip_id: clip_id } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "lift_clip".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            entries.push(("clip_id".clone(), std.json.Value.Str { value: clip_id.clone() }))
+            Option.Some(json_obj(entries))
+        },
+        .ExtractClip { track_id: track_id, clip_id: clip_id } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "extract_clip".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            entries.push(("clip_id".clone(), std.json.Value.Str { value: clip_id.clone() }))
+            Option.Some(json_obj(entries))
+        },
+        .ReplaceClip { track_id: track_id, clip: clip } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "replace_clip".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            entries.push(("clip".clone(), clip_to_json(clip)))
+            Option.Some(json_obj(entries))
+        },
+        .MoveClip { from_track: from_track, clip_id: clip_id, to_track: to_track, start: start } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "move_clip".clone() }))
+            entries.push(("from_track".clone(), std.json.Value.Str { value: from_track.clone() }))
+            entries.push(("clip_id".clone(), std.json.Value.Str { value: clip_id.clone() }))
+            entries.push(("to_track".clone(), std.json.Value.Str { value: to_track.clone() }))
+            entries.push(("start".clone(), frame_to_json(start)))
+            Option.Some(json_obj(entries))
+        },
+        .MoveClips(moves) => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "move_clips".clone() }))
+            let items: Vec<std.json.Value> = Vec.new()
+            for i in 0..moves.len() {
+                let m = moves[i].clone()
+                let me: Vec<(str, std.json.Value)> = Vec.new()
+                me.push(("from_track".clone(), std.json.Value.Str { value: m.from_track.clone() }))
+                me.push(("clip_id".clone(), std.json.Value.Str { value: m.clip_id.clone() }))
+                me.push(("to_track".clone(), std.json.Value.Str { value: m.to_track.clone() }))
+                me.push(("start".clone(), frame_to_json(m.start)))
+                items.push(json_obj(me))
+            }
+            entries.push(("moves".clone(), json_list(items)))
+            Option.Some(json_obj(entries))
+        },
+        .TrimClip { track_id: track_id, clip_id: clip_id, start: start, duration: duration, source_in: source_in } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "trim_clip".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            entries.push(("clip_id".clone(), std.json.Value.Str { value: clip_id.clone() }))
+            entries.push(("start".clone(), frame_to_json(start)))
+            entries.push(("duration".clone(), frame_to_json(duration)))
+            entries.push(("source_in".clone(), frame_to_json(source_in)))
+            Option.Some(json_obj(entries))
+        },
+        .RippleTrimClip { track_id: track_id, clip_id: clip_id, start: start, duration: duration, source_in: source_in } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "ripple_trim_clip".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            entries.push(("clip_id".clone(), std.json.Value.Str { value: clip_id.clone() }))
+            entries.push(("start".clone(), frame_to_json(start)))
+            entries.push(("duration".clone(), frame_to_json(duration)))
+            entries.push(("source_in".clone(), frame_to_json(source_in)))
+            Option.Some(json_obj(entries))
+        },
+        .InsertClip { track_id: track_id, clip: clip } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "insert_clip".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            entries.push(("clip".clone(), clip_to_json(clip)))
+            Option.Some(json_obj(entries))
+        },
+        .OverwriteClip { track_id: track_id, clip: clip } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "overwrite_clip".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            entries.push(("clip".clone(), clip_to_json(clip)))
+            Option.Some(json_obj(entries))
+        },
+        .DuplicateClip { track_id: track_id, clip_id: clip_id, new_clip_id: new_clip_id, to_track: to_track, start: start } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "duplicate_clip".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            entries.push(("clip_id".clone(), std.json.Value.Str { value: clip_id.clone() }))
+            entries.push(("new_clip_id".clone(), std.json.Value.Str { value: new_clip_id.clone() }))
+            entries.push(("to_track".clone(), opt_str_to_json(to_track)))
+            match start {
+                .Some(f) => entries.push(("start".clone(), frame_to_json(f))),
+                .None => entries.push(("start".clone(), std.json.Value.Null)),
+            }
+            Option.Some(json_obj(entries))
+        },
+        .SplitClip { track_id: track_id, clip_id: clip_id, at: at, new_clip_id: new_clip_id } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "split_clip".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            entries.push(("clip_id".clone(), std.json.Value.Str { value: clip_id.clone() }))
+            entries.push(("at".clone(), frame_to_json(at)))
+            entries.push(("new_clip_id".clone(), std.json.Value.Str { value: new_clip_id.clone() }))
+            Option.Some(json_obj(entries))
+        },
+        .ReorderTrack { track_id: track_id, to_index: to_index } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "reorder_track".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            entries.push(("to_index".clone(), std.json.Value.from_u64(to_index)))
+            Option.Some(json_obj(entries))
+        },
+        .SetTrackState { track_id: track_id, muted: muted, hidden: hidden, locked: locked } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "set_track_state".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            match muted {
+                .Some(b) => entries.push(("muted".clone(), std.json.Value.Bool { value: b })),
+                .None => entries.push(("muted".clone(), std.json.Value.Null)),
+            }
+            match hidden {
+                .Some(b) => entries.push(("hidden".clone(), std.json.Value.Bool { value: b })),
+                .None => entries.push(("hidden".clone(), std.json.Value.Null)),
+            }
+            match locked {
+                .Some(b) => entries.push(("locked".clone(), std.json.Value.Bool { value: b })),
+                .None => entries.push(("locked".clone(), std.json.Value.Null)),
+            }
+            Option.Some(json_obj(entries))
+        },
+        .JlCut { track_id: track_id, outgoing_clip_id: outgoing_clip_id, incoming_clip_id: incoming_clip_id, frames: frames } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "jl_cut".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            entries.push(("outgoing_clip_id".clone(), std.json.Value.Str { value: outgoing_clip_id.clone() }))
+            entries.push(("incoming_clip_id".clone(), std.json.Value.Str { value: incoming_clip_id.clone() }))
+            entries.push(("frames".clone(), std.json.Value.from_i64(frames)))
+            Option.Some(json_obj(entries))
+        },
+        .SetClipSpeed { track_id: track_id, clip_id: clip_id, speed: speed } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "set_clip_speed".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            entries.push(("clip_id".clone(), std.json.Value.Str { value: clip_id.clone() }))
+            entries.push(("speed".clone(), std.json.Value.from_f64(speed)))
+            Option.Some(json_obj(entries))
+        },
+        .SetClipSpeedRamp { track_id: track_id, clip_id: clip_id, points: points } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "set_clip_speed_ramp".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            entries.push(("clip_id".clone(), std.json.Value.Str { value: clip_id.clone() }))
+            let items: Vec<std.json.Value> = Vec.new()
+            for i in 0..points.len() {
+                let p = points[i]
+                let pe: Vec<(str, std.json.Value)> = Vec.new()
+                pe.push(("at".clone(), std.json.Value.from_f64(p.at)))
+                pe.push(("speed".clone(), std.json.Value.from_f64(p.speed)))
+                items.push(json_obj(pe))
+            }
+            entries.push(("points".clone(), json_list(items)))
+            Option.Some(json_obj(entries))
+        },
+        .SetTrackMix { track_id: track_id, gain_db: gain_db, pan: pan } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "set_track_mix".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            match gain_db {
+                .Some(v) => entries.push(("gain_db".clone(), std.json.Value.from_f64(v))),
+                .None => entries.push(("gain_db".clone(), std.json.Value.Null)),
+            }
+            match pan {
+                .Some(v) => entries.push(("pan".clone(), std.json.Value.from_f64(v))),
+                .None => entries.push(("pan".clone(), std.json.Value.Null)),
+            }
+            Option.Some(json_obj(entries))
+        },
+        .AddEffect { track_id: track_id, clip_id: clip_id, effect: effect } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "add_effect".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            entries.push(("clip_id".clone(), opt_str_to_json(clip_id)))
+            entries.push(("effect".clone(), effect_to_json(effect)))
+            Option.Some(json_obj(entries))
+        },
+        .UpdateEffect { track_id: track_id, clip_id: clip_id, effect: effect } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "update_effect".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            entries.push(("clip_id".clone(), opt_str_to_json(clip_id)))
+            entries.push(("effect".clone(), effect_to_json(effect)))
+            Option.Some(json_obj(entries))
+        },
+        .RemoveEffect { track_id: track_id, clip_id: clip_id, effect_id: effect_id } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "remove_effect".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            entries.push(("clip_id".clone(), opt_str_to_json(clip_id)))
+            entries.push(("effect_id".clone(), std.json.Value.Str { value: effect_id.clone() }))
+            Option.Some(json_obj(entries))
+        },
+        .SetClipLut { track_id: track_id, clip_id: clip_id, path: path } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("op".clone(), std.json.Value.Str { value: "set_clip_lut".clone() }))
+            entries.push(("track_id".clone(), std.json.Value.Str { value: track_id.clone() }))
+            entries.push(("clip_id".clone(), std.json.Value.Str { value: clip_id.clone() }))
+            entries.push(("path".clone(), std.json.Value.Str { value: path.clone() }))
             Option.Some(json_obj(entries))
         },
         _ => Option.None,
@@ -77,23 +760,271 @@ pub fn operation_to_json(op: widevideo.core.Operation) -> Option<std.json.Value>
 }
 
 pub fn operation_from_json(v: std.json.Value) -> Option<widevideo.core.Operation> {
-    let tag_v = json_get(v.clone(), "op")?
-    let tag = tag_v.as_str()?
+    let tag = req_str(v.clone(), "op")?
     if tag == "set_zone" {
         let zone: Option<widevideo.core.TimeRange> = match json_get(v.clone(), "zone") {
             .Some(z) => {
                 if z.is_null() {
                     Option.None
                 } else {
-                    match time_range_from_json(z) {
-                        .Some(r) => Option.Some(r),
-                        .None => return Option.None,
-                    }
+                    Option.Some(time_range_from_json(z)?)
                 }
             },
             .None => Option.None,
         }
         return Option.Some(widevideo.core.Operation.SetZone(zone))
+    }
+    if tag == "add_track" {
+        return Option.Some(widevideo.core.Operation.AddTrack(req_track(v.clone(), "track")?))
+    }
+    if tag == "remove_track" {
+        return Option.Some(widevideo.core.Operation.RemoveTrack(req_str(v.clone(), "track_id")?))
+    }
+    if tag == "restore_track" {
+        let index = json_get(v.clone(), "index")?.as_u64()?
+        let track = req_track(v.clone(), "track")?
+        return Option.Some(widevideo.core.Operation.RestoreTrack { index: index, track: track })
+    }
+    if tag == "add_clip" {
+        let track_id = req_str(v.clone(), "track_id")?
+        let clip = req_clip(v.clone(), "clip")?
+        return Option.Some(widevideo.core.Operation.AddClip { track_id: track_id.clone(), clip: clip })
+    }
+    if tag == "remove_clip" {
+        let track_id = req_str(v.clone(), "track_id")?
+        let clip_id = req_str(v.clone(), "clip_id")?
+        return Option.Some(widevideo.core.Operation.RemoveClip { track_id: track_id.clone(), clip_id: clip_id.clone() })
+    }
+    if tag == "lift_clip" {
+        let track_id = req_str(v.clone(), "track_id")?
+        let clip_id = req_str(v.clone(), "clip_id")?
+        return Option.Some(widevideo.core.Operation.LiftClip { track_id: track_id.clone(), clip_id: clip_id.clone() })
+    }
+    if tag == "extract_clip" {
+        let track_id = req_str(v.clone(), "track_id")?
+        let clip_id = req_str(v.clone(), "clip_id")?
+        return Option.Some(widevideo.core.Operation.ExtractClip { track_id: track_id.clone(), clip_id: clip_id.clone() })
+    }
+    if tag == "replace_clip" {
+        let track_id = req_str(v.clone(), "track_id")?
+        let clip = req_clip(v.clone(), "clip")?
+        return Option.Some(widevideo.core.Operation.ReplaceClip { track_id: track_id.clone(), clip: clip })
+    }
+    if tag == "move_clip" {
+        let from_track = req_str(v.clone(), "from_track")?
+        let clip_id = req_str(v.clone(), "clip_id")?
+        let to_track = req_str(v.clone(), "to_track")?
+        let start = req_frame(v.clone(), "start")?
+        return Option.Some(widevideo.core.Operation.MoveClip {
+            from_track: from_track.clone(),
+            clip_id: clip_id.clone(),
+            to_track: to_track.clone(),
+            start: start,
+        })
+    }
+    if tag == "move_clips" {
+        let items = json_items(json_get(v.clone(), "moves")?)?
+        let moves: Vec<widevideo.core.ClipMove> = Vec.new()
+        for i in 0..items.len() {
+            let mv = items[i].clone()
+            moves.push(widevideo.core.ClipMove {
+                from_track: req_str(mv.clone(), "from_track")?,
+                clip_id: req_str(mv.clone(), "clip_id")?,
+                to_track: req_str(mv.clone(), "to_track")?,
+                start: req_frame(mv.clone(), "start")?,
+            })
+        }
+        return Option.Some(widevideo.core.Operation.MoveClips(moves))
+    }
+    if tag == "trim_clip" || tag == "ripple_trim_clip" {
+        let track_id = req_str(v.clone(), "track_id")?
+        let clip_id = req_str(v.clone(), "clip_id")?
+        let start = req_frame(v.clone(), "start")?
+        let duration = req_frame(v.clone(), "duration")?
+        let source_in = req_frame(v.clone(), "source_in")?
+        if tag == "trim_clip" {
+            return Option.Some(widevideo.core.Operation.TrimClip {
+                track_id: track_id.clone(),
+                clip_id: clip_id.clone(),
+                start: start,
+                duration: duration,
+                source_in: source_in,
+            })
+        }
+        return Option.Some(widevideo.core.Operation.RippleTrimClip {
+            track_id: track_id.clone(),
+            clip_id: clip_id.clone(),
+            start: start,
+            duration: duration,
+            source_in: source_in,
+        })
+    }
+    if tag == "insert_clip" {
+        let track_id = req_str(v.clone(), "track_id")?
+        let clip = req_clip(v.clone(), "clip")?
+        return Option.Some(widevideo.core.Operation.InsertClip { track_id: track_id.clone(), clip: clip })
+    }
+    if tag == "overwrite_clip" {
+        let track_id = req_str(v.clone(), "track_id")?
+        let clip = req_clip(v.clone(), "clip")?
+        return Option.Some(widevideo.core.Operation.OverwriteClip { track_id: track_id.clone(), clip: clip })
+    }
+    if tag == "duplicate_clip" {
+        let track_id = req_str(v.clone(), "track_id")?
+        let clip_id = req_str(v.clone(), "clip_id")?
+        let new_clip_id = req_str(v.clone(), "new_clip_id")?
+        let to_track = opt_opt_str_field(v.clone(), "to_track")?
+        let start: Option<widevideo.core.Frame> = match json_get(v.clone(), "start") {
+            .Some(sv) => {
+                if sv.is_null() {
+                    Option.None
+                } else {
+                    Option.Some(frame_from_json(sv)?)
+                }
+            },
+            .None => Option.None,
+        }
+        return Option.Some(widevideo.core.Operation.DuplicateClip {
+            track_id: track_id.clone(),
+            clip_id: clip_id.clone(),
+            new_clip_id: new_clip_id.clone(),
+            to_track: to_track,
+            start: start,
+        })
+    }
+    if tag == "split_clip" {
+        let track_id = req_str(v.clone(), "track_id")?
+        let clip_id = req_str(v.clone(), "clip_id")?
+        let at = req_frame(v.clone(), "at")?
+        let new_clip_id = req_str(v.clone(), "new_clip_id")?
+        return Option.Some(widevideo.core.Operation.SplitClip {
+            track_id: track_id.clone(),
+            clip_id: clip_id.clone(),
+            at: at,
+            new_clip_id: new_clip_id.clone(),
+        })
+    }
+    if tag == "reorder_track" {
+        let track_id = req_str(v.clone(), "track_id")?
+        let to_index = json_get(v.clone(), "to_index")?.as_u64()?
+        return Option.Some(widevideo.core.Operation.ReorderTrack { track_id: track_id.clone(), to_index: to_index })
+    }
+    if tag == "set_track_state" {
+        let track_id = req_str(v.clone(), "track_id")?
+        let muted: Option<bool> = match json_get(v.clone(), "muted") {
+            .Some(bv) => if bv.is_null() { Option.None } else { Option.Some(bv.as_bool()?) },
+            .None => Option.None,
+        }
+        let hidden: Option<bool> = match json_get(v.clone(), "hidden") {
+            .Some(bv) => if bv.is_null() { Option.None } else { Option.Some(bv.as_bool()?) },
+            .None => Option.None,
+        }
+        let locked: Option<bool> = match json_get(v.clone(), "locked") {
+            .Some(bv) => if bv.is_null() { Option.None } else { Option.Some(bv.as_bool()?) },
+            .None => Option.None,
+        }
+        return Option.Some(widevideo.core.Operation.SetTrackState {
+            track_id: track_id.clone(),
+            muted: muted,
+            hidden: hidden,
+            locked: locked,
+        })
+    }
+    if tag == "jl_cut" {
+        let track_id = req_str(v.clone(), "track_id")?
+        let outgoing_clip_id = req_str(v.clone(), "outgoing_clip_id")?
+        let incoming_clip_id = req_str(v.clone(), "incoming_clip_id")?
+        let frames = json_get(v.clone(), "frames")?.as_i64()?
+        return Option.Some(widevideo.core.Operation.JlCut {
+            track_id: track_id.clone(),
+            outgoing_clip_id: outgoing_clip_id.clone(),
+            incoming_clip_id: incoming_clip_id.clone(),
+            frames: frames,
+        })
+    }
+    if tag == "set_clip_speed" {
+        let track_id = req_str(v.clone(), "track_id")?
+        let clip_id = req_str(v.clone(), "clip_id")?
+        let speed = f64_from_json(json_get(v.clone(), "speed")?)?
+        return Option.Some(widevideo.core.Operation.SetClipSpeed {
+            track_id: track_id.clone(),
+            clip_id: clip_id.clone(),
+            speed: speed,
+        })
+    }
+    if tag == "set_clip_speed_ramp" {
+        let track_id = req_str(v.clone(), "track_id")?
+        let clip_id = req_str(v.clone(), "clip_id")?
+        let items = json_items(json_get(v.clone(), "points")?)?
+        let points: Vec<widevideo.core.SpeedRampPoint> = Vec.new()
+        for i in 0..items.len() {
+            let p = items[i].clone()
+            points.push(widevideo.core.SpeedRampPoint {
+                at: f64_from_json(json_get(p.clone(), "at")?)?,
+                speed: f64_from_json(json_get(p.clone(), "speed")?)?,
+            })
+        }
+        return Option.Some(widevideo.core.Operation.SetClipSpeedRamp {
+            track_id: track_id.clone(),
+            clip_id: clip_id.clone(),
+            points: points.clone(),
+        })
+    }
+    if tag == "set_track_mix" {
+        let track_id = req_str(v.clone(), "track_id")?
+        let gain_db: Option<f64> = match json_get(v.clone(), "gain_db") {
+            .Some(gv) => if gv.is_null() { Option.None } else { Option.Some(f64_from_json(gv)?) },
+            .None => Option.None,
+        }
+        let pan: Option<f64> = match json_get(v.clone(), "pan") {
+            .Some(pv) => if pv.is_null() { Option.None } else { Option.Some(f64_from_json(pv)?) },
+            .None => Option.None,
+        }
+        return Option.Some(widevideo.core.Operation.SetTrackMix {
+            track_id: track_id.clone(),
+            gain_db: gain_db,
+            pan: pan,
+        })
+    }
+    if tag == "add_effect" {
+        let track_id = req_str(v.clone(), "track_id")?
+        let clip_id = opt_opt_str_field(v.clone(), "clip_id")?
+        let effect = effect_from_json(json_get(v.clone(), "effect")?)?
+        return Option.Some(widevideo.core.Operation.AddEffect {
+            track_id: track_id.clone(),
+            clip_id: clip_id,
+            effect: effect,
+        })
+    }
+    if tag == "update_effect" {
+        let track_id = req_str(v.clone(), "track_id")?
+        let clip_id = opt_opt_str_field(v.clone(), "clip_id")?
+        let effect = effect_from_json(json_get(v.clone(), "effect")?)?
+        return Option.Some(widevideo.core.Operation.UpdateEffect {
+            track_id: track_id.clone(),
+            clip_id: clip_id,
+            effect: effect,
+        })
+    }
+    if tag == "remove_effect" {
+        let track_id = req_str(v.clone(), "track_id")?
+        let clip_id = opt_opt_str_field(v.clone(), "clip_id")?
+        let effect_id = req_str(v.clone(), "effect_id")?
+        return Option.Some(widevideo.core.Operation.RemoveEffect {
+            track_id: track_id.clone(),
+            clip_id: clip_id,
+            effect_id: effect_id.clone(),
+        })
+    }
+    if tag == "set_clip_lut" {
+        let track_id = req_str(v.clone(), "track_id")?
+        let clip_id = req_str(v.clone(), "clip_id")?
+        let path = req_str(v.clone(), "path")?
+        return Option.Some(widevideo.core.Operation.SetClipLut {
+            track_id: track_id.clone(),
+            clip_id: clip_id.clone(),
+            path: path.clone(),
+        })
     }
     Option.None
 }

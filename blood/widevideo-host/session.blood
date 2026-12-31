@@ -1,0 +1,1894 @@
+﻿namespace widevideo.host.session
+
+// Edit sessions: a base project snapshot plus an append-only journal.
+// Mirrors crates/widevideo-host/src/session.rs.
+
+pub const SESSION_FORMAT: str = "widevideo-session/1"
+pub const META_FILE: str = "session.json"
+pub const BASE_FILE: str = "base.kdenlive"
+pub const JOURNAL_FILE: str = "journal.jsonl"
+pub const WORKING_FILE: str = "working.kdenlive"
+pub const BACKUP_DIR: str = "backups"
+pub const MAX_SAVE_BACKUPS: u64 = 5
+pub const AUTOSAVE_FILE: str = "autosave.kdenlive"
+pub const AUTOSAVE_META_FILE: str = "autosave.json"
+pub const SNAPSHOT_DIR: str = "snapshots"
+pub const DEFAULT_AUTOSAVE_SECONDS: u64 = 30
+
+struct SessionMeta {
+    format: str
+    created_at: u64
+    base_project: str
+    source_dir: Option<str> = .None
+}
+
+pub struct Session {
+    dir: str
+}
+
+pub struct SessionState {
+    engine: widevideo.core.Engine
+    base_doc: widevideo.project.XmlDocument
+    entries: Vec<widevideo.host.journal.JournalEntry>
+}
+
+pub struct SessionStatus {
+    session: str
+    project: str
+    project_id: str
+    name: str
+    revision: u64
+    undo_depth: u64
+    redo_depth: u64
+    undo_label: Option<str> = .None
+    redo_label: Option<str> = .None
+    journal_entries: u64
+    profile: widevideo.core.Profile
+    duration_frames: i64
+    zone: Option<widevideo.core.TimeRange> = .None
+    tracks: Vec<widevideo.core.Track>
+    sources: Vec<widevideo.core.Source>
+    transitions: Vec<widevideo.core.Transition>
+    track_mix: Map<str, widevideo.core.TrackMix>
+    markers: Vec<widevideo.core.Marker>
+    marker_categories: Vec<widevideo.core.MarkerCategory>
+}
+
+pub struct CommitResult {
+    entry: widevideo.host.journal.JournalEntry
+    undo_depth: u64
+    redo_depth: u64
+    duration_frames: i64
+    idempotent_replay: bool
+}
+
+pub struct SaveResult {
+    output: str
+    revision: u64
+    journal_entries: u64
+    bytes: u64
+    backup: Option<str> = .None
+}
+
+pub struct AutosaveMeta {
+    revision: u64
+    journal_entries: u64
+    timestamp: u64
+    name: str
+}
+
+pub struct AutosaveResult {
+    written: bool
+    revision: u64
+    journal_entries: u64
+    timestamp: u64
+    path: str
+    bytes: u64
+    previous_revision: Option<u64> = .None
+}
+
+pub struct PendingRecovery {
+    pending: bool
+    autosave: Option<AutosaveMeta> = .None
+    autosave_current: bool
+    torn_journal_bytes: u64
+    stale_temp_files: Vec<str>
+    working_stale: bool
+    note: str
+}
+
+pub struct SnapshotInfo {
+    id: str
+    name: str
+    note: str
+    revision: u64
+    created_at: u64
+    bytes: u64
+    path: str
+}
+
+struct SnapshotMeta {
+    id: str
+    name: str
+    note: str
+    revision: u64
+    created_at: u64
+}
+
+pub struct RecoverResult {
+    recovered: bool
+    detail: str
+    revision: u64
+    journal_entries: u64
+    torn_journal_bytes: u64
+    stale_temp_files: Vec<str>
+    working_rewritten: bool
+    working_was_stale: bool
+    autosave_revision: Option<u64> = .None
+    autosave_archived: Option<str> = .None
+}
+
+struct SaveBackup {
+    path: str
+    generation: Option<u64>
+}
+
+fn io_from(context: str, err: std.sys.IoError) -> widevideo.host.HostError {
+    widevideo.host.HostError.Io { context: context.clone(), source: "${err}" }
+}
+
+fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    widevideo.host.codec.json_get(v, key)
+}
+
+fn json_obj(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    widevideo.host.codec.json_obj(entries)
+}
+
+fn opt_u64_to_json(v: Option<u64>) -> std.json.Value {
+    match v {
+        .Some(x) => std.json.Value.from_u64(x),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn opt_u64_from_json(v: Option<std.json.Value>) -> Option<u64> {
+    match v {
+        .Some(x) => {
+            if x.is_null() {
+                Option.None
+            } else {
+                Option.Some(x.as_u64()?)
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+fn opt_str_field(v: std.json.Value, key: str) -> Option<Option<str>> {
+    match json_get(v, key) {
+        .Some(x) => {
+            if x.is_null() {
+                Option.Some(Option.None)
+            } else {
+                Option.Some(Option.Some(x.as_str()?))
+            }
+        },
+        .None => Option.Some(Option.None),
+    }
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } {
+    let out: bool = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        _ => false,
+    }
+    out
+}
+
+fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let out: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    out
+}
+
+fn read_text_required(path: str) -> Result<str, widevideo.host.HostError> needs { std.sys.Fs } {
+    let out: Result<str, widevideo.host.HostError> = try {
+        .Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(widevideo.host.HostError.Io {
+            context: "failed to read ${path}",
+            source: "I/O error",
+        }),
+        std.Malformed { .. } => .Err(widevideo.host.HostError.Io {
+            context: "failed to read ${path}",
+            source: "stream did not contain valid UTF-8",
+        }),
+    }
+    out
+}
+
+fn parse_json_opt(text: str) -> Option<std.json.Value> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    parsed
+}
+
+fn read_json_opt(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    match read_text_opt(path) {
+        .Some(text) => parse_json_opt(text),
+        .None => Option.None,
+    }
+}
+
+fn path_parent_opt(path: str) -> Option<str> {
+    let out: Option<str> = try {
+        Option.Some(std.path.parent(path.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    out
+}
+
+fn path_file_name_opt(path: str) -> Option<str> {
+    let out: Option<str> = try {
+        Option.Some(std.path.file_name(path.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    out
+}
+
+fn path_extension_opt(path: str) -> Option<str> {
+    let out: Option<str> = try {
+        Option.Some(std.path.extension(path.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    out
+}
+
+fn file_stem_of(path: str) -> str {
+    let name = match path_file_name_opt(path.clone()) {
+        .Some(n) => n.clone(),
+        .None => return "".clone(),
+    }
+    match path_extension_opt(path.clone()) {
+        .Some(ext) => {
+            if ext.len() + 1 < name.len() {
+                let cut = name.len() - ext.len() - 1
+                name[0..cut].clone()
+            } else {
+                name.clone()
+            }
+        },
+        .None => name.clone(),
+    }
+}
+
+fn pad_u64(value: u64, width: u64) -> str {
+    let text = "${value}"
+    let out = ""
+    let pad = if text.len() < width { width - text.len() } else { 0 }
+    for _ in 0..pad {
+        out.push("0")
+    }
+    out.push(text.clone())
+    out
+}
+
+fn join_parts(parts: Vec<str>, sep: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push(sep.clone())
+        }
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+fn option_str_trimmed(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => {
+            let trimmed = std.text.trim(s.clone())
+            if trimmed.len() == 0 {
+                Option.None
+            } else {
+                Option.Some(trimmed.clone())
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+fn session_meta_to_json(meta: SessionMeta) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("format".clone(), std.json.Value.Str { value: meta.format.clone() }))
+    entries.push(("created_at".clone(), std.json.Value.from_u64(meta.created_at)))
+    entries.push(("base_project".clone(), std.json.Value.Str { value: meta.base_project.clone() }))
+    match meta.source_dir {
+        .Some(sd) => entries.push(("source_dir".clone(), std.json.Value.Str { value: sd.clone() })),
+        .None => (),
+    }
+    json_obj(entries)
+}
+
+fn session_meta_from_json(v: std.json.Value) -> Option<SessionMeta> {
+    let format = json_get(v.clone(), "format")?.as_str()?
+    let created_at = json_get(v.clone(), "created_at")?.as_u64()?
+    let base_project = json_get(v.clone(), "base_project")?.as_str()?
+    let source_dir = opt_str_field(v.clone(), "source_dir")?
+    Option.Some(SessionMeta {
+        format: format.clone(),
+        created_at: created_at,
+        base_project: base_project.clone(),
+        source_dir: source_dir,
+    })
+}
+
+fn autosave_meta_to_json(meta: AutosaveMeta) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("revision".clone(), std.json.Value.from_u64(meta.revision)))
+    entries.push(("journal_entries".clone(), std.json.Value.from_u64(meta.journal_entries)))
+    entries.push(("timestamp".clone(), std.json.Value.from_u64(meta.timestamp)))
+    entries.push(("name".clone(), std.json.Value.Str { value: meta.name.clone() }))
+    json_obj(entries)
+}
+
+fn autosave_meta_from_json(v: std.json.Value) -> Option<AutosaveMeta> {
+    let revision = json_get(v.clone(), "revision")?.as_u64()?
+    let journal_entries = json_get(v.clone(), "journal_entries")?.as_u64()?
+    let timestamp = json_get(v.clone(), "timestamp")?.as_u64()?
+    let name = json_get(v.clone(), "name")?.as_str()?
+    Option.Some(AutosaveMeta {
+        revision: revision,
+        journal_entries: journal_entries,
+        timestamp: timestamp,
+        name: name.clone(),
+    })
+}
+
+fn snapshot_meta_to_json(meta: SnapshotMeta) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("id".clone(), std.json.Value.Str { value: meta.id.clone() }))
+    entries.push(("name".clone(), std.json.Value.Str { value: meta.name.clone() }))
+    entries.push(("note".clone(), std.json.Value.Str { value: meta.note.clone() }))
+    entries.push(("revision".clone(), std.json.Value.from_u64(meta.revision)))
+    entries.push(("created_at".clone(), std.json.Value.from_u64(meta.created_at)))
+    json_obj(entries)
+}
+
+fn snapshot_meta_from_json(v: std.json.Value) -> Option<SnapshotMeta> {
+    let id = json_get(v.clone(), "id")?.as_str()?
+    let name = json_get(v.clone(), "name")?.as_str()?
+    let note = match json_get(v.clone(), "note") {
+        .Some(n) => {
+            if n.is_null() {
+                "".clone()
+            } else {
+                n.as_str()?
+            }
+        },
+        .None => "".clone(),
+    }
+    let revision = json_get(v.clone(), "revision")?.as_u64()?
+    let created_at = json_get(v.clone(), "created_at")?.as_u64()?
+    Option.Some(SnapshotMeta {
+        id: id.clone(),
+        name: name.clone(),
+        note: note.clone(),
+        revision: revision,
+        created_at: created_at,
+    })
+}
+
+pub fn Session.open_existing(dir: str) -> Session {
+    Session { dir: dir.clone() }
+}
+
+pub fn Session.dir(s: Session) -> str {
+    s.dir.clone()
+}
+
+pub fn Session.working_path(s: Session) -> str {
+    std.path.join(s.dir.clone(), WORKING_FILE)
+}
+
+pub fn Session.base_path(s: Session) -> str {
+    std.path.join(s.dir.clone(), BASE_FILE)
+}
+
+pub fn Session.journal_path(s: Session) -> str {
+    std.path.join(s.dir.clone(), JOURNAL_FILE)
+}
+
+fn session_exists_at(dir: str) -> bool needs { std.sys.Fs } {
+    exists(std.path.join(dir.clone(), META_FILE)) || exists(std.path.join(dir.clone(), JOURNAL_FILE))
+}
+
+pub fn Session.init(
+    project: str,
+    dir: str,
+) -> Result<Session, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if session_exists_at(dir.clone()) {
+        return .Err(widevideo.host.HostError.Session("a session already exists at ${dir}".clone()))
+    }
+    let loaded: Result<str, widevideo.host.HostError> = try {
+        .Ok(std.sys.Fs.read_text(project.clone())?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(widevideo.host.HostError.Io {
+            context: "failed to read ${project}",
+            source: "I/O error",
+        }),
+        std.Malformed { .. } => .Err(widevideo.host.HostError.Session(
+            "${project} is not valid UTF-8 XML".clone(),
+        )),
+    }
+    let text = match loaded {
+        .Ok(v) => v.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let xml = if std.text.starts_with(text.clone(), "\u{feff}") {
+        text[3..].clone()
+    } else {
+        text.clone()
+    }
+    let base_name = match path_file_name_opt(project.clone()) {
+        .Some(n) => n.clone(),
+        .None => "project.kdenlive".clone(),
+    }
+    let source_dir: Option<str> = match path_parent_opt(project.clone()) {
+        .Some(p) => {
+            if p.len() == 0 {
+                Option.None
+            } else {
+                let canon: Option<str> = try {
+                    Option.Some(std.sys.Fs.resolve(p.clone())?)
+                } catch {
+                    _ => Option.None,
+                }
+                match canon {
+                    .Some(c) => Option.Some(c),
+                    .None => Option.Some(p),
+                }
+            }
+        },
+        .None => Option.None,
+    }
+    Session.init_from_xml(xml.clone(), base_name, source_dir, dir)
+}
+
+pub fn Session.init_from_xml(
+    xml_in: str,
+    base_name: str,
+    source_dir: Option<str>,
+    dir: str,
+) -> Result<Session, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if session_exists_at(dir.clone()) {
+        return .Err(widevideo.host.HostError.Session("a session already exists at ${dir}".clone()))
+    }
+    let xml = if std.text.starts_with(xml_in.clone(), "\u{feff}") {
+        xml_in[3..].clone()
+    } else {
+        xml_in.clone()
+    }
+    match widevideo.project.import_kdenlive(xml.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(widevideo.host.HostError.Project(e)),
+    }
+    let mk: Result<(), widevideo.host.HostError> = try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+        .Ok(())
+    } catch {
+        err => .Err(io_from("failed to create ${dir}", err)),
+    }
+    mk?
+    let meta = SessionMeta {
+        format: SESSION_FORMAT.clone(),
+        created_at: widevideo.host.journal.now_unix(),
+        base_project: base_name.clone(),
+        source_dir: source_dir.clone(),
+    }
+    let meta_json = std.json.encode_pretty(session_meta_to_json(meta.clone()))
+    widevideo.host.fsutil.atomic_write(std.path.join(dir.clone(), META_FILE), std.bytes.of_str(meta_json.clone()))?
+    widevideo.host.fsutil.atomic_write(std.path.join(dir.clone(), BASE_FILE), std.bytes.of_str(xml.clone()))?
+    widevideo.host.fsutil.atomic_write(std.path.join(dir.clone(), JOURNAL_FILE), std.bytes.of_str("".clone()))?
+    widevideo.host.fsutil.atomic_write(std.path.join(dir.clone(), WORKING_FILE), std.bytes.of_str(xml.clone()))?
+    widevideo.host.control.init_control(dir.clone())?
+    .Ok(Session { dir: dir.clone() })
+}
+
+pub fn Session.open(dir: str) -> Result<Session, widevideo.host.HostError> needs { std.sys.Fs } {
+    let meta_path = std.path.join(dir.clone(), META_FILE)
+    let loaded: Result<str, widevideo.host.HostError> = try {
+        .Ok(std.sys.Fs.read_text(meta_path.clone())?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => .Err(widevideo.host.HostError.Session(
+            "no session found at ${dir}".clone(),
+        )),
+        std.sys.IoError { kind: _, path: _ } => .Err(widevideo.host.HostError.Io {
+            context: "failed to read ${meta_path}",
+            source: "I/O error",
+        }),
+        std.Malformed { .. } => .Err(widevideo.host.HostError.Io {
+            context: "failed to read ${meta_path}",
+            source: "stream did not contain valid UTF-8",
+        }),
+    }
+    let text = match loaded {
+        .Ok(v) => v.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let parsed = parse_json_opt(text.clone())
+    let meta = match parsed {
+        .Some(v) => match session_meta_from_json(v) {
+            .Some(m) => m.clone(),
+            .None => return .Err(widevideo.host.HostError.Session("invalid ${meta_path}: bad session meta".clone())),
+        },
+        .None => return .Err(widevideo.host.HostError.Session("invalid ${meta_path}: bad session meta".clone())),
+    }
+    if meta.format != SESSION_FORMAT {
+        return .Err(widevideo.host.HostError.Session(
+            "unsupported session format '${meta.format}' (expected ${SESSION_FORMAT})".clone(),
+        ))
+    }
+    if !exists(std.path.join(dir.clone(), BASE_FILE)) {
+        return .Err(widevideo.host.HostError.Session(
+            "session ${dir} is missing ${BASE_FILE}".clone(),
+        ))
+    }
+    .Ok(Session { dir: dir.clone() })
+}
+
+pub fn Session.source_dir(s: Session) -> Option<str> needs { std.sys.Fs } {
+    let meta_path = std.path.join(s.dir.clone(), META_FILE)
+    let parsed = match read_json_opt(meta_path) {
+        .Some(v) => v.clone(),
+        .None => return Option.None,
+    }
+    let meta = match session_meta_from_json(parsed) {
+        .Some(m) => m.clone(),
+        .None => return Option.None,
+    }
+    option_str_trimmed(meta.source_dir.clone())
+}
+
+fn kind_debug(kind: widevideo.host.journal.EntryKind) -> str {
+    match kind {
+        .Apply => "Apply",
+        .Undo => "Undo",
+        .Redo => "Redo",
+    }
+}
+
+fn vec_has_text(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Session.state(s: Session) -> Result<SessionState, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock } {
+    let base_text = read_text_required(s.base_path())?
+    let base_xml = if std.text.starts_with(base_text.clone(), "\u{feff}") {
+        base_text[3..].clone()
+    } else {
+        base_text.clone()
+    }
+    let imported = match widevideo.project.import_kdenlive(base_xml.clone()) {
+        .Ok(v) => v.clone(),
+        .Err(e) => return .Err(widevideo.host.HostError.Project(e)),
+    }
+    let base_doc = match widevideo.project.XmlDocument.parse(base_xml.clone()) {
+        .Ok(v) => v.clone(),
+        .Err(e) => return .Err(widevideo.host.HostError.Project(e)),
+    }
+    let engine = match widevideo.core.Engine.new(imported.project.clone()) {
+        .Ok(v) => v.clone(),
+        .Err(e) => return .Err(widevideo.host.HostError.Engine(e)),
+    }
+    let entries = widevideo.host.journal.read_entries(s.journal_path())?
+    let seen_keys: Vec<str> = Vec.new()
+    for index in 0..entries.len() {
+        let entry = entries[index].clone()
+        let expected_seq = index + 1
+        if entry.seq != expected_seq {
+            return .Err(widevideo.host.HostError.Journal(
+                "entry at line ${expected_seq} has seq ${entry.seq}, expected ${expected_seq}".clone(),
+            ))
+        }
+        match entry.idempotency_key.clone() {
+            .Some(key) => {
+                if entry.kind != widevideo.host.journal.EntryKind.Apply {
+                    return .Err(widevideo.host.HostError.Journal(
+                        "entry ${entry.seq} is a ${kind_debug(entry.kind)} step but carries idempotency key '${key}'".clone(),
+                    ))
+                }
+                if vec_has_text(seen_keys.clone(), key.clone()) {
+                    return .Err(widevideo.host.HostError.Journal(
+                        "entry ${entry.seq} reuses idempotency key '${key}'".clone(),
+                    ))
+                }
+                seen_keys.push(key.clone())
+            },
+            .None => (),
+        }
+        let before = widevideo.core.Engine.revision(engine)
+        if entry.base_revision != before {
+            return .Err(widevideo.host.HostError.Journal(
+                "entry ${entry.seq} expects base revision ${entry.base_revision}, replayed project is at ${before}".clone(),
+            ))
+        }
+        let applied: widevideo.core.Applied = match entry.kind {
+            .Apply => {
+                let no_base: Option<u64> = Option.None
+                let no_key: Option<str> = Option.None
+                let tx = widevideo.core.Transaction {
+                    label: entry.label.clone(),
+                    actor: entry.actor.clone(),
+                    base_revision: no_base,
+                    operations: entry.operations.clone(),
+                    metadata: entry.metadata.clone(),
+                    idempotency_key: no_key,
+                }
+                match widevideo.core.Engine.apply(mut engine, tx) {
+                    .Ok(a) => a.clone(),
+                    .Err(e) => return .Err(widevideo.host.HostError.Journal(
+                        "entry ${entry.seq} (${entry.label}) failed to replay: ${widevideo.core.EngineError.message(e)}".clone(),
+                    )),
+                }
+            },
+            .Undo => match widevideo.core.Engine.undo(mut engine, entry.actor.clone()) {
+                .Ok(a) => a.clone(),
+                .Err(e) => return .Err(widevideo.host.HostError.Journal(
+                    "entry ${entry.seq} (${entry.label}) failed to replay: ${widevideo.core.EngineError.message(e)}".clone(),
+                )),
+            },
+            .Redo => match widevideo.core.Engine.redo(mut engine, entry.actor.clone()) {
+                .Ok(a) => a.clone(),
+                .Err(e) => return .Err(widevideo.host.HostError.Journal(
+                    "entry ${entry.seq} (${entry.label}) failed to replay: ${widevideo.core.EngineError.message(e)}".clone(),
+                )),
+            },
+        }
+        if applied.revision != entry.applied_revision
+            || applied.operations != entry.operations
+            || applied.inverse_ops != entry.inverse_ops
+            || applied.label != entry.label
+        {
+            return .Err(widevideo.host.HostError.Journal(
+                "entry ${entry.seq} does not match its replay (recorded revision ${entry.applied_revision}, replayed ${applied.revision})".clone(),
+            ))
+        }
+    }
+    .Ok(SessionState {
+        engine: engine.clone(),
+        base_doc: base_doc.clone(),
+        entries: entries.clone(),
+    })
+}
+
+pub fn Session.status(s: Session) -> Result<SessionStatus, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock } {
+    let state = Session.state(s.clone())?
+    let engine = state.engine.clone()
+    let project = widevideo.core.Engine.project(engine)
+    let undo_stack = widevideo.core.Engine.undo_stack(engine)
+    let redo_stack = widevideo.core.Engine.redo_stack(engine)
+    let undo_label: Option<str> = if undo_stack.len() > 0 {
+        Option.Some(undo_stack[undo_stack.len() - 1].label.clone())
+    } else {
+        Option.None
+    }
+    let redo_label: Option<str> = if redo_stack.len() > 0 {
+        Option.Some(redo_stack[redo_stack.len() - 1].label.clone())
+    } else {
+        Option.None
+    }
+    .Ok(SessionStatus {
+        session: s.dir.clone(),
+        project: s.base_path(),
+        project_id: project.id.clone(),
+        name: project.name.clone(),
+        revision: project.revision,
+        undo_depth: undo_stack.len(),
+        redo_depth: redo_stack.len(),
+        undo_label: undo_label,
+        redo_label: redo_label,
+        journal_entries: state.entries.len(),
+        profile: project.profile.clone(),
+        duration_frames: project_duration(project.clone()).get(),
+        zone: project.zone,
+        tracks: project.sequence.tracks.clone(),
+        sources: project.bin.clone(),
+        transitions: project.sequence.transitions.clone(),
+        track_mix: project.track_mix.clone(),
+        markers: project.markers.clone(),
+        marker_categories: project.marker_categories.clone(),
+    })
+}
+
+pub fn Session.history(s: Session) -> Result<Vec<widevideo.host.journal.JournalEntry>, widevideo.host.HostError> needs { std.sys.Fs } {
+    widevideo.host.journal.read_entries(s.journal_path())
+}
+
+pub fn Session.propose(
+    s: Session,
+    tx: widevideo.core.Transaction,
+) -> Result<widevideo.core.Proposal, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock } {
+    let state = Session.state(s.clone())?
+    .Ok(state.engine.propose(tx.clone()))
+}
+
+pub fn Session.preview_project_xml(
+    s: Session,
+    tx: widevideo.core.Transaction,
+) -> Result<str, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let state = Session.state(s.clone())?
+    let engine = state.engine.clone()
+    match widevideo.core.Engine.apply(mut engine, tx.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(widevideo.host.HostError.Session(
+            "invalid preview transaction: ${widevideo.core.EngineError.message(e)}".clone(),
+        )),
+    }
+    materialize(state.base_doc.clone(), widevideo.core.Engine.project(engine))
+}
+
+fn kind_wire(kind: widevideo.host.journal.EntryKind) -> str {
+    match kind {
+        .Apply => "apply",
+        .Undo => "undo",
+        .Redo => "redo",
+    }
+}
+
+fn sort_strings(items: Vec<str>) -> Vec<str> {
+    let out = items.clone()
+    let s: u64 = 1
+    while s < out.len() {
+        let current = out[s].clone()
+        let j = s
+        while j > 0 && std.text.cmp(out[j - 1].clone(), current.clone()) == std.Ordering.Greater {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = current.clone()
+        s += 1
+    }
+    out
+}
+
+fn read_bytes_result(path: str) -> Result<Option<Vec<u8>>, widevideo.host.HostError> needs { std.sys.Fs } {
+    let out: Result<Option<Vec<u8>>, widevideo.host.HostError> = try {
+        .Ok(Option.Some(std.sys.Fs.read(path.clone())?))
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => .Ok(Option.None),
+        std.sys.IoError { kind: _, path: _ } => .Err(widevideo.host.HostError.Io {
+            context: "failed to read ${path}",
+            source: "I/O error",
+        }),
+    }
+    out
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let out: bool = try {
+        std.sys.Fs.stat(path.clone())?.kind == std.sys.FileKind.File
+    } catch {
+        _ => false,
+    }
+    out
+}
+
+pub fn Session.apply(
+    s: Session,
+    tx: widevideo.core.Transaction,
+) -> Result<CommitResult, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let registry = widevideo.host.lock.LockRegistry.new()
+    let guard = match widevideo.host.lock.lock_operation(mut registry, s.dir.clone()) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = apply_locked(s.clone(), tx.clone())
+    widevideo.host.lock.release_lock(mut registry, move guard)
+    result
+}
+
+fn apply_locked(
+    s: Session,
+    tx: widevideo.core.Transaction,
+) -> Result<CommitResult, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let state = Session.state(s.clone())?
+    match replay_idempotent(state.clone(), tx.clone())? {
+        .Some(replay) => return .Ok(replay),
+        .None => (),
+    }
+    let engine = state.engine.clone()
+    let before = widevideo.core.Engine.revision(engine)
+    let seq = state.entries.len() + 1
+    let applied = match widevideo.core.Engine.apply(mut engine, tx.clone()) {
+        .Ok(a) => a.clone(),
+        .Err(e) => return .Err(widevideo.host.HostError.Engine(e)),
+    }
+    let entry = widevideo.host.journal.JournalEntry.from_applied(
+        seq,
+        widevideo.host.journal.EntryKind.Apply,
+        before,
+        applied.clone(),
+        tx.metadata.clone(),
+    )
+    match tx.idempotency_key.clone() {
+        .Some(k) => entry.idempotency_key = Option.Some(std.text.trim(k.clone())),
+        .None => (),
+    }
+    entry.transaction_id = "tx-${pad_u64(seq, 6)}"
+    let project = widevideo.core.Engine.project(engine)
+    let xml = materialize(state.base_doc.clone(), project.clone())?
+    widevideo.host.journal.append_entry(s.journal_path(), entry.clone())?
+    widevideo.host.fsutil.atomic_write(s.working_path(), std.bytes.of_str(xml.clone()))?
+    record_project_event(s.dir.clone(), entry.clone(), "apply".clone())
+    .Ok(CommitResult {
+        entry: entry.clone(),
+        undo_depth: widevideo.core.Engine.undo_stack(engine).len(),
+        redo_depth: widevideo.core.Engine.redo_stack(engine).len(),
+        duration_frames: project_duration(project.clone()).get(),
+        idempotent_replay: false,
+    })
+}
+
+pub fn Session.undo(
+    s: Session,
+    actor: str,
+) -> Result<CommitResult, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    step(s.clone(), widevideo.host.journal.EntryKind.Undo, actor.clone())
+}
+
+pub fn Session.redo(
+    s: Session,
+    actor: str,
+) -> Result<CommitResult, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    step(s.clone(), widevideo.host.journal.EntryKind.Redo, actor.clone())
+}
+
+fn step(
+    s: Session,
+    kind: widevideo.host.journal.EntryKind,
+    actor: str,
+) -> Result<CommitResult, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let registry = widevideo.host.lock.LockRegistry.new()
+    let guard = match widevideo.host.lock.lock_operation(mut registry, s.dir.clone()) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = step_locked(s.clone(), kind, actor.clone())
+    widevideo.host.lock.release_lock(mut registry, move guard)
+    result
+}
+
+fn step_locked(
+    s: Session,
+    kind: widevideo.host.journal.EntryKind,
+    actor: str,
+) -> Result<CommitResult, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let state = Session.state(s.clone())?
+    let engine = state.engine.clone()
+    let before = widevideo.core.Engine.revision(engine)
+    let seq = state.entries.len() + 1
+    let applied = match kind {
+        .Undo => match widevideo.core.Engine.undo(mut engine, actor.clone()) {
+            .Ok(a) => a.clone(),
+            .Err(e) => return .Err(widevideo.host.HostError.Engine(e)),
+        },
+        .Redo => match widevideo.core.Engine.redo(mut engine, actor.clone()) {
+            .Ok(a) => a.clone(),
+            .Err(e) => return .Err(widevideo.host.HostError.Engine(e)),
+        },
+        .Apply => return .Err(widevideo.host.HostError.Session("apply is not a replay step".clone())),
+    }
+    let entry = widevideo.host.journal.JournalEntry.from_applied(
+        seq,
+        kind,
+        before,
+        applied.clone(),
+        Map.new(),
+    )
+    entry.transaction_id = "tx-${pad_u64(seq, 6)}"
+    let project = widevideo.core.Engine.project(engine)
+    let xml = materialize(state.base_doc.clone(), project.clone())?
+    widevideo.host.journal.append_entry(s.journal_path(), entry.clone())?
+    widevideo.host.fsutil.atomic_write(s.working_path(), std.bytes.of_str(xml.clone()))?
+    record_project_event(s.dir.clone(), entry.clone(), kind_wire(kind))
+    .Ok(CommitResult {
+        entry: entry.clone(),
+        undo_depth: widevideo.core.Engine.undo_stack(engine).len(),
+        redo_depth: widevideo.core.Engine.redo_stack(engine).len(),
+        duration_frames: project_duration(project.clone()).get(),
+        idempotent_replay: false,
+    })
+}
+
+fn replay_idempotent(
+    state: SessionState,
+    tx: widevideo.core.Transaction,
+) -> Result<Option<CommitResult>, widevideo.host.HostError> needs { std.sys.Clock } {
+    let key = match tx.idempotency_key.clone() {
+        .Some(raw) => {
+            let trimmed = std.text.trim(raw.clone())
+            if trimmed.len() == 0 {
+                return .Err(widevideo.host.HostError.Session("idempotency_key must not be empty".clone()))
+            }
+            trimmed.clone()
+        },
+        .None => return .Ok(Option.None),
+    }
+    let found: Option<widevideo.host.journal.JournalEntry> = Option.None
+    for i in 0..state.entries.len() {
+        let candidate = state.entries[i].clone()
+        if candidate.kind == widevideo.host.journal.EntryKind.Apply {
+            match candidate.idempotency_key.clone() {
+                .Some(k) => {
+                    if k == key && found.is_none() {
+                        found = Option.Some(candidate.clone())
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    let existing = match found {
+        .Some(e) => e.clone(),
+        .None => return .Ok(Option.None),
+    }
+    let same_payload = existing.label == tx.label
+        && existing.actor == tx.actor
+        && existing.operations == tx.operations
+        && existing.metadata == tx.metadata
+    if !same_payload {
+        return .Err(widevideo.host.HostError.Session(
+            "idempotency key '${key}' was already used by journal entry ${existing.seq} for a different transaction".clone(),
+        ))
+    }
+    let engine = state.engine.clone()
+    .Ok(Option.Some(CommitResult {
+        entry: existing.clone(),
+        undo_depth: widevideo.core.Engine.undo_stack(engine).len(),
+        redo_depth: widevideo.core.Engine.redo_stack(engine).len(),
+        duration_frames: project_duration(widevideo.core.Engine.project(engine)).get(),
+        idempotent_replay: true,
+    }))
+}
+
+fn record_project_event(dir: str, entry: widevideo.host.journal.JournalEntry, action: str) needs { std.sys.Fs, std.sys.Clock } {
+    let data_entries: Vec<(str, std.json.Value)> = Vec.new()
+    data_entries.push(("action".clone(), std.json.Value.Str { value: action.clone() }))
+    data_entries.push(("kind".clone(), std.json.Value.Str { value: kind_wire(entry.kind) }))
+    data_entries.push(("seq".clone(), std.json.Value.from_u64(entry.seq)))
+    data_entries.push(("base_revision".clone(), std.json.Value.from_u64(entry.base_revision)))
+    let fields = widevideo.host.events.EventFields {
+        revision: Option.Some(entry.applied_revision),
+        actor: Option.Some(entry.actor.clone()),
+        label: Option.Some(entry.label.clone()),
+        transaction_id: Option.Some(entry.transaction_id.clone()),
+        data: json_obj(data_entries),
+    }
+    match widevideo.host.events.append_event(dir.clone(), "project.changed".clone(), fields) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+pub fn Session.save(
+    s: Session,
+    output: str,
+) -> Result<SaveResult, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let registry = widevideo.host.lock.LockRegistry.new()
+    let guard = match widevideo.host.lock.lock_operation(mut registry, s.dir.clone()) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = save_locked(s.clone(), output.clone())
+    widevideo.host.lock.release_lock(mut registry, move guard)
+    result
+}
+
+fn save_locked(s: Session, output: str) -> Result<SaveResult, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let state = Session.state(s.clone())?
+    let project = widevideo.core.Engine.project(state.engine.clone())
+    let xml = materialize(state.base_doc.clone(), project.clone())?
+    let previous = read_bytes_result(output.clone())?
+    let backup: Option<str> = match previous {
+        .Some(prev) => Option.Some(write_save_backup(s.clone(), output.clone(), prev.clone())?),
+        .None => Option.None,
+    }
+    widevideo.host.fsutil.atomic_write(output.clone(), std.bytes.of_str(xml.clone()))?
+    let autosave_path = std.path.join(s.dir.clone(), AUTOSAVE_FILE)
+    let _ = try { std.sys.Fs.remove(autosave_path.clone())? } catch { _ => () }
+    let autosave_meta_path = std.path.join(s.dir.clone(), AUTOSAVE_META_FILE)
+    let _ = try { std.sys.Fs.remove(autosave_meta_path.clone())? } catch { _ => () }
+    .Ok(SaveResult {
+        output: output.clone(),
+        revision: widevideo.core.Engine.revision(state.engine.clone()),
+        journal_entries: state.entries.len(),
+        bytes: xml.len(),
+        backup: backup,
+    })
+}
+
+fn save_backup_gen(b: SaveBackup) -> u64 {
+    match b.generation {
+        .Some(g) => g,
+        .None => 0,
+    }
+}
+
+fn write_save_backup(
+    s: Session,
+    output: str,
+    previous: Vec<u8>,
+) -> Result<str, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Process } {
+    let dir = std.path.join(s.dir.clone(), BACKUP_DIR)
+    try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+    } catch {
+        err => return .Err(io_from("failed to create ${dir}", err)),
+    }
+    let stem_raw = file_stem_of(output.clone())
+    let stem = if stem_raw.len() == 0 { "project".clone() } else { stem_raw.clone() }
+    let existing = list_save_backups(dir.clone(), stem.clone())
+    let max_gen: u64 = 0
+    for i in 0..existing.len() {
+        match existing[i].generation {
+            .Some(g) => {
+                if g > max_gen {
+                    max_gen = g
+                }
+            },
+            .None => (),
+        }
+    }
+    let next = max_gen + 1
+    let name = "${stem}.backup-${pad_u64(next, 4)}.kdenlive"
+    let path = std.path.join(dir.clone(), name.clone())
+    widevideo.host.fsutil.atomic_write(path.clone(), previous.clone())?
+    let all = list_save_backups(dir.clone(), stem.clone())
+    all.sort_by_key { b => save_backup_gen(b.clone()) }
+    while all.len() > MAX_SAVE_BACKUPS {
+        let oldest = all[0].path.clone()
+        let _ = try { std.sys.Fs.remove(oldest.clone())? } catch { _ => () }
+        let _dropped = try { all.remove(0)? } catch { std.NotFound { .. } => SaveBackup { path: "".clone(), generation: Option.None } }
+    }
+    .Ok(path.clone())
+}
+
+pub fn Session.autosave(
+    s: Session,
+) -> Result<AutosaveResult, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let registry = widevideo.host.lock.LockRegistry.new()
+    let guard = match widevideo.host.lock.lock_operation(mut registry, s.dir.clone()) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = autosave_locked(s.clone())
+    widevideo.host.lock.release_lock(mut registry, move guard)
+    result
+}
+
+fn autosave_locked(s: Session) -> Result<AutosaveResult, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let state = Session.state(s.clone())?
+    let revision = widevideo.core.Engine.revision(state.engine.clone())
+    let entries = state.entries.len()
+    let meta_path = std.path.join(s.dir.clone(), AUTOSAVE_META_FILE)
+    let saved_path = std.path.join(s.dir.clone(), AUTOSAVE_FILE)
+    let previous = read_autosave_meta(s.dir.clone())?
+    let project = widevideo.core.Engine.project(state.engine.clone())
+    let xml = materialize(state.base_doc.clone(), project.clone())?
+    let unchanged = match previous.clone() {
+        .Some(m) => m.revision == revision
+            && m.journal_entries == entries
+            && match read_text_opt(saved_path.clone()) {
+                .Some(t) => t == xml,
+                .None => false,
+            },
+        .None => false,
+    }
+    if unchanged {
+        let meta = match previous {
+            .Some(m) => m,
+            .None => AutosaveMeta { revision: revision, journal_entries: entries, timestamp: 0, name: "".clone() },
+        }
+        return .Ok(AutosaveResult {
+            written: false,
+            revision: revision,
+            journal_entries: entries,
+            timestamp: meta.timestamp,
+            path: saved_path.clone(),
+            bytes: xml.len(),
+            previous_revision: Option.Some(revision),
+        })
+    }
+    widevideo.host.fsutil.atomic_write(saved_path.clone(), std.bytes.of_str(xml.clone()))?
+    let timestamp = widevideo.host.journal.now_unix()
+    let meta = AutosaveMeta {
+        revision: revision,
+        journal_entries: entries,
+        timestamp: timestamp,
+        name: project.name.clone(),
+    }
+    let meta_json = std.json.encode_pretty(autosave_meta_to_json(meta.clone()))
+    widevideo.host.fsutil.atomic_write(meta_path.clone(), std.bytes.of_str(meta_json))?
+    let data_entries: Vec<(str, std.json.Value)> = Vec.new()
+    data_entries.push(("journal_entries".clone(), std.json.Value.from_u64(entries)))
+    let fields = widevideo.host.events.EventFields {
+        revision: Option.Some(revision),
+        actor: Option.Some("autosave".clone()),
+        label: Option.Some("autosave".clone()),
+        transaction_id: Option.None,
+        data: json_obj(data_entries),
+    }
+    match widevideo.host.events.append_event(s.dir.clone(), "session.autosaved".clone(), fields) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let prev_rev: Option<u64> = match previous.clone() {
+        .Some(m) => Option.Some(m.revision),
+        .None => Option.None,
+    }
+    .Ok(AutosaveResult {
+        written: true,
+        revision: revision,
+        journal_entries: entries,
+        timestamp: timestamp,
+        path: saved_path.clone(),
+        bytes: xml.len(),
+        previous_revision: prev_rev,
+    })
+}
+
+pub fn Session.pending_recovery(
+    s: Session,
+) -> Result<PendingRecovery, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let torn = widevideo.host.journal.scan_entries(s.journal_path())?
+    let stale_temp_files = list_stale_temp_files(s.dir.clone())?
+    let state = Session.state(s.clone())?
+    let revision = widevideo.core.Engine.revision(state.engine.clone())
+    let materialized = materialize(
+        state.base_doc.clone(),
+        widevideo.core.Engine.project(state.engine.clone()),
+    )?
+    let working_stale = match read_text_opt(s.working_path()) {
+        .None => true,
+        .Some(text) => {
+            if text == materialized {
+                false
+            } else if state.entries.len() == 0 {
+                match read_text_opt(s.base_path()) {
+                    .Some(base) => text != base,
+                    .None => true,
+                }
+            } else {
+                true
+            }
+        },
+    }
+    let autosave = read_autosave_meta(s.dir.clone())?
+    let has_file = exists(std.path.join(s.dir.clone(), AUTOSAVE_FILE))
+    let autosave_current = match autosave.clone() {
+        .Some(m) => m.revision == revision && m.journal_entries == state.entries.len() && has_file,
+        .None => false,
+    }
+    let pending_autosave = autosave.is_some() || has_file
+    let pending = torn.torn_tail_bytes > 0
+        || working_stale
+        || stale_temp_files.len() > 0
+        || pending_autosave
+    let note = if !pending {
+        "session is clean; working.kdenlive matches the replay of base + journal".clone()
+    } else {
+        let parts: Vec<str> = Vec.new()
+        if torn.torn_tail_bytes > 0 {
+            parts.push("journal has ${torn.torn_tail_bytes} torn trailing byte(s) from an interrupted append".clone())
+        }
+        if working_stale {
+            parts.push("working.kdenlive is missing or out of date with the journal".clone())
+        }
+        if stale_temp_files.len() > 0 {
+            parts.push("${stale_temp_files.len()} stale temp file(s) from an interrupted write".clone())
+        }
+        if pending_autosave {
+            match autosave.clone() {
+                .Some(m) => {
+                    if autosave_current {
+                        parts.push("autosave at revision ${m.revision} matches the current project (leftover; can be cleared)".clone())
+                    } else {
+                        parts.push("autosave at revision ${m.revision} is behind the replayed revision ${revision} (the journal is newer)".clone())
+                    }
+                },
+                .None => parts.push("autosave data is present without its revision marker".clone()),
+            }
+        }
+        join_parts(parts, "; ".clone())
+    }
+    .Ok(PendingRecovery {
+        pending: pending,
+        autosave: autosave,
+        autosave_current: autosave_current,
+        torn_journal_bytes: torn.torn_tail_bytes,
+        stale_temp_files: stale_temp_files,
+        working_stale: working_stale,
+        note: note,
+    })
+}
+
+pub fn Session.recover(
+    s: Session,
+) -> Result<RecoverResult, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let registry = widevideo.host.lock.LockRegistry.new()
+    let guard = match widevideo.host.lock.lock_operation(mut registry, s.dir.clone()) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = recover_locked(s.clone())
+    widevideo.host.lock.release_lock(mut registry, move guard)
+    result
+}
+
+fn recover_locked(s: Session) -> Result<RecoverResult, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let torn_journal_bytes = match widevideo.host.journal.truncate_torn_tail(s.journal_path()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(widevideo.host.HostError.Session(
+            "cannot recover: ${widevideo.host.HostError.message(e)}".clone(),
+        )),
+    }
+    let stale_candidates = list_stale_temp_files(s.dir.clone())?
+    let stale_temp_files: Vec<str> = Vec.new()
+    for i in 0..stale_candidates.len() {
+        let name = stale_candidates[i].clone()
+        let path = std.path.join(s.dir.clone(), name.clone())
+        let removed: bool = try {
+            std.sys.Fs.remove(path.clone())?
+            true
+        } catch {
+            _ => false,
+        }
+        if removed {
+            stale_temp_files.push(name.clone())
+        }
+    }
+    let state = match Session.state(s.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(widevideo.host.HostError.Session(
+            "cannot recover: ${widevideo.host.HostError.message(e)}".clone(),
+        )),
+    }
+    let revision = widevideo.core.Engine.revision(state.engine.clone())
+    let journal_entries = state.entries.len()
+    let xml = materialize(
+        state.base_doc.clone(),
+        widevideo.core.Engine.project(state.engine.clone()),
+    )?
+    let working_was_stale = match read_text_opt(s.working_path()) {
+        .Some(text) => text != xml,
+        .None => true,
+    }
+    let working_rewritten = if working_was_stale {
+        widevideo.host.fsutil.atomic_write(s.working_path(), std.bytes.of_str(xml.clone()))?
+        true
+    } else {
+        false
+    }
+
+    let autosave_meta = read_autosave_meta(s.dir.clone())?
+    let autosave_file = std.path.join(s.dir.clone(), AUTOSAVE_FILE)
+    let autosave_revision: Option<u64> = Option.None
+    let autosave_archived: Option<str> = Option.None
+    if exists(autosave_file.clone()) || autosave_meta.is_some() {
+        if exists(autosave_file.clone()) {
+            let dir = std.path.join(s.dir.clone(), BACKUP_DIR)
+            try {
+                std.sys.Fs.make_dir_all(dir.clone())?
+            } catch {
+                err => return .Err(io_from("failed to create ${dir}", err)),
+            }
+            let label = match autosave_meta.clone() {
+                .Some(m) => "rev-${m.revision}",
+                .None => "unknown".clone(),
+            }
+            let target = std.path.join(dir.clone(), "autosave-${label}.kdenlive")
+            let suffix: u64 = 2
+            while exists(target.clone()) {
+                target = std.path.join(dir.clone(), "autosave-${label}-${suffix}.kdenlive")
+                suffix += 1
+            }
+            let renamed: bool = try {
+                std.sys.Fs.rename(autosave_file.clone(), target.clone())?
+                true
+            } catch {
+                _ => false,
+            }
+            if renamed {
+                autosave_archived = Option.Some(target.clone())
+            } else {
+                let _ = try { std.sys.Fs.remove(autosave_file.clone())? } catch { _ => () }
+            }
+        }
+        autosave_revision = match autosave_meta.clone() {
+            .Some(m) => Option.Some(m.revision),
+            .None => Option.None,
+        }
+        let meta_path = std.path.join(s.dir.clone(), AUTOSAVE_META_FILE)
+        let _ = try { std.sys.Fs.remove(meta_path.clone())? } catch { _ => () }
+    }
+
+    let recovered = torn_journal_bytes > 0
+        || working_rewritten
+        || stale_temp_files.len() > 0
+        || autosave_archived.is_some()
+        || autosave_revision.is_some()
+    let parts: Vec<str> = Vec.new()
+    if torn_journal_bytes > 0 {
+        parts.push("dropped ${torn_journal_bytes} torn trailing journal byte(s)".clone())
+    }
+    if stale_temp_files.len() > 0 {
+        parts.push("removed ${stale_temp_files.len()} stale temp file(s)".clone())
+    }
+    if working_rewritten {
+        parts.push("re-materialised working.kdenlive from base + journal".clone())
+    }
+    match autosave_revision {
+        .Some(rev) => parts.push("archived leftover autosave from revision ${rev} (journal is authoritative at revision ${revision})".clone()),
+        .None => (),
+    }
+    let detail = if parts.len() == 0 {
+        "session was already clean; nothing to recover".clone()
+    } else {
+        join_parts(parts, "; ".clone())
+    }
+    if recovered {
+        let data_entries: Vec<(str, std.json.Value)> = Vec.new()
+        data_entries.push(("torn_journal_bytes".clone(), std.json.Value.from_u64(torn_journal_bytes)))
+        data_entries.push(("working_rewritten".clone(), std.json.Value.Bool { value: working_rewritten }))
+        data_entries.push(("stale_temp_files".clone(), std.json.Value.from_u64(stale_temp_files.len())))
+        data_entries.push(("autosave_revision".clone(), opt_u64_to_json(autosave_revision)))
+        let fields = widevideo.host.events.EventFields {
+            revision: Option.Some(revision),
+            actor: Option.Some("recovery".clone()),
+            label: Option.Some("recover".clone()),
+            transaction_id: Option.None,
+            data: json_obj(data_entries),
+        }
+        match widevideo.host.events.append_event(s.dir.clone(), "session.recovered".clone(), fields) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    .Ok(RecoverResult {
+        recovered: recovered,
+        detail: detail,
+        revision: revision,
+        journal_entries: journal_entries,
+        torn_journal_bytes: torn_journal_bytes,
+        stale_temp_files: stale_temp_files,
+        working_rewritten: working_rewritten,
+        working_was_stale: working_was_stale,
+        autosave_revision: autosave_revision,
+        autosave_archived: autosave_archived,
+    })
+}
+
+pub fn Session.create_render_snapshot(
+    s: Session,
+) -> Result<(u64, str), widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let registry = widevideo.host.lock.LockRegistry.new()
+    let guard = match widevideo.host.lock.lock_operation(mut registry, s.dir.clone()) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = create_render_snapshot_locked(s.clone())
+    widevideo.host.lock.release_lock(mut registry, move guard)
+    result
+}
+
+fn create_render_snapshot_locked(
+    s: Session,
+) -> Result<(u64, str), widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let state = Session.state(s.clone())?
+    let revision = widevideo.core.Engine.revision(state.engine.clone())
+    let xml = materialize(
+        state.base_doc.clone(),
+        widevideo.core.Engine.project(state.engine.clone()),
+    )?
+    let stamp = widevideo.host.journal.now_unix()
+    let pid = std.sys.Process.pid().to_u64()
+    let rev_pad = pad_u64(revision, 6)
+    let name = "render-snapshot-r${rev_pad}-${stamp}-${pid}.kdenlive"
+    let n: u64 = 2
+    while exists(std.path.join(s.dir.clone(), name.clone())) {
+        name = "render-snapshot-r${rev_pad}-${stamp}-${pid}-${n}.kdenlive"
+        n += 1
+    }
+    let path = std.path.join(s.dir.clone(), name.clone())
+    widevideo.host.fsutil.atomic_write(path.clone(), std.bytes.of_str(xml.clone()))?
+    .Ok((revision, name.clone()))
+}
+
+pub fn Session.create_snapshot(
+    s: Session,
+    name_in: str,
+    note_in: str,
+) -> Result<SnapshotInfo, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let registry = widevideo.host.lock.LockRegistry.new()
+    let guard = match widevideo.host.lock.lock_operation(mut registry, s.dir.clone()) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = create_snapshot_locked(s.clone(), name_in.clone(), note_in.clone())
+    widevideo.host.lock.release_lock(mut registry, move guard)
+    result
+}
+
+fn create_snapshot_locked(
+    s: Session,
+    name_in: str,
+    note_in: str,
+) -> Result<SnapshotInfo, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let name = std.text.trim(name_in.clone())
+    if name.len() == 0 {
+        return .Err(widevideo.host.HostError.Session("snapshot name must not be empty".clone()))
+    }
+    let note = std.text.trim(note_in.clone())
+    let state = Session.state(s.clone())?
+    let revision = widevideo.core.Engine.revision(state.engine.clone())
+    let xml = materialize(
+        state.base_doc.clone(),
+        widevideo.core.Engine.project(state.engine.clone()),
+    )?
+    let dir = std.path.join(s.dir.clone(), SNAPSHOT_DIR)
+    try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+    } catch {
+        err => return .Err(io_from("failed to create ${dir}", err)),
+    }
+    let stamp = widevideo.host.journal.now_unix()
+    let slug_raw = ""
+    for ch in name.chars() {
+        if (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) {
+            std.text.push_char(mut slug_raw, std.text.lower_char(ch))
+        } else {
+            std.text.push_char(mut slug_raw, std.text.Char(45))
+        }
+    }
+    let slug_trimmed = std.text.trim_matches(slug_raw.clone(), "-".clone())
+    let slug = if slug_trimmed.len() == 0 { "snapshot".clone() } else { slug_trimmed.clone() }
+    let id = "${stamp}-${slug}"
+    let n: u64 = 2
+    while exists(std.path.join(dir.clone(), "${id}.kdenlive")) {
+        id = "${stamp}-${slug}-${n}"
+        n += 1
+    }
+    let path = std.path.join(dir.clone(), "${id}.kdenlive")
+    widevideo.host.fsutil.atomic_write(path.clone(), std.bytes.of_str(xml.clone()))?
+    let meta = SnapshotMeta {
+        id: id.clone(),
+        name: name.clone(),
+        note: note.clone(),
+        revision: revision,
+        created_at: stamp,
+    }
+    let meta_json = std.json.encode_pretty(snapshot_meta_to_json(meta.clone()))
+    widevideo.host.fsutil.atomic_write(std.path.join(dir.clone(), "${id}.json"), std.bytes.of_str(meta_json))?
+    let data_entries: Vec<(str, std.json.Value)> = Vec.new()
+    data_entries.push(("snapshot_id".clone(), std.json.Value.Str { value: id.clone() }))
+    data_entries.push(("bytes".clone(), std.json.Value.from_u64(xml.len())))
+    let fields = widevideo.host.events.EventFields {
+        revision: Option.Some(revision),
+        actor: Option.Some("snapshot".clone()),
+        label: Option.Some("snapshot ${name}"),
+        transaction_id: Option.None,
+        data: json_obj(data_entries),
+    }
+    match widevideo.host.events.append_event(s.dir.clone(), "session.snapshot".clone(), fields) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    .Ok(SnapshotInfo {
+        id: id.clone(),
+        name: name.clone(),
+        note: note.clone(),
+        revision: revision,
+        created_at: stamp,
+        bytes: xml.len(),
+        path: path.clone(),
+    })
+}
+
+pub fn Session.list_snapshots(
+    s: Session,
+) -> Result<Vec<SnapshotInfo>, widevideo.host.HostError> needs { std.sys.Fs } {
+    let dir = std.path.join(s.dir.clone(), SNAPSHOT_DIR)
+    let listed: Result<Vec<std.sys.DirEntry>, widevideo.host.HostError> = try {
+        .Ok(std.sys.Fs.list(dir.clone())?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => .Ok(Vec.new()),
+        std.sys.IoError { kind: k, path: p } => .Err(io_from(
+            "failed to read ${dir}",
+            std.sys.IoError { kind: k, path: p },
+        )),
+    }
+    let entries = match listed {
+        .Ok(v) => v.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let out: Vec<SnapshotInfo> = Vec.new()
+    for i in 0..entries.len() {
+        let path = std.path.join(dir.clone(), entries[i].name.clone())
+        let is_kdenlive = match path_extension_opt(path.clone()) {
+            .Some(ext) => ext == "kdenlive",
+            .None => false,
+        }
+        if !is_kdenlive {
+            continue
+        }
+        let id = file_stem_of(path.clone())
+        let meta: Option<SnapshotMeta> = match read_json_opt(std.path.join(dir.clone(), "${id}.json")) {
+            .Some(v) => snapshot_meta_from_json(v),
+            .None => Option.None,
+        }
+        let byte_len: u64 = try {
+            std.sys.Fs.stat(path.clone())?.len
+        } catch {
+            _ => 0,
+        }
+        let meta_name = id.clone()
+        let meta_note = "".clone()
+        let meta_revision: u64 = 0
+        let meta_created: u64 = 0
+        match meta {
+            .Some(m) => {
+                meta_name = m.name.clone()
+                meta_note = m.note.clone()
+                meta_revision = m.revision
+                meta_created = m.created_at
+            },
+            .None => (),
+        }
+        out.push(SnapshotInfo {
+            id: id.clone(),
+            name: meta_name.clone(),
+            note: meta_note.clone(),
+            revision: meta_revision,
+            created_at: meta_created,
+            bytes: byte_len,
+            path: path.clone(),
+        })
+    }
+    out.sort_by { a, b =>
+        std.Ord.cmp(b.created_at, a.created_at)
+            .then(std.text.cmp(b.id.clone(), a.id.clone()))
+    }
+    .Ok(out.clone())
+}
+
+pub fn Session.restore_snapshot(
+    s: Session,
+    id: str,
+    out_dir: str,
+) -> Result<Session, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let snapshots = Session.list_snapshots(s.clone())?
+    let found: Option<SnapshotInfo> = Option.None
+    for i in 0..snapshots.len() {
+        if snapshots[i].id == id {
+            found = Option.Some(snapshots[i].clone())
+        }
+    }
+    let snap = match found {
+        .Some(sn) => sn.clone(),
+        .None => return .Err(widevideo.host.HostError.Session("snapshot '${id}' not found".clone())),
+    }
+    restore_from_project_file(s.clone(), snap.path.clone(), out_dir.clone())
+}
+
+pub fn Session.restore_backup(
+    s: Session,
+    name: str,
+    out_dir: str,
+) -> Result<Session, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let plain = name.len() > 0
+        && name != "."
+        && name != ".."
+        && !std.text.contains(name.clone(), "/".clone())
+        && !std.text.contains(name.clone(), "\\".clone())
+        && !std.text.contains(name.clone(), ":".clone())
+    if !plain {
+        return .Err(widevideo.host.HostError.Session(
+            "invalid backup name '${name}' (expected a plain file name)".clone(),
+        ))
+    }
+    let backups_dir = std.path.join(s.dir.clone(), BACKUP_DIR)
+    let backup_path = std.path.join(backups_dir.clone(), name.clone())
+    if !is_file(backup_path.clone()) {
+        return .Err(widevideo.host.HostError.Session(
+            "backup '${name}' not found in ${backups_dir}".clone(),
+        ))
+    }
+    restore_from_project_file(s.clone(), backup_path.clone(), out_dir.clone())
+}
+
+fn restore_from_project_file(
+    s: Session,
+    project_path: str,
+    out_dir: str,
+) -> Result<Session, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let restored = Session.init(project_path.clone(), out_dir.clone())?
+    match Session.source_dir(s.clone()) {
+        .Some(source_dir) => {
+            let meta_path = std.path.join(out_dir.clone(), META_FILE)
+            let text: Option<str> = read_text_opt(meta_path.clone())
+            match text {
+                .Some(t) => {
+                    match parse_json_opt(t.clone()) {
+                        .Some(v) => {
+                            match session_meta_from_json(v) {
+                                .Some(m) => {
+                                    let updated = SessionMeta {
+                                        format: m.format.clone(),
+                                        created_at: m.created_at,
+                                        base_project: m.base_project.clone(),
+                                        source_dir: Option.Some(source_dir.clone()),
+                                    }
+                                    let meta_json = std.json.encode_pretty(session_meta_to_json(updated.clone()))
+                                    widevideo.host.fsutil.atomic_write(meta_path.clone(), std.bytes.of_str(meta_json))?
+                                },
+                                .None => (),
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    .Ok(restored.clone())
+}
+
+pub fn Session.list_backups(
+    s: Session,
+) -> Result<Vec<str>, widevideo.host.HostError> needs { std.sys.Fs } {
+    let dir = std.path.join(s.dir.clone(), BACKUP_DIR)
+    let listed: Result<Vec<std.sys.DirEntry>, widevideo.host.HostError> = try {
+        .Ok(std.sys.Fs.list(dir.clone())?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => .Ok(Vec.new()),
+        std.sys.IoError { kind: k, path: p } => .Err(io_from(
+            "failed to read ${dir}",
+            std.sys.IoError { kind: k, path: p },
+        )),
+    }
+    let entries = match listed {
+        .Ok(v) => v.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let out: Vec<str> = Vec.new()
+    for i in 0..entries.len() {
+        let path = std.path.join(dir.clone(), entries[i].name.clone())
+        if is_file(path.clone()) {
+            out.push(entries[i].name.clone())
+        }
+    }
+    .Ok(sort_strings(out.clone()))
+}
+
+fn list_save_backups(dir: str, stem: str) -> Vec<SaveBackup> needs { std.sys.Fs } {
+    let out: Vec<SaveBackup> = Vec.new()
+    let prefix = "${stem}.backup-"
+    let listed: Option<Vec<std.sys.DirEntry>> = try {
+        Option.Some(std.sys.Fs.list(dir.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let entries = match listed {
+        .Some(v) => v.clone(),
+        .None => return out.clone(),
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if !std.text.starts_with(name.clone(), prefix.clone()) {
+            continue
+        }
+        let rest = name[prefix.len()..].clone()
+        let segments = std.text.split(rest.clone(), ".".clone())
+        let digits = if segments.len() > 0 { segments[0].clone() } else { "".clone() }
+        let generation: Option<u64> = try {
+            Option.Some(std.text.parse_u64(digits.clone())?)
+        } catch {
+            _ => Option.None,
+        }
+        out.push(SaveBackup {
+            path: std.path.join(dir.clone(), name.clone()),
+            generation: generation,
+        })
+    }
+    out.clone()
+}
+
+fn read_autosave_meta(dir: str) -> Result<Option<AutosaveMeta>, widevideo.host.HostError> needs { std.sys.Fs } {
+    let path = std.path.join(dir.clone(), AUTOSAVE_META_FILE)
+    let loaded: Result<Option<str>, widevideo.host.HostError> = try {
+        .Ok(Option.Some(std.sys.Fs.read_text(path.clone())?))
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => .Ok(Option.None),
+        std.sys.IoError { kind: _, path: _ } => .Err(widevideo.host.HostError.Io {
+            context: "failed to read ${path}",
+            source: "I/O error",
+        }),
+        std.Malformed { .. } => .Err(widevideo.host.HostError.Io {
+            context: "failed to read ${path}",
+            source: "stream did not contain valid UTF-8",
+        }),
+    }
+    let text = match loaded {
+        .Ok(v) => v.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    match text {
+        .Some(t) => {
+            match parse_json_opt(t.clone()) {
+                .Some(v) => {
+                    match autosave_meta_from_json(v) {
+                        .Some(m) => .Ok(Option.Some(m.clone())),
+                        .None => .Err(widevideo.host.HostError.Session("invalid ${path}: bad autosave meta".clone())),
+                    }
+                },
+                .None => .Err(widevideo.host.HostError.Session("invalid ${path}: bad autosave meta".clone())),
+            }
+        },
+        .None => .Ok(Option.None),
+    }
+}
+
+fn list_stale_temp_files(dir: str) -> Result<Vec<str>, widevideo.host.HostError> needs { std.sys.Fs } {
+    let listed: Result<Vec<std.sys.DirEntry>, widevideo.host.HostError> = try {
+        .Ok(std.sys.Fs.list(dir.clone())?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => .Ok(Vec.new()),
+        std.sys.IoError { kind: k, path: p } => .Err(io_from(
+            "failed to read ${dir}",
+            std.sys.IoError { kind: k, path: p },
+        )),
+    }
+    let entries = match listed {
+        .Ok(v) => v.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let out: Vec<str> = Vec.new()
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if std.text.contains(name.clone(), ".tmp-".clone()) && entries[i].kind == std.sys.FileKind.File {
+            out.push(name.clone())
+        }
+    }
+    .Ok(sort_strings(out.clone()))
+}
+
+fn project_duration(project: widevideo.core.Project) -> widevideo.core.Frame {
+    let end = widevideo.core.FRAME_ZERO
+    for ti in 0..project.sequence.tracks.len() {
+        let track = project.sequence.tracks[ti].clone()
+        for ci in 0..track.clips.len() {
+            let c_end = widevideo.core.Clip.end(track.clips[ci].clone())
+            if c_end.raw > end.raw {
+                end = c_end.clone()
+            }
+        }
+    }
+    end.clone()
+}
+
+fn materialize(
+    base_doc: widevideo.project.XmlDocument,
+    project: widevideo.core.Project,
+) -> Result<str, widevideo.host.HostError> {
+    let doc = base_doc.clone()
+    let report = match widevideo.project.sync_kdenlive(mut doc, project.clone()) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(widevideo.host.HostError.Project(e.clone())),
+    }
+    let xml = widevideo.project.XmlDocument.serialize(doc.clone())
+    let imported = match widevideo.project.import_kdenlive(xml.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(widevideo.host.HostError.Project(e.clone())),
+    }
+    if !same_model(project.clone(), imported.project.clone()) {
+        return .Err(widevideo.host.HostError.Session(
+            "materialised XML does not re-import to the same model (${describe_diff(project.clone(), imported.project.clone())})".clone(),
+        ))
+    }
+    .Ok(xml.clone())
+}
+
+fn strip_producer(project: widevideo.core.Project) -> widevideo.core.Project {
+    let out = project.clone()
+    for i in 0..out.bin.len() {
+        let extra = out.bin[i].extra.clone()
+        let _ = extra.remove("widevideo:producer".clone())
+        out.bin[i].extra = extra
+    }
+    out
+}
+
+fn same_model(expected: widevideo.core.Project, actual: widevideo.core.Project) -> bool {
+    if expected == actual {
+        return true
+    }
+    strip_producer(expected.clone()) == strip_producer(actual.clone())
+}
+
+fn opt_debug(v: Option<str>) -> str {
+    match v {
+        .Some(s) => "Some(\"${s}\")",
+        .None => "None".clone(),
+    }
+}
+
+fn describe_diff(expected: widevideo.core.Project, actual: widevideo.core.Project) -> str {
+    let parts: Vec<str> = Vec.new()
+    if expected.revision != actual.revision {
+        parts.push("revision ${expected.revision} vs ${actual.revision}".clone())
+    }
+    if expected.id != actual.id {
+        parts.push("project id ${expected.id} vs ${actual.id}".clone())
+    }
+    if expected.sequence.tracks.len() != actual.sequence.tracks.len() {
+        parts.push("tracks ${expected.sequence.tracks.len()} vs ${actual.sequence.tracks.len()}".clone())
+    } else {
+        for ti in 0..expected.sequence.tracks.len() {
+            let a = expected.sequence.tracks[ti].clone()
+            let b = actual.sequence.tracks[ti].clone()
+            if a.id != b.id {
+                parts.push("track id ${a.id} vs ${b.id}".clone())
+                break
+            }
+            if a.clips.len() != b.clips.len() {
+                parts.push("track ${a.id} clips ${a.clips.len()} vs ${b.clips.len()}".clone())
+            }
+            let clip_count = if a.clips.len() < b.clips.len() { a.clips.len() } else { b.clips.len() }
+            for ci in 0..clip_count {
+                let ca = a.clips[ci].clone()
+                let cb = b.clips[ci].clone()
+                if ca != cb {
+                    parts.push("track ${a.id} clip (id ${ca.id}, start ${ca.start.get()}, dur ${ca.duration.get()}, in ${ca.source_in.get()}, source ${opt_debug(ca.source_id.clone())}/${opt_debug(ca.resource.clone())}) vs (id ${cb.id}, start ${cb.start.get()}, dur ${cb.duration.get()}, in ${cb.source_in.get()}, source ${opt_debug(cb.source_id.clone())}/${opt_debug(cb.resource.clone())})".clone())
+                    break
+                }
+            }
+        }
+    }
+    if expected.bin != actual.bin {
+        parts.push("bin ${expected.bin.len()} vs ${actual.bin.len()} sources".clone())
+        let bin_count = if expected.bin.len() < actual.bin.len() { expected.bin.len() } else { actual.bin.len() }
+        for si in 0..bin_count {
+            let a = expected.bin[si].clone()
+            let b = actual.bin[si].clone()
+            if a != b {
+                parts.push("source (id ${a.id}, service ${a.service}, resource ${a.resource}) vs (id ${b.id}, service ${b.service}, resource ${b.resource})".clone())
+                break
+            }
+        }
+    }
+    if parts.len() == 0 {
+        "field mismatch outside the timeline summary".clone()
+    } else {
+        join_parts(parts, "; ".clone())
+    }
+}
