@@ -1,0 +1,31 @@
+namespace widevideo.project
+
+// Errors from the .kdenlive XML bridge. Mirrors crates/widevideo-project/src/error.rs.
+
+@derive(Eq)
+pub enum ProjectError {
+    Model(widevideo.core.ModelError)
+    Bridge(str)
+    Io { context: str, source: str }
+    Xml(str)
+    Utf8(str)
+    UnexpectedRoot(str)
+    MissingRoot
+}
+
+/// Human-readable message matching the Rust ProjectError Display output.
+pub fn ProjectError.message(err: ProjectError) -> str {
+    match err {
+        .Model(e) => widevideo.core.ModelError.message(e),
+        .Bridge(reason) => "$reason",
+        .Io { context, source } => "I/O error ($context): $source",
+        .Xml(reason) => "XML parse error: $reason",
+        .Utf8(reason) => "project XML is not valid UTF-8: $reason",
+        .UnexpectedRoot(name) => "unexpected root element: expected <mlt>, found <$name>",
+        .MissingRoot => "project has no <mlt> root",
+    }
+}
+
+pub fn project_error_io(context: str, source: str) -> ProjectError {
+    ProjectError.Io { context: context.clone(), source: source.clone() }
+}

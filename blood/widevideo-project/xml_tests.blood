@@ -1,0 +1,55 @@
+namespace widevideo.project
+
+// Tests ported from crates/widevideo-project/src/xml.rs.
+
+fn xml_sample() -> str {
+    r#"<?xml version='1.0' encoding='utf-8'?>
+<mlt LC_NUMERIC="C" version="7.7.0" root="/tmp/x">
+ <!-- keep me -->
+ <profile width="1920" height="1080" frame_rate_num="25" frame_rate_den="1"/>
+ <playlist id="main_bin">
+  <property name="notes">line 1 &amp; line &lt;2&gt;
+second line</property>
+  <property name="kdenlive:empty"/>
+  <entry producer="p0" in="00:00:00.000" out="00:00:01.000"><property name="x">y</property></entry>
+ </playlist>
+ <unknown foo="bar"><nested a="1"/></unknown>
+</mlt>"#
+}
+
+test "roundtrip_is_semantically_identical" {
+    let result = roundtrip(xml_sample()).value()?
+    assert result.canonical_equal
+    let doc = XmlDocument.parse(result.xml.clone()).value()?
+    assert XmlDocument.root_name(doc.clone()) == "mlt"
+    assert XmlElement.attr(doc.root.clone(), "version") == .Some("7.7.0")
+    let unknown = XmlElement.child(doc.root.clone(), "unknown").get()?
+    assert XmlElement.attr(unknown.clone(), "foo") == .Some("bar")
+    let bin = XmlElement.child(doc.root.clone(), "playlist").get()?
+    assert XmlElement.property(bin.clone(), "notes") == .Some("line 1 & line <2>\nsecond line")
+    assert XmlElement.property(bin.clone(), "kdenlive:empty") == .Some("")
+    assert XmlElement.property(bin.clone(), "missing").is_none()
+}
+
+test "canonical_form_ignores_formatting_and_attr_order" {
+    let a = r#"<a x="1" y="2"><b>hi</b></a>"#
+    let b = "<?xml version=\"1.0\"?>\n<a y=\"2\" x=\"1\">\n  <b>hi</b>\n</a>\n"
+    assert canonicalize(a).value()? == canonicalize(b).value()?
+}
+
+test "comments_are_preserved" {
+    let result = roundtrip(xml_sample()).value()?
+    assert std.text.contains(result.xml.clone(), "<!-- keep me -->")
+}
+
+test "property_edits_preserve_unknown_nodes" {
+    let doc = XmlDocument.parse(xml_sample()).value()?
+    let root = doc.root.clone()
+    XmlElement.set_property(mut root, "widevideo:id", "p-1")
+    doc.root = root.clone()
+    let xml = XmlDocument.serialize(doc.clone())
+    let reparsed = XmlDocument.parse(xml.clone()).value()?
+    assert XmlElement.property(reparsed.root.clone(), "widevideo:id") == .Some("p-1")
+    let unknown = XmlElement.child(reparsed.root.clone(), "unknown").get()?
+    assert XmlElement.attr(unknown.clone(), "foo") == .Some("bar")
+}

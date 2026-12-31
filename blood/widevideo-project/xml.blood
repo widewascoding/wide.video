@@ -1,0 +1,942 @@
+namespace widevideo.project
+
+// Order-preserving XML DOM for .kdenlive files. Port of
+// crates/widevideo-project/src/xml.rs (roxmltree replaced by a small parser
+// that accepts the XML subset Kdenlive writes and preserves unknown nodes).
+
+@derive(Eq)
+pub struct XmlDocument {
+    pub declaration: Option<str>
+    pub prolog: Vec<XmlNode>
+    pub root: XmlElement
+    pub epilog: Vec<XmlNode>
+}
+
+@derive(Eq)
+pub struct XmlElement {
+    pub name: str
+    pub attrs: Vec<(str, str)>
+    pub children: Vec<XmlNode>
+}
+
+@derive(Eq)
+pub enum XmlNode {
+    Element(XmlElement)
+    Text(str)
+    Comment(str)
+    ProcessingInstruction { target: str, value: str }
+}
+
+struct XmlParser {
+    input: str
+    pos: u64
+}
+
+fn xml_strip_bom(input: str) -> str {
+    if std.text.starts_with(input, "\u{feff}") {
+        input[3..].clone()
+    } else {
+        input.clone()
+    }
+}
+
+fn xml_normalize_newlines(input: str) -> str {
+    let no_crlf = std.text.replace(input, "\r\n", "\n")
+    std.text.replace(no_crlf, "\r", "\n")
+}
+
+fn xml_is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn xml_matches(p: XmlParser, needle: str) -> bool {
+    if p.pos + needle.len() > p.input.len() {
+        return false
+    }
+    std.text.matches_at(p.input, p.pos, needle)
+}
+
+fn xml_skip_ws(mut p: XmlParser) {
+    while p.pos < p.input.len() && xml_is_space(p.input.byte(p.pos)) {
+        p.pos += 1
+    }
+}
+
+fn xml_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len() == 0 || from + needle.len() > s.len() {
+        return .None
+    }
+    let i = from
+    while i + needle.len() <= s.len() {
+        if std.text.matches_at(s, i, needle) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn xml_parse_name(mut p: XmlParser) -> Result<str, ProjectError> {
+    let start = p.pos
+    while p.pos < p.input.len() {
+        let b = p.input.byte(p.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 62 || b == 47 || b == 61 || b == 60 || b == 63 {
+            break
+        }
+        p.pos += 1
+    }
+    if p.pos == start {
+        return .Err(.Xml("expected an XML name"))
+    }
+    .Ok(p.input[start..p.pos].clone())
+}
+
+fn xml_parse_attr_name(mut p: XmlParser) -> Result<str, ProjectError> {
+    let start = p.pos
+    while p.pos < p.input.len() {
+        let b = p.input.byte(p.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 61 || b == 62 || b == 47 {
+            break
+        }
+        p.pos += 1
+    }
+    if p.pos == start {
+        return .Err(.Xml("expected an attribute name"))
+    }
+    .Ok(p.input[start..p.pos].clone())
+}
+
+fn xml_parse_u32_digits(digits: str, hex: bool) -> Option<u32> {
+    if digits.len() == 0 {
+        return .None
+    }
+    let base: u32 = if hex { 16 } else { 10 }
+    let value: u32 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        let digit: u32 = if b >= 48 && b <= 57 {
+            (b - 48).to_u32()
+        } else if hex && b >= 97 && b <= 102 {
+            (b - 97 + 10).to_u32()
+        } else if hex && b >= 65 && b <= 70 {
+            (b - 65 + 10).to_u32()
+        } else {
+            return .None
+        }
+        if digit >= base {
+            return .None
+        }
+        value = value * base + digit
+    }
+    .Some(value)
+}
+
+fn xml_decode_entities(raw: str) -> Result<str, ProjectError> {
+    if !std.text.contains(raw, "&") {
+        return .Ok(raw.clone())
+    }
+    let out = ""
+    let chunk = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == 38 {
+            if i > chunk {
+                out.push(raw[chunk..i].clone())
+            }
+            let semi: Option<u64> = .None
+            let j = i + 1
+            while j < raw.len() {
+                if raw.byte(j) == 59 {
+                    semi = .Some(j)
+                    break
+                }
+                j += 1
+            }
+            let end = match semi {
+                .Some(e) => e,
+                .None => return .Err(.Xml("unterminated entity reference")),
+            }
+            let entity = raw[i + 1..end].clone()
+            if entity == "amp" {
+                out.push("&")
+            } else if entity == "lt" {
+                out.push("<")
+            } else if entity == "gt" {
+                out.push(">")
+            } else if entity == "quot" {
+                out.push("\"")
+            } else if entity == "apos" {
+                out.push("'")
+            } else if std.text.starts_with(entity, "#x") || std.text.starts_with(entity, "#X") {
+                let code: Option<u32> = xml_parse_u32_digits(entity[2..].clone(), true)
+                match code {
+                    .Some(v) => {
+                        if v > 1114111 {
+                            return .Err(.Xml("character reference out of range"))
+                        }
+                        std.text.push_scalar(mut out, v)
+                    },
+                    .None => return .Err(.Xml("malformed character reference")),
+                }
+            } else if std.text.starts_with(entity, "#") {
+                let code: Option<u32> = xml_parse_u32_digits(entity[1..].clone(), false)
+                match code {
+                    .Some(v) => {
+                        if v > 1114111 {
+                            return .Err(.Xml("character reference out of range"))
+                        }
+                        std.text.push_scalar(mut out, v)
+                    },
+                    .None => return .Err(.Xml("malformed character reference")),
+                }
+            } else {
+                return .Err(.Xml("unknown entity &$entity;"))
+            }
+            i = end + 1
+            chunk = i
+        } else {
+            i += 1
+        }
+    }
+    if chunk < raw.len() {
+        out.push(raw[chunk..].clone())
+    }
+    .Ok(out)
+}
+
+fn xml_normalize_attr(raw: str) -> str {
+    let out = ""
+    let chunk = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 9 || b == 10 || b == 13 {
+            if i > chunk {
+                out.push(raw[chunk..i].clone())
+            }
+            out.push(" ")
+            chunk = i + 1
+        }
+        i += 1
+    }
+    if chunk < raw.len() {
+        out.push(raw[chunk..].clone())
+    }
+    out
+}
+
+fn xml_parse_comment(mut p: XmlParser) -> Result<XmlNode, ProjectError> {
+    p.pos += 4
+    match xml_find_from(p.input, "-->", p.pos) {
+        .Some(end) => {
+            let text = p.input[p.pos..end].clone()
+            p.pos = end + 3
+            .Ok(XmlNode.Comment(text.clone()))
+        },
+        .None => .Err(.Xml("unterminated comment")),
+    }
+}
+
+fn xml_parse_pi(mut p: XmlParser) -> Result<XmlNode, ProjectError> {
+    p.pos += 2
+    let target = xml_parse_name(mut p)?
+    let before = p.pos
+    xml_skip_ws(mut p)
+    let has_space = p.pos > before
+    match xml_find_from(p.input, "?>", p.pos) {
+        .Some(end) => {
+            let raw = p.input[p.pos..end].clone()
+            let value = if has_space { std.text.trim_end(raw) } else { "" }
+            p.pos = end + 2
+            .Ok(XmlNode.ProcessingInstruction {
+                target: target.clone(),
+                value: value.clone(),
+            })
+        },
+        .None => .Err(.Xml("unterminated processing instruction")),
+    }
+}
+
+fn xml_skip_declaration(mut p: XmlParser) -> Result<(), ProjectError> {
+    match xml_find_from(p.input, ">", p.pos) {
+        .Some(end) => {
+            p.pos = end + 1
+            .Ok(())
+        },
+        .None => .Err(.Xml("unterminated declaration")),
+    }
+}
+
+fn xml_parse_element(mut p: XmlParser) -> Result<XmlElement, ProjectError> {
+    p.pos += 1
+    let name = xml_parse_name(mut p)?
+    let attrs: Vec<(str, str)> = Vec.new()
+    let self_closing = false
+    while true {
+        xml_skip_ws(mut p)
+        if p.pos >= p.input.len() {
+            return .Err(.Xml("unexpected end of input in a tag"))
+        }
+        let b = p.input.byte(p.pos)
+        if b == 47 {
+            p.pos += 1
+            if p.pos >= p.input.len() || p.input.byte(p.pos) != 62 {
+                return .Err(.Xml("expected '>' after '/'"))
+            }
+            p.pos += 1
+            self_closing = true
+            break
+        }
+        if b == 62 {
+            p.pos += 1
+            break
+        }
+        let attr_name = xml_parse_attr_name(mut p)?
+        xml_skip_ws(mut p)
+        if p.pos >= p.input.len() || p.input.byte(p.pos) != 61 {
+            return .Err(.Xml("expected '=' after attribute name"))
+        }
+        p.pos += 1
+        xml_skip_ws(mut p)
+        if p.pos >= p.input.len() {
+            return .Err(.Xml("missing attribute value"))
+        }
+        let quote = p.input.byte(p.pos)
+        if quote != 34 && quote != 39 {
+            return .Err(.Xml("attribute value must be quoted"))
+        }
+        p.pos += 1
+        let start = p.pos
+        let found = false
+        while p.pos < p.input.len() {
+            if p.input.byte(p.pos) == quote {
+                found = true
+                break
+            }
+            p.pos += 1
+        }
+        if !found {
+            return .Err(.Xml("unterminated attribute value"))
+        }
+        let raw = p.input[start..p.pos].clone()
+        p.pos += 1
+        let decoded = xml_decode_entities(xml_normalize_attr(raw))?
+        attrs.push((attr_name.clone(), decoded.clone()))
+    }
+    let children: Vec<XmlNode> = Vec.new()
+    if self_closing {
+        return .Ok(XmlElement { name: name.clone(), attrs: attrs.clone(), children: children.clone() })
+    }
+    while true {
+        if p.pos >= p.input.len() {
+            return .Err(.Xml("unclosed element <$name>"))
+        }
+        let b = p.input.byte(p.pos)
+        if b == 60 {
+            if xml_matches(p, "</") {
+                p.pos += 2
+                let close = xml_parse_name(mut p)?
+                xml_skip_ws(mut p)
+                if p.pos >= p.input.len() || p.input.byte(p.pos) != 62 {
+                    return .Err(.Xml("expected '>' in closing tag"))
+                }
+                p.pos += 1
+                if close != name {
+                    return .Err(.Xml("mismatched closing tag </$close> for <$name>"))
+                }
+                break
+            } else if xml_matches(p, "<!--") {
+                let node = xml_parse_comment(mut p)?
+                children.push(node.clone())
+            } else if xml_matches(p, "<![CDATA[") {
+                p.pos += 9
+                match xml_find_from(p.input, "]]>", p.pos) {
+                    .Some(end) => {
+                        let text = p.input[p.pos..end].clone()
+                        p.pos = end + 3
+                        children.push(XmlNode.Text(text.clone()))
+                    },
+                    .None => return .Err(.Xml("unterminated CDATA section")),
+                }
+            } else if xml_matches(p, "<?") {
+                let node = xml_parse_pi(mut p)?
+                children.push(node.clone())
+            } else if xml_matches(p, "<!") {
+                xml_skip_declaration(mut p)?
+            } else {
+                let child = xml_parse_element(mut p)?
+                children.push(XmlNode.Element(child.clone()))
+            }
+        } else {
+            let start = p.pos
+            while p.pos < p.input.len() && p.input.byte(p.pos) != 60 {
+                p.pos += 1
+            }
+            let raw = p.input[start..p.pos].clone()
+            let decoded = xml_decode_entities(raw)?
+            children.push(XmlNode.Text(decoded.clone()))
+        }
+    }
+    .Ok(XmlElement { name: name.clone(), attrs: attrs.clone(), children: children.clone() })
+}
+
+fn extract_declaration(input: str) -> Option<str> {
+    let trimmed = std.text.trim_start(xml_strip_bom(input))
+    if !std.text.starts_with(trimmed, "<?xml") {
+        return .None
+    }
+    match xml_find_from(trimmed, "?>", 0) {
+        .Some(end) => .Some(trimmed[..end + 2].clone()),
+        .None => .None,
+    }
+}
+
+pub fn XmlDocument.parse(input: str) -> Result<XmlDocument, ProjectError> {
+    let declaration = extract_declaration(input)
+    let normalized = xml_normalize_newlines(xml_strip_bom(input))
+    let p = XmlParser { input: normalized.clone(), pos: 0 }
+    let prolog: Vec<XmlNode> = Vec.new()
+    let epilog: Vec<XmlNode> = Vec.new()
+    let root: Option<XmlElement> = .None
+    while true {
+        xml_skip_ws(mut p)
+        if p.pos >= p.input.len() {
+            break
+        }
+        if xml_matches(p, "<?xml") {
+            match xml_find_from(p.input, "?>", p.pos) {
+                .Some(end) => p.pos = end + 2,
+                .None => return .Err(.Xml("unterminated XML declaration")),
+            }
+            continue
+        }
+        if xml_matches(p, "<!--") {
+            let node = xml_parse_comment(mut p)?
+            if root is .None {
+                prolog.push(node.clone())
+            } else {
+                epilog.push(node.clone())
+            }
+        } else if xml_matches(p, "<?") {
+            let node = xml_parse_pi(mut p)?
+            if root is .None {
+                prolog.push(node.clone())
+            } else {
+                epilog.push(node.clone())
+            }
+        } else if xml_matches(p, "<![CDATA[") {
+            return .Err(.Xml("CDATA outside of the root element"))
+        } else if xml_matches(p, "<!") {
+            xml_skip_declaration(mut p)?
+        } else if p.input.byte(p.pos) == 60 {
+            if root is .Some(_) {
+                return .Err(.Xml("multiple root elements"))
+            }
+            let el = xml_parse_element(mut p)?
+            root = .Some(el)
+        } else {
+            let start = p.pos
+            while p.pos < p.input.len() && p.input.byte(p.pos) != 60 {
+                p.pos += 1
+            }
+            let raw = p.input[start..p.pos].clone()
+            if std.text.trim(raw).len() > 0 {
+                return .Err(.Xml("unexpected text outside the root element"))
+            }
+        }
+    }
+    match root {
+        .Some(r) => .Ok(XmlDocument {
+            declaration: declaration.clone(),
+            prolog: prolog.clone(),
+            root: r.clone(),
+            epilog: epilog.clone(),
+        }),
+        .None => .Err(.MissingRoot),
+    }
+}
+
+pub fn XmlElement.new(name: str) -> XmlElement {
+    XmlElement {
+        name: name.clone(),
+        attrs: Vec.new(),
+        children: Vec.new(),
+    }
+}
+
+pub fn XmlElement.attr(el: XmlElement, name: str) -> Option<str> {
+    for i in 0..el.attrs.len() {
+        if el.attrs[i].0 == name {
+            return .Some(el.attrs[i].1.clone())
+        }
+    }
+    .None
+}
+
+pub fn XmlElement.set_attr(mut el: XmlElement, name: str, value: str) {
+    for i in 0..el.attrs.len() {
+        if el.attrs[i].0 == name {
+            el.attrs[i].1 = value.clone()
+            return
+        }
+    }
+    el.attrs.push((name.clone(), value.clone()))
+}
+
+pub fn XmlElement.remove_attr(mut el: XmlElement, name: str) -> Option<str> {
+    let found: Option<u64> = .None
+    for i in 0..el.attrs.len() {
+        if el.attrs[i].0 == name {
+            found = .Some(i)
+            break
+        }
+    }
+    match found {
+        .Some(index) => {
+            let removed = el.attrs[index].1.clone()
+            let n = el.attrs.len()
+            for j in index + 1..n {
+                el.attrs[j - 1] = el.attrs[j].clone()
+            }
+            el.attrs.truncate(n - 1)
+            .Some(removed)
+        },
+        .None => .None,
+    }
+}
+
+pub fn XmlElement.child_elements(el: XmlElement) -> Vec<XmlElement> {
+    let out: Vec<XmlElement> = Vec.new()
+    for i in 0..el.children.len() {
+        match el.children[i].clone() {
+            .Element(sub) => out.push(sub.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+pub fn XmlElement.children_named(el: XmlElement, name: str) -> Vec<XmlElement> {
+    let out: Vec<XmlElement> = Vec.new()
+    for i in 0..el.children.len() {
+        match el.children[i].clone() {
+            .Element(sub) => {
+                if sub.name == name {
+                    out.push(sub.clone())
+                }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+pub fn XmlElement.child(el: XmlElement, name: str) -> Option<XmlElement> {
+    for i in 0..el.children.len() {
+        match el.children[i].clone() {
+            .Element(sub) => {
+                if sub.name == name {
+                    return .Some(sub.clone())
+                }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+pub fn XmlElement.text(el: XmlElement) -> str {
+    let out = ""
+    for i in 0..el.children.len() {
+        match el.children[i].clone() {
+            .Text(t) => out.push(t.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+pub fn XmlElement.push_element(mut el: XmlElement, element: XmlElement) {
+    el.children.push(XmlNode.Element(element.clone()))
+}
+
+pub fn XmlElement.property(el: XmlElement, name: str) -> Option<str> {
+    for i in 0..el.children.len() {
+        match el.children[i].clone() {
+            .Element(sub) => {
+                if sub.name == "property" && sub.attr("name") == .Some(name.clone()) {
+                    if sub.children.len() == 0 {
+                        return .Some("")
+                    }
+                    if sub.children.len() == 1 {
+                        match sub.children[0].clone() {
+                            .Text(t) => return .Some(t.clone()),
+                            _ => return .None,
+                        }
+                    }
+                    return .None
+                }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+pub fn XmlElement.property_owned(el: XmlElement, name: str) -> Option<str> {
+    for i in 0..el.children.len() {
+        match el.children[i].clone() {
+            .Element(sub) => {
+                if sub.name == "property" && sub.attr("name") == .Some(name.clone()) {
+                    return .Some(sub.text())
+                }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+pub fn XmlElement.set_property(mut el: XmlElement, name: str, value: str) {
+    for i in 0..el.children.len() {
+        match el.children[i].clone() {
+            .Element(sub) => {
+                if sub.name == "property" && sub.attr("name") == .Some(name.clone()) {
+                    let replacement = sub.clone()
+                    let new_children: Vec<XmlNode> = Vec.new()
+                    new_children.push(XmlNode.Text(value.clone()))
+                    replacement.children = new_children.clone()
+                    el.children[i] = XmlNode.Element(replacement.clone())
+                    return
+                }
+            },
+            _ => (),
+        }
+    }
+    let prop = XmlElement.new("property")
+    prop.set_attr("name", name.clone())
+    if value.len() > 0 {
+        prop.children.push(XmlNode.Text(value.clone()))
+    }
+    el.push_element(prop.clone())
+}
+
+pub fn XmlElement.remove_property(mut el: XmlElement, name: str) -> Option<str> {
+    let found: Option<u64> = .None
+    for i in 0..el.children.len() {
+        match el.children[i].clone() {
+            .Element(sub) => {
+                if sub.name == "property" && sub.attr("name") == .Some(name.clone()) {
+                    found = .Some(i)
+                    break
+                }
+            },
+            _ => (),
+        }
+    }
+    match found {
+        .Some(index) => {
+            let removed: Option<str> = match el.children[index].clone() {
+                .Element(sub) => .Some(sub.text()),
+                _ => .None,
+            }
+            let n = el.children.len()
+            for j in index + 1..n {
+                el.children[j - 1] = el.children[j].clone()
+            }
+            el.children.truncate(n - 1)
+            removed
+        },
+        .None => .None,
+    }
+}
+
+fn xml_escape_text(text: str) -> str {
+    let out = ""
+    for ch in text.chars() {
+        if ch == 38 {
+            out.push("&amp;")
+        } else if ch == 60 {
+            out.push("&lt;")
+        } else if ch == 62 {
+            out.push("&gt;")
+        } else if ch == 13 {
+            out.push("&#13;")
+        } else {
+            std.text.push_char(mut out, ch)
+        }
+    }
+    out
+}
+
+fn xml_escape_attr(value: str) -> str {
+    let out = ""
+    for ch in value.chars() {
+        if ch == 38 {
+            out.push("&amp;")
+        } else if ch == 60 {
+            out.push("&lt;")
+        } else if ch == 62 {
+            out.push("&gt;")
+        } else if ch == 34 {
+            out.push("&quot;")
+        } else if ch == 10 {
+            out.push("&#10;")
+        } else if ch == 13 {
+            out.push("&#13;")
+        } else if ch == 9 {
+            out.push("&#9;")
+        } else {
+            std.text.push_char(mut out, ch)
+        }
+    }
+    out
+}
+
+fn xml_write_open_tag(el: XmlElement, mut out: str, self_closing: bool) {
+    out.push("<")
+    out.push(el.name.clone())
+    for i in 0..el.attrs.len() {
+        out.push(" ")
+        out.push(el.attrs[i].0.clone())
+        out.push("=\"")
+        out.push(xml_escape_attr(el.attrs[i].1.clone()))
+        out.push("\"")
+    }
+    if self_closing {
+        out.push("/>")
+    } else {
+        out.push(">")
+    }
+}
+
+fn xml_write_indent(mut out: str, indent: u64) {
+    for _ in 0..indent {
+        out.push(" ")
+    }
+}
+
+fn xml_inline_text(el: XmlElement) -> Option<str> {
+    let text = ""
+    for i in 0..el.children.len() {
+        match el.children[i].clone() {
+            .Text(t) => text.push(t.clone()),
+            _ => return .None,
+        }
+    }
+    .Some(text.clone())
+}
+
+fn xml_write_element_block(el: XmlElement, indent: u64, mut out: str) {
+    xml_write_indent(mut out, indent)
+    match xml_inline_text(el.clone()) {
+        .Some(text) => {
+            if text.len() == 0 {
+                xml_write_open_tag(el.clone(), mut out, true)
+            } else {
+                xml_write_open_tag(el.clone(), mut out, false)
+                out.push(xml_escape_text(text.clone()))
+                out.push("</")
+                out.push(el.name.clone())
+                out.push(">")
+            }
+            out.push("\n")
+            return
+        },
+        .None => (),
+    }
+    xml_write_open_tag(el.clone(), mut out, false)
+    out.push("\n")
+    for i in 0..el.children.len() {
+        match el.children[i].clone() {
+            .Element(child_el) => xml_write_element_block(child_el.clone(), indent + 1, mut out),
+            .Text(text) => {
+                if std.text.trim(text).len() > 0 {
+                    xml_write_indent(mut out, indent + 1)
+                    out.push(xml_escape_text(text.clone()))
+                    out.push("\n")
+                }
+            },
+            .Comment(text) => {
+                xml_write_indent(mut out, indent + 1)
+                out.push("<!--")
+                out.push(text.clone())
+                out.push("-->\n")
+            },
+            .ProcessingInstruction { target, value } => {
+                xml_write_indent(mut out, indent + 1)
+                out.push("<?")
+                out.push(target.clone())
+                if value.len() > 0 {
+                    out.push(" ")
+                    out.push(value.clone())
+                }
+                out.push("?>\n")
+            },
+        }
+    }
+    xml_write_indent(mut out, indent)
+    out.push("</")
+    out.push(el.name.clone())
+    out.push(">\n")
+}
+
+fn xml_write_top_node(node: XmlNode, mut out: str) {
+    match node {
+        .Element(el) => xml_write_element_block(el.clone(), 0, mut out),
+        .Comment(text) => {
+            out.push("<!--")
+            out.push(text.clone())
+            out.push("-->\n")
+        },
+        .ProcessingInstruction { target, value } => {
+            out.push("<?")
+            out.push(target.clone())
+            if value.len() > 0 {
+                out.push(" ")
+                out.push(value.clone())
+            }
+            out.push("?>\n")
+        },
+        .Text(text) => {
+            if std.text.trim(text).len() > 0 {
+                out.push(xml_escape_text(text.clone()))
+                out.push("\n")
+            }
+        },
+    }
+}
+
+pub fn XmlDocument.serialize(doc: XmlDocument) -> str {
+    let out = ""
+    match doc.declaration {
+        .Some(decl) => out.push(decl.clone()),
+        .None => out.push("<?xml version=\"1.0\" encoding=\"utf-8\"?>"),
+    }
+    out.push("\n")
+    for i in 0..doc.prolog.len() {
+        xml_write_top_node(doc.prolog[i].clone(), mut out)
+    }
+    xml_write_element_block(doc.root.clone(), 0, mut out)
+    for i in 0..doc.epilog.len() {
+        xml_write_top_node(doc.epilog[i].clone(), mut out)
+    }
+    out
+}
+
+pub fn XmlDocument.root_name(doc: XmlDocument) -> str {
+    doc.root.name.clone()
+}
+
+fn xml_sorted_attrs(el: XmlElement) -> Vec<(str, str)> {
+    let sorted: Vec<(str, str)> = Vec.new()
+    for i in 0..el.attrs.len() {
+        sorted.push(el.attrs[i].clone())
+    }
+    let n = sorted.len()
+    let i: u64 = 1
+    while i < n {
+        let current = sorted[i].clone()
+        let j = i
+        while j > 0 && std.text.cmp(sorted[j - 1].0, current.0) == std.Ordering.Greater {
+            sorted[j] = sorted[j - 1].clone()
+            j -= 1
+        }
+        sorted[j] = current.clone()
+        i += 1
+    }
+    sorted
+}
+
+fn canonical_element(el: XmlElement, mut out: str) {
+    out.push("<")
+    out.push(el.name.clone())
+    let sorted = xml_sorted_attrs(el.clone())
+    for i in 0..sorted.len() {
+        out.push(" ")
+        out.push(sorted[i].0.clone())
+        out.push("=\"")
+        out.push(xml_escape_attr(sorted[i].1.clone()))
+        out.push("\"")
+    }
+    let has_structured = false
+    for i in 0..el.children.len() {
+        match el.children[i].clone() {
+            .Text(_) => (),
+            _ => {
+                has_structured = true
+                break
+            },
+        }
+    }
+    if !has_structured {
+        let text = ""
+        for i in 0..el.children.len() {
+            match el.children[i].clone() {
+                .Text(t) => text.push(t.clone()),
+                _ => (),
+            }
+        }
+        if text.len() == 0 {
+            out.push("/>")
+        } else {
+            out.push(">")
+            out.push(xml_escape_text(text.clone()))
+            out.push("</")
+            out.push(el.name.clone())
+            out.push(">")
+        }
+        return
+    }
+    out.push(">")
+    for i in 0..el.children.len() {
+        match el.children[i].clone() {
+            .Element(child_el) => canonical_element(child_el.clone(), mut out),
+            .Comment(text) => {
+                out.push("<!--")
+                out.push(text.clone())
+                out.push("-->")
+            },
+            .ProcessingInstruction { target, value } => {
+                out.push("<?")
+                out.push(target.clone())
+                if value.len() > 0 {
+                    out.push(" ")
+                    out.push(value.clone())
+                }
+                out.push("?>")
+            },
+            .Text(text) => {
+                if std.text.trim(text).len() > 0 {
+                    out.push(xml_escape_text(text.clone()))
+                }
+            },
+        }
+    }
+    out.push("</")
+    out.push(el.name.clone())
+    out.push(">")
+}
+
+pub fn canonicalize(input: str) -> Result<str, ProjectError> {
+    let doc = XmlDocument.parse(input)?
+    let out = ""
+    canonical_element(doc.root.clone(), mut out)
+    .Ok(out.clone())
+}
+
+pub struct RoundTrip {
+    pub xml: str
+    pub canonical_equal: bool
+}
+
+pub fn roundtrip(input: str) -> Result<RoundTrip, ProjectError> {
+    let before = canonicalize(input)?
+    let doc = XmlDocument.parse(input)?
+    let xml = doc.serialize()
+    let after = canonicalize(xml.clone())?
+    .Ok(RoundTrip {
+        xml: xml.clone(),
+        canonical_equal: before == after,
+    })
+}
