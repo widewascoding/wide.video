@@ -2796,3 +2796,340 @@ test "speed_change_retimes_clip_animation_and_undoes" {
     assert a.effects.len() == 1
   }
 }
+
+test "speed_ramp_retimes_clip_animation_per_segment" {
+  provide { std.sys.Clock.Test } {
+    let first = core_clip("a", 0, 100)
+    first.source_in = Frame.new(20)
+    let animated = core_brightness("fx-anim", core_kf4(0, 0.0, 30, 30.0, 70, 70.0, 90, 90.0), .None)
+    // Absolute times 20/50/90/110 line up with clip-relative 0/30/70/90.
+    animated.params.insert("rect".clone(), ParamValue.Text("20=0;50=30;90=70;110=90".clone()))
+    let mid = core_brightness("fx-mid", Vec.new(), .Some(TimeRange.new(Frame.new(60), Frame.new(30))))
+    let first_fx: Vec<Effect> = Vec.new()
+    first_fx.push(animated.clone())
+    first_fx.push(mid.clone())
+    first.effects = first_fx
+    let original = first.clone()
+    let clips: Vec<Clip> = Vec.new()
+    clips.push(first.clone())
+    clips.push(core_clip("b", 300, 50))
+    let tracks: Vec<Track> = Vec.new()
+    tracks.push(core_track_with("v1", clips))
+    let engine = core_sequenced_engine(tracks)
+    let points: Vec<SpeedRampPoint> = Vec.new()
+    points.push(SpeedRampPoint { at: 0.0, speed: 0.5 })
+    points.push(SpeedRampPoint { at: 0.5, speed: 2.0 })
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.SetClipSpeedRamp {
+        track_id: "v1",
+        clip_id: "a",
+        points: points,
+    })
+    core_apply_ok(mut engine, Transaction.new("ramp", "human", ops))
+    let current = engine.project()
+    let clips_now = current.sequence.track("v1").get()?.clips.clone()
+    assert clips_now.len() == 3
+    // Segment 1: 0.5x, source frames 0..50 over 100 output frames.
+    let seg0 = clips_now[0].clone()
+    assert seg0.id == "a"
+    assert seg0.source_in == Frame.new(40)
+    assert seg0.effects.len() == 1
+    let fx0 = seg0.effects[0].clone()
+    assert fx0.id == "fx-anim"
+    // Keys 0/30 stay, at 0/60; keys 70/90 are past this segment and the
+    // curve is pinned at frame 99 to the old value at source frame 49.5.
+    assert fx0.keyframes == core_kf3(0, 0.0, 60, 30.0, 99, 49.5)
+    // Verbatim times map to new producer time 40 + (old - 20) * 2.
+    assert fx0.params.lookup_str("rect".clone()) == .Some(ParamValue.Text("40=0;100=30;180=70;220=90".clone()))
+    // fx-mid (old output range 60..90 = source 60..90) is entirely in the
+    // second half and is dropped from segment 1.
+    for i in 0..seg0.effects.len() {
+        assert seg0.effects[i].id != "fx-mid"
+    }
+
+    // Segment 2: 2x, source frames 50..100 over 25 output frames.
+    let seg1 = clips_now[1].clone()
+    assert seg1.id == "a-ramp2"
+    assert seg1.source_in == Frame.new(35)
+    assert seg1.effects.len() == 2
+    let fx1 = seg1.effects[0].clone()
+    assert fx1.id == "a-ramp2-fx1"
+    // Keys 0/30 are before this segment; frame 0 is pinned to the old
+    // value at source frame 50 (50), then 70/90 at local 10/20.
+    assert fx1.keyframes == core_kf3(0, 50.0, 10, 70.0, 20, 90.0)
+    // Verbatim times map to new producer time 35 + (old - 70) / 2.
+    assert fx1.params.lookup_str("rect".clone()) == .Some(ParamValue.Text("10=0;25=30;45=70;55=90".clone()))
+    // fx-mid's source range 60..90 maps to local 5..20 on this segment.
+    let mid1 = seg1.effects[1].clone()
+    assert mid1.id == "a-ramp2-fx2"
+    assert mid1.in_range == .Some(TimeRange.new(Frame.new(5), Frame.new(15)))
+
+    // Undo restores the single clip with its original animation, redo
+    // recreates the retimed segments.
+    core_undo_ok(mut engine, "human")
+    let current = engine.project()
+    assert current.sequence.track("v1").get()?.clips[0] == original
+    core_redo_ok(mut engine, "human")
+    let current = engine.project()
+    let clips_now = current.sequence.track("v1").get()?.clips.clone()
+    assert clips_now.len() == 3
+    assert clips_now[1].effects[0].id == "a-ramp2-fx1"
+  }
+}
+
+fn core_title_source(id: str, title: Title, length: i64) -> Source {
+    Source {
+        id: id.clone(),
+        service: "kdenlivetitle",
+        resource: "",
+        length: .Some(Frame.new(length)),
+        caption: .Some("Title"),
+        hash: .None,
+        extra: Map.new(),
+        title: .Some(title.clone()),
+    }
+}
+
+fn core_title_clip(id: str, source_id: str, start: i64, duration: i64) -> Clip {
+    Clip {
+        id: id.clone(),
+        source_id: .Some(source_id.clone()),
+        resource: .None,
+        start: Frame.new(start),
+        duration: Frame.new(duration),
+        source_in: Frame.new(0),
+        speed: 1.0,
+        effects: Vec.new(),
+        label: .None,
+        color: .None,
+    }
+}
+
+fn core_find_source(project: Project, id: str) -> Option<Source> {
+    for i in 0..project.bin.len() {
+        if project.bin[i].id == id {
+            return .Some(project.bin[i].clone())
+        }
+    }
+    .None
+}
+
+test "title_source_and_clip_round_trip_through_undo_redo" {
+  provide { std.sys.Clock.Test } {
+    let engine = core_engine(core_fixture())
+    let title = Title {
+        text: "Héllo Ω — 世界",
+        font_size: 56,
+        color: "#FFCC00",
+    }
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.AddSource(core_title_source("title-1", title.clone(), 50)))
+    ops.push(Operation.AddClip {
+        track_id: "v1",
+        clip: core_title_clip("title-clip-1", "title-1", 150, 50),
+    })
+    core_apply_ok(mut engine, Transaction.new("add title", "human", ops))
+    let stored = core_find_source(engine.project(), "title-1").get()?
+    assert Source.is_title(stored)
+    // Colour is canonicalised to lowercase, Unicode text is untouched.
+    assert stored.title == .Some(Title {
+        text: "Héllo Ω — 世界",
+        font_size: 56,
+        color: "#ffcc00",
+    })
+    let current = engine.project()
+    let v1_clips = current.sequence.track("v1").get()?.clips.clone()
+    let found_title_clip = false
+    for i in 0..v1_clips.len() {
+        if v1_clips[i].id == "title-clip-1" && v1_clips[i].source_id == .Some("title-1") {
+            found_title_clip = true
+        }
+    }
+    assert found_title_clip
+
+    let updated = Title {
+        text: "Título 2 — ñ",
+        font_size: 72,
+        color: "#00FF88",
+    }
+    let update_ops: Vec<Operation> = Vec.new()
+    update_ops.push(Operation.UpdateTitle {
+        source_id: "title-1",
+        title: updated.clone(),
+    })
+    core_apply_ok(mut engine, Transaction.new("edit title", "human", update_ops))
+    let stored = core_find_source(engine.project(), "title-1").get()?
+    assert stored.title == .Some(Title {
+        text: "Título 2 — ñ",
+        font_size: 72,
+        color: "#00ff88",
+    })
+
+    core_undo_ok(mut engine, "human")
+    let stored = core_find_source(engine.project(), "title-1").get()?
+    assert stored.title == .Some(Title {
+        text: "Héllo Ω — 世界",
+        font_size: 56,
+        color: "#ffcc00",
+    })
+    core_redo_ok(mut engine, "human")
+    let stored = core_find_source(engine.project(), "title-1").get()?
+    assert stored.title.get()?.text == "Título 2 — ñ"
+
+    // Undo the add: both the clip and the bin source go away together.
+    core_undo_ok(mut engine, "human")
+    core_undo_ok(mut engine, "human")
+    assert core_find_source(engine.project(), "title-1").is_none()
+    let current = engine.project()
+    let v1_clips = current.sequence.track("v1").get()?.clips.clone()
+    for i in 0..v1_clips.len() {
+        assert v1_clips[i].id != "title-clip-1"
+    }
+    core_redo_ok(mut engine, "human")
+    core_redo_ok(mut engine, "human")
+    assert core_find_source(engine.project(), "title-1").is_some()
+  }
+}
+
+test "title_validation_and_locked_tracks_are_enforced" {
+  provide { std.sys.Clock.Test } {
+    let engine = core_engine(core_fixture())
+    let good = Title {
+        text: "Title",
+        font_size: 48,
+        color: "#ffffff",
+    }
+
+    // Empty resource is only allowed for kdenlivetitle sources with title data.
+    let plain = Source {
+        id: "s-blank",
+        service: "avformat",
+        resource: "",
+        length: .None,
+        caption: .None,
+        hash: .None,
+        extra: Map.new(),
+        title: .None,
+    }
+    let plain_ops: Vec<Operation> = Vec.new()
+    plain_ops.push(Operation.AddSource(plain))
+    assert engine.apply(Transaction.new("bad source", "human", plain_ops)).is_err()
+    let mismatched = core_title_source("s-mismatch", good.clone(), 50)
+    mismatched.service = "avformat"
+    let mismatch_ops: Vec<Operation> = Vec.new()
+    mismatch_ops.push(Operation.AddSource(mismatched))
+    assert engine.apply(Transaction.new("bad service", "human", mismatch_ops)).is_err()
+    let no_data = core_title_source("s-nodata", good.clone(), 50)
+    no_data.title = .None
+    let nodata_ops: Vec<Operation> = Vec.new()
+    nodata_ops.push(Operation.AddSource(no_data))
+    assert engine.apply(Transaction.new("no title data", "human", nodata_ops)).is_err()
+
+    // Invalid title fields are rejected on add and on update.
+    let bad_titles: Vec<Title> = Vec.new()
+    let t1 = good.clone()
+    t1.text = ""
+    bad_titles.push(t1)
+    let t2 = good.clone()
+    t2.text = "   "
+    bad_titles.push(t2)
+    let t3 = good.clone()
+    t3.text = "a\u{0007}b"
+    bad_titles.push(t3)
+    let t4 = good.clone()
+    t4.text = std.text.repeat("x", MAX_TITLE_TEXT_CHARS + 1)
+    bad_titles.push(t4)
+    let t5 = good.clone()
+    t5.font_size = 0
+    bad_titles.push(t5)
+    let t6 = good.clone()
+    let too_big: u32 = MAX_TITLE_FONT_SIZE + 1
+    t6.font_size = too_big
+    bad_titles.push(t6)
+    let t7 = good.clone()
+    t7.color = "red"
+    bad_titles.push(t7)
+    let t8 = good.clone()
+    t8.color = "#fff"
+    bad_titles.push(t8)
+    let t9 = good.clone()
+    t9.color = "#gggggg"
+    bad_titles.push(t9)
+    for i in 0..bad_titles.len() {
+        let bad_ops: Vec<Operation> = Vec.new()
+        bad_ops.push(Operation.AddSource(core_title_source("title-bad", bad_titles[i].clone(), 50)))
+        assert engine.apply(Transaction.new("bad title", "human", bad_ops)).is_err()
+    }
+
+    let add_ops: Vec<Operation> = Vec.new()
+    add_ops.push(Operation.AddSource(core_title_source("title-1", good.clone(), 50)))
+    add_ops.push(Operation.AddClip {
+        track_id: "v1",
+        clip: core_title_clip("title-clip-1", "title-1", 150, 50),
+    })
+    core_apply_ok(mut engine, Transaction.new("add title", "human", add_ops))
+
+    // Updating a non-title source is refused.
+    let update_src_ops: Vec<Operation> = Vec.new()
+    update_src_ops.push(Operation.UpdateTitle {
+        source_id: "src-1",
+        title: good.clone(),
+    })
+    let err = core_expect_err(engine.apply(Transaction.new("update media as title", "human", update_src_ops)))
+    assert EngineError.message(err).contains("not a title".clone())
+
+    // Lock the track: adding and editing titles on it are refused.
+    let lock_ops: Vec<Operation> = Vec.new()
+    lock_ops.push(Operation.SetTrackState {
+        track_id: "v1",
+        muted: .None,
+        hidden: .None,
+        locked: .Some(true),
+    })
+    core_apply_ok(mut engine, Transaction.new("lock v1", "human", lock_ops))
+    let locked_add_ops: Vec<Operation> = Vec.new()
+    locked_add_ops.push(Operation.AddSource(core_title_source("title-2", good.clone(), 50)))
+    locked_add_ops.push(Operation.AddClip {
+        track_id: "v1",
+        clip: core_title_clip("title-clip-2", "title-2", 200, 50),
+    })
+    let err = core_expect_err(engine.apply(Transaction.new("add title on locked", "human", locked_add_ops)))
+    assert EngineError.message(err).contains("locked".clone())
+    assert core_find_source(engine.project(), "title-2").is_none()
+
+    let changed = good.clone()
+    changed.text = "Changed"
+    let locked_edit_ops: Vec<Operation> = Vec.new()
+    locked_edit_ops.push(Operation.UpdateTitle {
+        source_id: "title-1",
+        title: changed.clone(),
+    })
+    let err = core_expect_err(engine.apply(Transaction.new("edit title on locked", "human", locked_edit_ops)))
+    assert EngineError.message(err).contains("locked".clone())
+    let stored = core_find_source(engine.project(), "title-1").get()?
+    assert stored.title.get()?.text == "Title"
+
+    // Unlock and edit succeeds; undo restores the previous title.
+    let unlock_ops: Vec<Operation> = Vec.new()
+    unlock_ops.push(Operation.SetTrackState {
+        track_id: "v1",
+        muted: .None,
+        hidden: .None,
+        locked: .Some(false),
+    })
+    core_apply_ok(mut engine, Transaction.new("unlock v1", "human", unlock_ops))
+    let unlocked = good.clone()
+    unlocked.text = "Unlocked"
+    let edit_ops: Vec<Operation> = Vec.new()
+    edit_ops.push(Operation.UpdateTitle {
+        source_id: "title-1",
+        title: unlocked.clone(),
+    })
+    core_apply_ok(mut engine, Transaction.new("edit title", "human", edit_ops))
+    let stored = core_find_source(engine.project(), "title-1").get()?
+    assert stored.title.get()?.text == "Unlocked"
+    core_undo_ok(mut engine, "human")
+    let stored = core_find_source(engine.project(), "title-1").get()?
+    assert stored.title.get()?.text == "Title"
+  }
+}
