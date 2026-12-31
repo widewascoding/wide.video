@@ -1,0 +1,696 @@
+namespace widevideo.host.style
+
+fn make_clip(id: str, start: i64, duration: i64) -> widevideo.core.Clip {
+    widevideo.core.Clip {
+        id: id.clone(),
+        source_id: Option.None,
+        resource: Option.Some("mlt:${id}"),
+        start: widevideo.core.Frame.new(start),
+        duration: widevideo.core.Frame.new(duration),
+        source_in: widevideo.core.Frame.new(0),
+        speed: 1.0,
+        effects: Vec.new(),
+        label: Option.None,
+        color: Option.None,
+    }
+}
+
+fn video_track(id: str, clips: Vec<widevideo.core.Clip>) -> widevideo.core.Track {
+    widevideo.core.Track {
+        id: id.clone(),
+        kind: widevideo.core.TrackKind.Video,
+        name: id.clone(),
+        muted: false,
+        hidden: false,
+        locked: false,
+        height: 67,
+        clips: clips.clone(),
+        effects: Vec.new(),
+    }
+}
+
+fn audio_track(id: str, clips: Vec<widevideo.core.Clip>) -> widevideo.core.Track {
+    let t = video_track(id, clips)
+    t.kind = widevideo.core.TrackKind.Audio
+    t
+}
+
+fn base_project(tracks: Vec<widevideo.core.Track>) -> widevideo.core.Project {
+    let profile = widevideo.core.Profile.hd_1080p25()
+    profile.frame_rate = widevideo.core.FrameRate { num: 30, den: 1 }
+    widevideo.core.Project {
+        id: "style-test".clone(),
+        name: "Style Ref".clone(),
+        profile: profile.clone(),
+        sequence: widevideo.core.Sequence {
+            id: "seq".clone(),
+            tracks: tracks.clone(),
+            transitions: Vec.new(),
+        },
+        revision: 0,
+        zone: Option.None,
+        settings: Map.new(),
+        bin: Vec.new(),
+        markers: Vec.new(),
+        marker_categories: Vec.new(),
+        guides: Vec.new(),
+        track_mix: Map.new(),
+    }
+}
+
+fn make_effect(
+    id: str,
+    service: str,
+    params: Map<str, widevideo.core.ParamValue>,
+) -> widevideo.core.Effect {
+    widevideo.core.Effect {
+        id: id.clone(),
+        service: service.clone(),
+        params: params.clone(),
+        keyframe_param: Option.None,
+        keyframes: Vec.new(),
+        disabled: false,
+        in_range: Option.None,
+    }
+}
+
+fn make_lut_effect(file: str) -> widevideo.core.Effect {
+    let params: Map<str, widevideo.core.ParamValue> = Map.new()
+    params.put(
+        widevideo.core.LUT_FILE_PARAM.clone(),
+        widevideo.core.ParamValue.Text(file.clone()),
+    )
+    make_effect(
+        widevideo.core.LUT_EFFECT_ID.clone(),
+        widevideo.core.LUT_EFFECT_SERVICE.clone(),
+        params.clone(),
+    )
+}
+
+fn unwrap_preset(name: str) -> widevideo.core.ColorGradePreset {
+    match widevideo.core.lookup_preset(name.clone()) {
+        Option.Some(p) => p.clone(),
+        Option.None => {
+            assert false
+            widevideo.core.ColorGradePreset {
+                name: "".clone(),
+                label: "".clone(),
+                grade: widevideo.core.ColorGrade.neutral(),
+            }
+        },
+    }
+}
+
+fn unwrap_motion_preset(name: str) -> widevideo.core.MotionPreset {
+    match widevideo.core.lookup_motion_preset(name.clone()) {
+        Option.Some(p) => p.clone(),
+        Option.None => {
+            assert false
+            widevideo.core.MotionPreset {
+                name: "".clone(),
+                label: "".clone(),
+                motion: widevideo.core.Motion.neutral(),
+            }
+        },
+    }
+}
+
+fn title_value(text: str, font_size: u32, color: str) -> Option<widevideo.core.Title> {
+    Option.Some(widevideo.core.Title {
+        text: text.clone(),
+        font_size: font_size,
+        color: color.clone(),
+    })
+}
+
+fn title_source_with(id: str, length: i64, title: Option<widevideo.core.Title>) -> widevideo.core.Source {
+    widevideo.core.Source {
+        id: id.clone(),
+        service: widevideo.core.MLT_TITLE_SERVICE.clone(),
+        resource: "".clone(),
+        length: Option.Some(widevideo.core.Frame.new(length)),
+        caption: Option.None,
+        hash: Option.None,
+        extra: Map.new(),
+        title: title.clone(),
+    }
+}
+
+fn title_clip(id: str, start: i64, duration: i64, source_id: str) -> widevideo.core.Clip {
+    let c = make_clip(id, start, duration)
+    c.source_id = Option.Some(source_id.clone())
+    c.resource = Option.Some("kdenlivetitle".clone())
+    c
+}
+
+fn effect_count(profile: StyleProfile, service: str) -> u64 {
+    for i in 0..profile.effects.len() {
+        if profile.effects[i].service == service {
+            return profile.effects[i].count
+        }
+    }
+    0
+}
+
+fn str_list(items: Vec<str>) -> Vec<str> {
+    items.clone()
+}
+
+fn contains_str(items: Vec<str>, value: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == value {
+            return true
+        }
+    }
+    false
+}
+
+test "style_profile_measures_pacing_cuts_and_looks" {
+    let first = make_clip("s1".clone(), 0, 15)
+    let second = make_clip("s2".clone(), 15, 30)
+    let third = make_clip("s3".clone(), 45, 60)
+    let fourth = make_clip("s4".clone(), 105, 15)
+    let warm_grade = unwrap_preset("warm".clone()).grade.clone()
+    second.effects.push(make_effect(
+        widevideo.core.COLOR_GRADE_EFFECT_ID.clone(),
+        "lift_gamma_gain".clone(),
+        widevideo.core.ColorGrade.params(warm_grade.clone()),
+    ))
+    let mut_lut = make_lut_effect("D:/luts/teal-orange.cube".clone())
+    second.effects.push(mut_lut.clone())
+    let punch_in = unwrap_motion_preset("punch-in".clone()).motion
+    third.effects.push(widevideo.core.Motion.effect(punch_in.clone()))
+    first.speed = 2.0
+    fourth.speed = 0.5
+
+    let caption = title_clip("caption-clip-1".clone(), 0, 30, "caption-1".clone())
+    let title_source = title_source_with(
+        "caption-1".clone(),
+        30,
+        title_value(
+            "Hello".clone(),
+            widevideo.core.DEFAULT_TITLE_FONT_SIZE,
+            widevideo.core.DEFAULT_TITLE_COLOR.clone(),
+        ),
+    )
+
+    let tracks: Vec<widevideo.core.Track> = Vec.new()
+    let v1_clips: Vec<widevideo.core.Clip> = Vec.new()
+    v1_clips.push(first.clone())
+    v1_clips.push(second.clone())
+    v1_clips.push(third.clone())
+    v1_clips.push(fourth.clone())
+    tracks.push(video_track("v1".clone(), v1_clips))
+    let v2_clips: Vec<widevideo.core.Clip> = Vec.new()
+    v2_clips.push(caption.clone())
+    tracks.push(video_track("v2".clone(), v2_clips))
+    let a1_clips: Vec<widevideo.core.Clip> = Vec.new()
+    a1_clips.push(make_clip("a".clone(), 0, 120))
+    tracks.push(audio_track("a1".clone(), a1_clips))
+
+    let p = base_project(tracks)
+    p.bin.push(title_source.clone())
+    p.sequence.transitions.push(widevideo.core.Transition {
+        id: "t1".clone(),
+        service: "luma".clone(),
+        from_track: Option.Some("v1".clone()),
+        to_track: "v2".clone(),
+        params: Map.new(),
+        disabled: false,
+    })
+    p.track_mix.insert("a1".clone(), widevideo.core.TrackMix { gain_db: -3.0, pan: 0.2 })
+
+    let profile = analyze_style(p.clone())
+    assert profile.name == "Style Ref"
+    assert (profile.width, profile.height) == (1920, 1080)
+    assert profile.frame_rate == widevideo.core.FrameRate { num: 30, den: 1 }
+    assert profile.duration_frames == 120
+    assert profile.duration_seconds == 4.0
+    assert profile.video_tracks == 2
+    assert profile.audio_tracks == 1
+    assert profile.primary_video_track == Option.Some("v1".clone())
+    assert profile.clip_count == 5
+    assert profile.peak_video_clips == 2
+    assert profile.shots == 4
+    let expected_cuts: Vec<i64> = Vec.new()
+    expected_cuts.push(15)
+    expected_cuts.push(45)
+    expected_cuts.push(105)
+    assert profile.cuts == expected_cuts
+    assert profile.cuts_per_minute == 45.0
+    let expected_durations: Vec<i64> = Vec.new()
+    expected_durations.push(15)
+    expected_durations.push(30)
+    expected_durations.push(60)
+    expected_durations.push(15)
+    assert profile.shot_durations == expected_durations
+    assert profile.average_shot_frames == 30.0
+    assert profile.median_shot_frames == 22.5
+    assert profile.min_shot_frames == 15
+    assert profile.max_shot_frames == 60
+    assert profile.rhythm == "fast"
+    assert profile.speed_changes == 2
+    assert profile.min_speed == 0.5
+    assert profile.max_speed == 2.0
+    let expected_transitions: Vec<StyleCount> = Vec.new()
+    expected_transitions.push(StyleCount { service: "luma".clone(), count: 1 })
+    assert profile.transitions == expected_transitions
+    assert effect_count(profile.clone(), "lift_gamma_gain".clone()) == 1
+    assert effect_count(profile.clone(), "avfilter.lut3d".clone()) == 1
+    assert effect_count(profile.clone(), "qtblend".clone()) == 1
+    for i in 1..profile.effects.len() {
+        assert profile.effects[i - 1].count >= profile.effects[i].count
+    }
+    assert profile.graded_clips == 1
+    assert profile.lut_clips == 1
+    let expected_luts: Vec<str> = Vec.new()
+    expected_luts.push("teal-orange.cube".clone())
+    assert profile.luts == expected_luts
+    assert profile.dominant_grade == Option.Some(warm_grade.clone())
+    assert profile.motion_clips == 1
+    assert profile.dominant_motion == Option.Some(punch_in.clone())
+    assert profile.title_clips == 1
+    assert profile.caption_clips == 1
+    assert profile.text.title_clips == 1
+    assert profile.text.caption_clips == 1
+    assert profile.text.title_seconds == 1.0
+    assert profile.text.caption_seconds == 1.0
+    assert profile.text.first_frame == Option.Some(0)
+    assert profile.text.last_frame == Option.Some(30)
+    assert profile.text.dominant_color == Option.Some("#ffffff".clone())
+    let expected_colors: Vec<str> = Vec.new()
+    expected_colors.push("#ffffff".clone())
+    assert profile.text.colors == expected_colors
+    assert profile.text.dominant_font_size == Option.Some(48)
+    let expected_sizes: Vec<u32> = Vec.new()
+    expected_sizes.push(48)
+    assert profile.text.font_sizes == expected_sizes
+    let expected_samples: Vec<str> = Vec.new()
+    expected_samples.push("Hello".clone())
+    assert profile.text.samples == expected_samples
+    assert profile.mixed_audio_tracks == 1
+    let expected_tags = str_list({
+        let v: Vec<str> = Vec.new()
+        v.push("fast-cut".clone())
+        v.push("transitions".clone())
+        v.push("speed-changes".clone())
+        v.push("graded".clone())
+        v.push("luts".clone())
+        v.push("motion".clone())
+        v.push("titles".clone())
+        v.push("captions".clone())
+        v.push("audio-mix".clone())
+        v
+    })
+    assert profile.tags == expected_tags
+    assert std.text.contains(profile.summary.clone(), "4 shot(s)".clone())
+    assert std.text.contains(profile.summary.clone(), "fast".clone())
+    assert profile.markers == 0
+    let _ = widevideo.core.Motion.neutral()
+}
+
+test "style_profile_measures_text_timing_colour_and_samples" {
+    let v1_clips: Vec<widevideo.core.Clip> = Vec.new()
+    v1_clips.push(make_clip("foot".clone(), 0, 90))
+    let v2_clips: Vec<widevideo.core.Clip> = Vec.new()
+    v2_clips.push(title_clip("title-b".clone(), 40, 20, "t-b".clone()))
+    v2_clips.push(title_clip("caption-clip-1".clone(), 0, 10, "caption-1".clone()))
+    v2_clips.push(title_clip("title-a".clone(), 10, 25, "t-a".clone()))
+    v2_clips.push(title_clip("title-b-repeat".clone(), 70, 5, "t-b2".clone()))
+    v2_clips.push(title_clip("title-opaque".clone(), 80, 10, "t-opaque".clone()))
+    let tracks: Vec<widevideo.core.Track> = Vec.new()
+    tracks.push(video_track("v1".clone(), v1_clips))
+    tracks.push(video_track("v2".clone(), v2_clips))
+    let p = base_project(tracks)
+    p.bin.push(title_source_with(
+        "caption-1".clone(),
+        60,
+        title_value("Hello world".clone(), 48, "#ffcc00".clone()),
+    ))
+    p.bin.push(title_source_with(
+        "t-a".clone(),
+        60,
+        title_value("Opening Night".clone(), 64, "#ffcc00".clone()),
+    ))
+    p.bin.push(title_source_with(
+        "t-b".clone(),
+        60,
+        title_value("Subscribe".clone(), 48, "#ff0000".clone()),
+    ))
+    p.bin.push(title_source_with(
+        "t-b2".clone(),
+        60,
+        title_value("Subscribe".clone(), 64, "#ffcc00".clone()),
+    ))
+    p.bin.push(title_source_with("t-opaque".clone(), 60, Option.None))
+
+    let profile = analyze_style(p.clone())
+    assert profile.shots == 1
+    assert profile.title_clips == 5
+    assert profile.caption_clips == 1
+    assert profile.text.title_clips == 5
+    assert profile.text.caption_clips == 1
+    assert profile.text.title_seconds == 2.333
+    assert profile.text.caption_seconds == 0.333
+    assert profile.text.first_frame == Option.Some(0)
+    assert profile.text.last_frame == Option.Some(90)
+    assert profile.text.dominant_color == Option.Some("#ffcc00".clone())
+    let expected_colors = str_list({
+        let v: Vec<str> = Vec.new()
+        v.push("#ff0000".clone())
+        v.push("#ffcc00".clone())
+        v
+    })
+    assert profile.text.colors == expected_colors
+    assert profile.text.dominant_font_size == Option.Some(48)
+    let expected_sizes: Vec<u32> = Vec.new()
+    expected_sizes.push(48)
+    expected_sizes.push(64)
+    assert profile.text.font_sizes == expected_sizes
+    let expected_samples = str_list({
+        let v: Vec<str> = Vec.new()
+        v.push("Hello world".clone())
+        v.push("Opening Night".clone())
+        v.push("Subscribe".clone())
+        v
+    })
+    assert profile.text.samples == expected_samples
+    assert contains_str(profile.tags.clone(), "titles".clone())
+    assert contains_str(profile.tags.clone(), "captions".clone())
+
+    let plain_clips: Vec<widevideo.core.Clip> = Vec.new()
+    plain_clips.push(make_clip("a".clone(), 0, 30))
+    let plain_tracks: Vec<widevideo.core.Track> = Vec.new()
+    plain_tracks.push(video_track("v1".clone(), plain_clips))
+    let plain = base_project(plain_tracks)
+    let plain_profile = analyze_style(plain.clone())
+    assert plain_profile.text == TextAnalysis.default()
+    assert plain_profile.text.title_clips == 0
+    assert plain_profile.text.first_frame == Option.None
+    assert plain_profile.text.samples.len() == 0
+    assert !contains_str(plain_profile.tags.clone(), "titles".clone())
+    assert !contains_str(plain_profile.tags.clone(), "captions".clone())
+}
+
+test "style_profile_counts_overlapping_text_once_and_canonicalises_colour" {
+    let v1_clips: Vec<widevideo.core.Clip> = Vec.new()
+    v1_clips.push(make_clip("foot".clone(), 0, 60))
+    let v2_clips: Vec<widevideo.core.Clip> = Vec.new()
+    v2_clips.push(title_clip("title-a".clone(), 0, 30, "t-a".clone()))
+    v2_clips.push(title_clip("caption-clip-1".clone(), 10, 30, "caption-1".clone()))
+    let v3_clips: Vec<widevideo.core.Clip> = Vec.new()
+    v3_clips.push(title_clip("title-b".clone(), 20, 30, "t-b".clone()))
+    v3_clips.push(title_clip("caption-clip-2".clone(), 30, 20, "caption-2".clone()))
+    let tracks: Vec<widevideo.core.Track> = Vec.new()
+    tracks.push(video_track("v1".clone(), v1_clips))
+    tracks.push(video_track("v2".clone(), v2_clips))
+    tracks.push(video_track("v3".clone(), v3_clips))
+    let p = base_project(tracks)
+    p.bin.push(title_source_with(
+        "t-a".clone(),
+        60,
+        title_value("Alpha".clone(), 48, "#AABBCC".clone()),
+    ))
+    p.bin.push(title_source_with(
+        "t-b".clone(),
+        60,
+        title_value("Beta".clone(), 48, "#AABBCC".clone()),
+    ))
+    p.bin.push(title_source_with(
+        "caption-1".clone(),
+        60,
+        title_value("Cap one".clone(), 40, "#FFFFFF".clone()),
+    ))
+    p.bin.push(title_source_with(
+        "caption-2".clone(),
+        60,
+        title_value("Cap two".clone(), 40, "#FFFFFF".clone()),
+    ))
+
+    let profile = analyze_style(p.clone())
+    assert profile.primary_video_track == Option.Some("v1".clone())
+    assert profile.shots == 1
+    assert profile.cuts.len() == 0
+    assert profile.title_clips == 4
+    assert profile.text.title_clips == 4
+    assert profile.text.caption_clips == 2
+    assert profile.text.title_seconds == 1.667
+    assert profile.text.caption_seconds == 1.333
+    assert profile.text.first_frame == Option.Some(0)
+    assert profile.text.last_frame == Option.Some(50)
+    assert profile.text.dominant_color == Option.Some("#aabbcc".clone())
+    let expected_colors = str_list({
+        let v: Vec<str> = Vec.new()
+        v.push("#aabbcc".clone())
+        v.push("#ffffff".clone())
+        v
+    })
+    assert profile.text.colors == expected_colors
+    assert profile.text.dominant_font_size == Option.Some(48)
+    let expected_sizes: Vec<u32> = Vec.new()
+    expected_sizes.push(40)
+    expected_sizes.push(48)
+    assert profile.text.font_sizes == expected_sizes
+    let expected_samples = str_list({
+        let v: Vec<str> = Vec.new()
+        v.push("Alpha".clone())
+        v.push("Cap one".clone())
+        v.push("Beta".clone())
+        v.push("Cap two".clone())
+        v
+    })
+    assert profile.text.samples == expected_samples
+    assert contains_str(profile.tags.clone(), "titles".clone())
+    assert contains_str(profile.tags.clone(), "captions".clone())
+}
+
+test "style_profile_caps_text_samples_and_ignores_title_only_tracks" {
+    let empty_clips: Vec<widevideo.core.Clip> = Vec.new()
+    let t1: Vec<widevideo.core.Track> = Vec.new()
+    t1.push(video_track("v1".clone(), empty_clips))
+    let only_titles = base_project(t1)
+    let title_clips_vec: Vec<widevideo.core.Clip> = Vec.new()
+    for index in 0..11 {
+        title_clips_vec.push(title_clip(
+            "title-${index}".clone(),
+            index.to_i64() * 10,
+            10,
+            "t-${index}".clone(),
+        ))
+    }
+    only_titles.sequence.tracks[0].clips = title_clips_vec
+    for index in 0..10 {
+        only_titles.bin.push(title_source_with(
+            "t-${index}".clone(),
+            10,
+            title_value("Line ${index}".clone(), 48, "#ffffff".clone()),
+        ))
+    }
+    only_titles.bin.push(title_source_with(
+        "t-10".clone(),
+        10,
+        title_value("   ".clone(), 48, "#ffffff".clone()),
+    ))
+
+    let profile = analyze_style(only_titles.clone())
+    assert profile.primary_video_track == Option.None
+    assert profile.shots == 0
+    assert profile.rhythm == "empty"
+    assert profile.cuts.len() == 0
+    assert profile.duration_frames == 110
+    assert std.text.contains(profile.summary.clone(), "empty timeline".clone())
+    assert profile.title_clips == 11
+    assert profile.text.title_clips == 11
+    assert profile.text.samples.len() == MAX_TEXT_SAMPLES
+    let expected_samples: Vec<str> = Vec.new()
+    for i in 0..MAX_TEXT_SAMPLES {
+        expected_samples.push("Line ${i}".clone())
+    }
+    assert profile.text.samples == expected_samples
+    assert profile.text.title_seconds == 3.667
+    assert profile.text.first_frame == Option.Some(0)
+    assert profile.text.last_frame == Option.Some(110)
+    let expected_tags = str_list({
+        let v: Vec<str> = Vec.new()
+        v.push("titles".clone())
+        v
+    })
+    assert profile.tags == expected_tags
+
+    let tf_clips1: Vec<widevideo.core.Clip> = Vec.new()
+    tf_clips1.push(title_clip("title-1".clone(), 0, 10, "t-1".clone()))
+    tf_clips1.push(title_clip("title-2".clone(), 10, 10, "t-2".clone()))
+    tf_clips1.push(title_clip("title-3".clone(), 20, 10, "t-3".clone()))
+    let tf_clips2: Vec<widevideo.core.Clip> = Vec.new()
+    tf_clips2.push(make_clip("footage-a".clone(), 0, 30))
+    tf_clips2.push(make_clip("footage-b".clone(), 30, 30))
+    let tf_tracks: Vec<widevideo.core.Track> = Vec.new()
+    tf_tracks.push(video_track("v1".clone(), tf_clips1))
+    tf_tracks.push(video_track("v2".clone(), tf_clips2))
+    let titles_first = base_project(tf_tracks)
+    titles_first.bin.push(title_source_with("t-1".clone(), 10, title_value("One".clone(), 48, "#ffffff".clone())))
+    titles_first.bin.push(title_source_with("t-2".clone(), 10, title_value("Two".clone(), 48, "#ffffff".clone())))
+    titles_first.bin.push(title_source_with("t-3".clone(), 10, title_value("Three".clone(), 48, "#ffffff".clone())))
+    let profile = analyze_style(titles_first.clone())
+    assert profile.primary_video_track == Option.Some("v2".clone())
+    assert profile.shots == 2
+    let expected_cuts: Vec<i64> = Vec.new()
+    expected_cuts.push(30)
+    assert profile.cuts == expected_cuts
+    let expected_durations: Vec<i64> = Vec.new()
+    expected_durations.push(30)
+    expected_durations.push(30)
+    assert profile.shot_durations == expected_durations
+    assert profile.title_clips == 3
+    let expected_samples2 = str_list({
+        let v: Vec<str> = Vec.new()
+        v.push("One".clone())
+        v.push("Two".clone())
+        v.push("Three".clone())
+        v
+    })
+    assert profile.text.samples == expected_samples2
+    let expected_tags2 = str_list({
+        let v: Vec<str> = Vec.new()
+        v.push("fast-cut".clone())
+        v.push("titles".clone())
+        v
+    })
+    assert profile.tags == expected_tags2
+
+    let bare_clips1: Vec<widevideo.core.Clip> = Vec.new()
+    let bare1 = make_clip("bare-title-1".clone(), 0, 10)
+    bare1.resource = Option.Some("kdenlivetitle".clone())
+    bare_clips1.push(bare1.clone())
+    let bare2 = make_clip("bare-title-2".clone(), 10, 10)
+    bare2.resource = Option.Some("kdenlivetitle".clone())
+    bare_clips1.push(bare2.clone())
+    let bare_clips2: Vec<widevideo.core.Clip> = Vec.new()
+    bare_clips2.push(make_clip("footage".clone(), 0, 30))
+    let bare_tracks: Vec<widevideo.core.Track> = Vec.new()
+    bare_tracks.push(video_track("v1".clone(), bare_clips1))
+    bare_tracks.push(video_track("v2".clone(), bare_clips2))
+    let bare = base_project(bare_tracks)
+    let profile = analyze_style(bare.clone())
+    assert profile.primary_video_track == Option.Some("v2".clone())
+    assert profile.shots == 1
+    assert profile.cuts.len() == 0
+    assert profile.title_clips == 2
+    assert profile.text.title_clips == 2
+    assert profile.text.first_frame == Option.Some(0)
+    assert profile.text.last_frame == Option.Some(20)
+    assert profile.text.title_seconds == 0.667
+    assert profile.text.samples.len() == 0
+    assert profile.text.dominant_color == Option.None
+    assert profile.text.dominant_font_size == Option.None
+    let expected_tags3 = str_list({
+        let v: Vec<str> = Vec.new()
+        v.push("fast-cut".clone())
+        v.push("titles".clone())
+        v
+    })
+    assert profile.tags == expected_tags3
+}
+
+test "style_profile_colour_stats_exclude_neutral_grades_and_sort_luts" {
+    let neutral = make_clip("neutral".clone(), 0, 30)
+    neutral.effects.push(widevideo.core.ColorGrade.effect(widevideo.core.ColorGrade.default()))
+    neutral.effects.push(widevideo.core.Motion.effect(widevideo.core.Motion.neutral()))
+    neutral.effects.push(make_lut_effect("D:/luts/zeta.cube".clone()))
+    let warm = make_clip("warm".clone(), 30, 30)
+    let warm_grade = unwrap_preset("warm".clone()).grade.clone()
+    warm.effects.push(widevideo.core.ColorGrade.effect(warm_grade.clone()))
+    let luts = make_clip("luts".clone(), 60, 30)
+    luts.effects.push(make_lut_effect("D:/luts/alpha.cube".clone()))
+
+    let clips: Vec<widevideo.core.Clip> = Vec.new()
+    clips.push(neutral.clone())
+    clips.push(luts.clone())
+    clips.push(warm.clone())
+    let tracks: Vec<widevideo.core.Track> = Vec.new()
+    tracks.push(video_track("v1".clone(), clips))
+    let p = base_project(tracks)
+    let profile = analyze_style(p.clone())
+    assert profile.shots == 3
+    assert profile.graded_clips == 2
+    assert profile.dominant_grade == Option.Some(warm_grade.clone())
+    assert profile.motion_clips == 1
+    assert profile.dominant_motion == Option.None
+    assert profile.lut_clips == 2
+    let expected_luts = str_list({
+        let v: Vec<str> = Vec.new()
+        v.push("alpha.cube".clone())
+        v.push("zeta.cube".clone())
+        v
+    })
+    assert profile.luts == expected_luts
+    assert effect_count(profile.clone(), "lift_gamma_gain".clone()) == 2
+    assert effect_count(profile.clone(), "avfilter.lut3d".clone()) == 2
+    assert effect_count(profile.clone(), "qtblend".clone()) == 1
+    let expected_tags = str_list({
+        let v: Vec<str> = Vec.new()
+        v.push("fast-cut".clone())
+        v.push("graded".clone())
+        v.push("luts".clone())
+        v.push("motion".clone())
+        v
+    })
+    assert profile.tags == expected_tags
+}
+
+test "style_profile_handles_slow_medium_and_empty_timelines" {
+    let slow_clips: Vec<widevideo.core.Clip> = Vec.new()
+    slow_clips.push(make_clip("a".clone(), 0, 125))
+    let slow_tracks: Vec<widevideo.core.Track> = Vec.new()
+    slow_tracks.push(video_track("v1".clone(), slow_clips))
+    let slow = base_project(slow_tracks)
+    slow.profile.frame_rate = widevideo.core.FrameRate { num: 25, den: 1 }
+    let profile = analyze_style(slow.clone())
+    assert profile.shots == 1
+    assert profile.cuts.len() == 0
+    assert profile.cuts_per_minute == 0.0
+    assert profile.average_shot_frames == 125.0
+    assert profile.median_shot_frames == 125.0
+    assert profile.rhythm == "slow"
+    assert profile.min_speed == 1.0
+    assert profile.max_speed == 1.0
+    assert profile.effects.len() == 0
+    let expected_tags = str_list({
+        let v: Vec<str> = Vec.new()
+        v.push("slow-cut".clone())
+        v
+    })
+    assert profile.tags == expected_tags
+
+    let medium_clips: Vec<widevideo.core.Clip> = Vec.new()
+    medium_clips.push(make_clip("a".clone(), 0, 45))
+    medium_clips.push(make_clip("b".clone(), 45, 45))
+    medium_clips.push(make_clip("c".clone(), 90, 45))
+    let medium_tracks: Vec<widevideo.core.Track> = Vec.new()
+    medium_tracks.push(video_track("v1".clone(), medium_clips))
+    let medium = base_project(medium_tracks)
+    medium.profile.frame_rate = widevideo.core.FrameRate { num: 30, den: 1 }
+    let profile = analyze_style(medium.clone())
+    assert profile.shots == 3
+    let expected_cuts: Vec<i64> = Vec.new()
+    expected_cuts.push(45)
+    expected_cuts.push(90)
+    assert profile.cuts == expected_cuts
+    assert profile.rhythm == "medium"
+    assert profile.cuts_per_minute == 26.67
+    assert profile.median_shot_frames == 45.0
+
+    let empty_clips: Vec<widevideo.core.Clip> = Vec.new()
+    let empty_tracks: Vec<widevideo.core.Track> = Vec.new()
+    empty_tracks.push(video_track("v1".clone(), empty_clips))
+    let empty = base_project(empty_tracks)
+    let profile = analyze_style(empty.clone())
+    assert profile.shots == 0
+    assert profile.rhythm == "empty"
+    assert profile.duration_seconds == 0.0
+    assert profile.average_shot_frames == 0.0
+    assert profile.primary_video_track == Option.None
+    assert profile.dominant_grade == Option.None
+    assert profile.dominant_motion == Option.None
+    assert std.text.contains(profile.summary.clone(), "empty timeline".clone())
+}

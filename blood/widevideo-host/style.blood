@@ -1,0 +1,943 @@
+namespace widevideo.host.style
+
+// Reference-timeline style analysis. Port of crates/widevideo-host/src/style.rs.
+
+@derive(Eq)
+pub struct StyleCount {
+    pub service: str
+    pub count: u64
+}
+
+/// Maximum number of distinct title/caption strings carried as samples.
+pub const MAX_TEXT_SAMPLES: u64 = 8
+
+@derive(Eq)
+pub struct TextAnalysis {
+    pub title_clips: u64
+    pub caption_clips: u64
+    pub title_seconds: f64
+    pub caption_seconds: f64
+    pub first_frame: Option<i64>
+    pub last_frame: Option<i64>
+    pub dominant_color: Option<str>
+    pub colors: Vec<str>
+    pub dominant_font_size: Option<u32>
+    pub font_sizes: Vec<u32>
+    pub samples: Vec<str>
+}
+
+pub fn TextAnalysis.default() -> TextAnalysis {
+    TextAnalysis {
+        title_clips: 0,
+        caption_clips: 0,
+        title_seconds: 0.0,
+        caption_seconds: 0.0,
+        first_frame: Option.None,
+        last_frame: Option.None,
+        dominant_color: Option.None,
+        colors: Vec.new(),
+        dominant_font_size: Option.None,
+        font_sizes: Vec.new(),
+        samples: Vec.new(),
+    }
+}
+
+@derive(Eq)
+pub struct StyleProfile {
+    pub name: str
+    pub width: u32
+    pub height: u32
+    pub frame_rate: widevideo.core.FrameRate
+    pub duration_frames: i64
+    pub duration_seconds: f64
+    pub video_tracks: u64
+    pub audio_tracks: u64
+    pub primary_video_track: Option<str>
+    pub clip_count: u64
+    pub peak_video_clips: u64
+    pub shots: u64
+    pub cuts: Vec<i64>
+    pub cuts_per_minute: f64
+    pub shot_durations: Vec<i64>
+    pub average_shot_frames: f64
+    pub median_shot_frames: f64
+    pub min_shot_frames: i64
+    pub max_shot_frames: i64
+    pub rhythm: str
+    pub speed_changes: u64
+    pub min_speed: f64
+    pub max_speed: f64
+    pub transitions: Vec<StyleCount>
+    pub effects: Vec<StyleCount>
+    pub graded_clips: u64
+    pub dominant_grade: Option<widevideo.core.ColorGrade>
+    pub lut_clips: u64
+    pub luts: Vec<str>
+    pub motion_clips: u64
+    pub dominant_motion: Option<widevideo.core.Motion>
+    pub title_clips: u64
+    pub caption_clips: u64
+    pub markers: u64
+    pub mixed_audio_tracks: u64
+    pub text: TextAnalysis
+    pub tags: Vec<str>
+    pub summary: str
+}
+
+struct TextEntry {
+    start: i64
+    track: u64
+    clip_id: str
+    sample: Option<str>
+    color: Option<str>
+    font_size: Option<u32>
+}
+
+fn cmp_i64(a: i64, b: i64) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+fn cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+fn union_frames(intervals: Vec<(i64, i64)>) -> i64 {
+    let kept: Vec<(i64, i64)> = Vec.new()
+    for i in 0..intervals.len() {
+        if intervals[i].1 > intervals[i].0 {
+            kept.push(intervals[i].clone())
+        }
+    }
+    kept.sort_by { a, b =>
+        let first = cmp_i64(a.0, b.0)
+        if first == std.Ordering.Equal {
+            cmp_i64(a.1, b.1)
+        } else {
+            first
+        }
+    }
+    let total: i64 = 0
+    let has = false
+    let cur_start: i64 = 0
+    let cur_end: i64 = 0
+    for i in 0..kept.len() {
+        let start = kept[i].0
+        let end = kept[i].1
+        if !has {
+            has = true
+            cur_start = start
+            cur_end = end
+        } else if start <= cur_end {
+            if end > cur_end {
+                cur_end = end
+            }
+        } else {
+            total += cur_end - cur_start
+            cur_start = start
+            cur_end = end
+        }
+    }
+    if has {
+        total += cur_end - cur_start
+    }
+    total
+}
+
+fn resource_names_title(clip: widevideo.core.Clip) -> bool {
+    match clip.resource {
+        Option.Some(resource) => std.text.contains(resource.clone(), "kdenlivetitle".clone()),
+        Option.None => false,
+    }
+}
+
+/// The bin source behind a title clip: a `kdenlivetitle` generator source
+/// (editable `Title` or opaque) or a clip resource naming `kdenlivetitle`.
+fn find_title_source(bin: Vec<widevideo.core.Source>, clip: widevideo.core.Clip) -> Option<widevideo.core.Source> {
+    let source_id = match clip.source_id {
+        Option.Some(id) => id.clone(),
+        Option.None => return Option.None,
+    }
+    for i in 0..bin.len() {
+        if bin[i].id == source_id {
+            let source = bin[i].clone()
+            if source.service == widevideo.core.MLT_TITLE_SERVICE || resource_names_title(clip.clone()) {
+                return Option.Some(source)
+            }
+            return Option.None
+        }
+    }
+    Option.None
+}
+
+fn is_title_clip(bin: Vec<widevideo.core.Source>, clip: widevideo.core.Clip) -> bool {
+    if resource_names_title(clip.clone()) {
+        return true
+    }
+    let found = find_title_source(bin.clone(), clip)
+    found.is_some()
+}
+
+fn count_by_service(services: Vec<str>) -> Vec<StyleCount> {
+    let counts: Map<str, u64> = Map.new()
+    for i in 0..services.len() {
+        let service = services[i].clone()
+        match counts.lookup_str(service.clone()) {
+            Option.Some(n) => counts.put(service.clone(), n + 1),
+            Option.None => counts.put(service.clone(), 1),
+        }
+    }
+    let raw = counts.entries()
+    let out: Vec<StyleCount> = Vec.new()
+    for i in 0..raw.len() {
+        out.push(StyleCount { service: raw[i].0.clone(), count: raw[i].1 })
+    }
+    out.sort_by { a, b =>
+        if a.count != b.count {
+            if a.count > b.count { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            std.text.cmp(a.service.clone(), b.service.clone())
+        }
+    }
+    out
+}
+
+fn is_effect_kind(effect: widevideo.core.Effect, base_id: str) -> bool {
+    if effect.id == base_id {
+        return true
+    }
+    std.text.starts_with(effect.id.clone(), "${base_id}-")
+}
+
+fn has_effect(effects: Vec<widevideo.core.Effect>, id: str) -> bool {
+    for i in 0..effects.len() {
+        if is_effect_kind(effects[i].clone(), id.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+fn file_name_of(path: str) -> str {
+    let trimmed = std.text.trim(path.clone())
+    let last: i64 = -1
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 47 || b == 92 {
+            last = i.to_i64()
+        }
+    }
+    if last < 0 {
+        return trimmed.clone()
+    }
+    let start = (last + 1).to_u64()
+    let out = trimmed[start..].clone()
+    if out.len() == 0 {
+        trimmed.clone()
+    } else {
+        out
+    }
+}
+
+fn lut_file_name(effect: widevideo.core.Effect) -> Option<str> {
+    match effect.params.lookup_str(widevideo.core.LUT_FILE_PARAM) {
+        Option.Some(widevideo.core.ParamValue.Text(path)) => {
+            let trimmed = std.text.trim(path.clone())
+            if trimmed.len() > 0 {
+                Option.Some(file_name_of(trimmed.clone()))
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+fn round_to(value: f64, places: u64) -> f64 {
+    let factor: f64 = 1.0
+    let n: u64 = 0
+    while n < places {
+        factor *= 10.0
+        n += 1
+    }
+    std.f64.round(value * factor) / factor
+}
+
+fn pow10_u64(places: u64) -> u64 {
+    let out: u64 = 1
+    let n: u64 = 0
+    while n < places {
+        out *= 10
+        n += 1
+    }
+    out
+}
+
+fn pad_digits(value: u64, width: u64) -> str {
+    let text = "${value}"
+    let out = ""
+    let pad = if text.len() < width { width - text.len() } else { 0 }
+    for _ in 0..pad {
+        out.push("0")
+    }
+    out.push(text.clone())
+    out
+}
+
+fn format_fixed(value: f64, places: u64) -> str {
+    let factor = pow10_u64(places).to_f64()
+    let scaled = std.f64.round(value * factor)
+    let negative = scaled < 0.0
+    let abs_val = if negative { -scaled } else { scaled }
+    let total = abs_val.to_i64()
+    let factor_i = pow10_u64(places).to_i64()
+    let int_part = total / factor_i
+    let frac_part = total % factor_i
+    let sign = if negative { "-" } else { "" }
+    if places == 0 {
+        "${sign}${int_part}"
+    } else {
+        "${sign}${int_part}.${pad_digits(frac_part.to_u64(), places)}"
+    }
+}
+
+fn dominant_str(items: Vec<str>) -> Option<str> {
+    let values: Vec<str> = Vec.new()
+    let counts: Vec<u64> = Vec.new()
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        let found = false
+        for j in 0..values.len() {
+            if values[j] == item {
+                counts[j] = counts[j] + 1
+                found = true
+                break
+            }
+        }
+        if !found {
+            values.push(item.clone())
+            counts.push(1)
+        }
+    }
+    let has_best = false
+    let best_value = ""
+    let best_count: u64 = 0
+    for j in 0..values.len() {
+        if !has_best || counts[j] > best_count {
+            has_best = true
+            best_value = values[j].clone()
+            best_count = counts[j]
+        }
+    }
+    if has_best { Option.Some(best_value.clone()) } else { Option.None }
+}
+
+fn dominant_u32(items: Vec<u32>) -> Option<u32> {
+    let values: Vec<u32> = Vec.new()
+    let counts: Vec<u64> = Vec.new()
+    for i in 0..items.len() {
+        let item = items[i]
+        let found = false
+        for j in 0..values.len() {
+            if values[j] == item {
+                counts[j] = counts[j] + 1
+                found = true
+                break
+            }
+        }
+        if !found {
+            values.push(item)
+            counts.push(1)
+        }
+    }
+    let has_best = false
+    let best_value: u32 = 0
+    let best_count: u64 = 0
+    for j in 0..values.len() {
+        if !has_best || counts[j] > best_count {
+            has_best = true
+            best_value = values[j]
+            best_count = counts[j]
+        }
+    }
+    if has_best { Option.Some(best_value) } else { Option.None }
+}
+
+fn dominant_grade(items: Vec<widevideo.core.ColorGrade>) -> Option<widevideo.core.ColorGrade> {
+    let values: Vec<widevideo.core.ColorGrade> = Vec.new()
+    let counts: Vec<u64> = Vec.new()
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        let found = false
+        for j in 0..values.len() {
+            if values[j] == item {
+                counts[j] = counts[j] + 1
+                found = true
+                break
+            }
+        }
+        if !found {
+            values.push(item.clone())
+            counts.push(1)
+        }
+    }
+    let has_best = false
+    let best_value = widevideo.core.ColorGrade.default()
+    let best_count: u64 = 0
+    for j in 0..values.len() {
+        if !has_best || counts[j] > best_count {
+            has_best = true
+            best_value = values[j].clone()
+            best_count = counts[j]
+        }
+    }
+    if has_best { Option.Some(best_value.clone()) } else { Option.None }
+}
+
+fn dominant_motion(items: Vec<widevideo.core.Motion>) -> Option<widevideo.core.Motion> {
+    let values: Vec<widevideo.core.Motion> = Vec.new()
+    let counts: Vec<u64> = Vec.new()
+    for i in 0..items.len() {
+        let item = items[i]
+        let found = false
+        for j in 0..values.len() {
+            if values[j] == item {
+                counts[j] = counts[j] + 1
+                found = true
+                break
+            }
+        }
+        if !found {
+            values.push(item)
+            counts.push(1)
+        }
+    }
+    let has_best = false
+    let best_value = widevideo.core.Motion.neutral()
+    let best_count: u64 = 0
+    for j in 0..values.len() {
+        if !has_best || counts[j] > best_count {
+            has_best = true
+            best_value = values[j]
+            best_count = counts[j]
+        }
+    }
+    if has_best { Option.Some(best_value) } else { Option.None }
+}
+
+fn dedupe_sorted_strings(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..items.len() {
+        if out.len() == 0 || out[out.len() - 1] != items[i] {
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+fn dedupe_sorted_u32(items: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for i in 0..items.len() {
+        if out.len() == 0 || out[out.len() - 1] != items[i] {
+            out.push(items[i])
+        }
+    }
+    out
+}
+
+fn text_entry_cmp(a: TextEntry, b: TextEntry) -> std.Ordering {
+    let first = cmp_i64(a.start, b.start)
+    if first != std.Ordering.Equal {
+        return first
+    }
+    let second = cmp_u64(a.track, b.track)
+    if second != std.Ordering.Equal {
+        return second
+    }
+    std.text.cmp(a.clip_id.clone(), b.clip_id.clone())
+}
+
+/// Measure the edit style of `project`.
+pub fn analyze_style(project: widevideo.core.Project) -> StyleProfile {
+    let profile = project.profile.clone()
+    let fps_den = if profile.frame_rate.den > 0 { profile.frame_rate.den.to_f64() } else { 1.0 }
+    let fps = profile.frame_rate.num.to_f64() / fps_den
+    let tracks = project.sequence.tracks.clone()
+    let bin = project.bin.clone()
+
+    let video_tracks: u64 = 0
+    let audio_tracks: u64 = 0
+    let has_primary = false
+    let primary_clips: u64 = 0
+    let primary_index: u64 = 0
+    for ti in 0..tracks.len() {
+        let track = tracks[ti].clone()
+        match track.kind {
+            widevideo.core.TrackKind.Video => {
+                video_tracks += 1
+                let count: u64 = 0
+                for ci in 0..track.clips.len() {
+                    if !is_title_clip(bin.clone(), track.clips[ci].clone()) {
+                        count += 1
+                    }
+                }
+                if count > 0 {
+                    if !has_primary || count > primary_clips {
+                        has_primary = true
+                        primary_clips = count
+                        primary_index = ti
+                    }
+                }
+            },
+            widevideo.core.TrackKind.Audio => audio_tracks += 1,
+        }
+    }
+
+    let duration_frames: i64 = 0
+    let clip_count: u64 = 0
+    let speed_changes: u64 = 0
+    let min_speed: f64 = 1.0e308
+    let max_speed: f64 = 0.0
+    let effect_services: Vec<str> = Vec.new()
+    let graded_clips: u64 = 0
+    let lut_clips: u64 = 0
+    let luts: Vec<str> = Vec.new()
+    let motion_clips: u64 = 0
+    let title_clips: u64 = 0
+    let caption_clips: u64 = 0
+    let title_intervals: Vec<(i64, i64)> = Vec.new()
+    let caption_intervals: Vec<(i64, i64)> = Vec.new()
+    let has_first_frame = false
+    let text_first_frame: i64 = 0
+    let has_last_frame = false
+    let text_last_frame: i64 = 0
+    let text_entries: Vec<TextEntry> = Vec.new()
+    let grades: Vec<widevideo.core.ColorGrade> = Vec.new()
+    let motions: Vec<widevideo.core.Motion> = Vec.new()
+
+    for ti in 0..tracks.len() {
+        let track = tracks[ti].clone()
+        for ei in 0..track.effects.len() {
+            effect_services.push(track.effects[ei].service.clone())
+        }
+        for ci in 0..track.clips.len() {
+            let clip = track.clips[ci].clone()
+            let end_raw = clip.start.raw + clip.duration.raw
+            if end_raw > duration_frames {
+                duration_frames = end_raw
+            }
+            for ei in 0..clip.effects.len() {
+                effect_services.push(clip.effects[ei].service.clone())
+            }
+            if track.kind == widevideo.core.TrackKind.Video {
+                clip_count += 1
+                if has_effect(clip.effects.clone(), widevideo.core.COLOR_GRADE_EFFECT_ID.clone()) {
+                    graded_clips += 1
+                    for ei in 0..clip.effects.len() {
+                        let effect = clip.effects[ei].clone()
+                        if is_effect_kind(effect.clone(), widevideo.core.COLOR_GRADE_EFFECT_ID.clone()) {
+                            match widevideo.core.ColorGrade.from_effect(effect.clone()) {
+                                Option.Some(grade) => {
+                                    if !widevideo.core.ColorGrade.is_neutral(grade.clone()) {
+                                        grades.push(grade.clone())
+                                    }
+                                },
+                                Option.None => (),
+                            }
+                        }
+                    }
+                }
+                if has_effect(clip.effects.clone(), widevideo.core.LUT_EFFECT_ID.clone()) {
+                    lut_clips += 1
+                    for ei in 0..clip.effects.len() {
+                        let effect = clip.effects[ei].clone()
+                        if is_effect_kind(effect.clone(), widevideo.core.LUT_EFFECT_ID.clone()) {
+                            match lut_file_name(effect.clone()) {
+                                Option.Some(name) => {
+                                    let known = false
+                                    for j in 0..luts.len() {
+                                        if luts[j] == name {
+                                            known = true
+                                        }
+                                    }
+                                    if !known {
+                                        luts.push(name.clone())
+                                    }
+                                },
+                                Option.None => (),
+                            }
+                        }
+                    }
+                }
+                if has_effect(clip.effects.clone(), widevideo.core.MOTION_EFFECT_ID.clone()) {
+                    motion_clips += 1
+                    for ei in 0..clip.effects.len() {
+                        let effect = clip.effects[ei].clone()
+                        if is_effect_kind(effect.clone(), widevideo.core.MOTION_EFFECT_ID.clone()) {
+                            match widevideo.core.Motion.from_effect(effect.clone()) {
+                                Option.Some(motion) => {
+                                    if !widevideo.core.Motion.is_neutral(motion) {
+                                        motions.push(motion)
+                                    }
+                                },
+                                Option.None => (),
+                            }
+                        }
+                    }
+                }
+                if is_title_clip(bin.clone(), clip.clone()) {
+                    title_clips += 1
+                    let start_raw = clip.start.raw
+                    let end_val = if end_raw > start_raw { end_raw } else { start_raw }
+                    let interval = (start_raw, end_val)
+                    title_intervals.push(interval.clone())
+                    if !has_first_frame || start_raw < text_first_frame {
+                        has_first_frame = true
+                        text_first_frame = start_raw
+                    }
+                    if !has_last_frame || end_raw > text_last_frame {
+                        has_last_frame = true
+                        text_last_frame = end_raw
+                    }
+                    let caption = std.text.starts_with(clip.id.clone(), "caption".clone())
+                    match clip.source_id {
+                        Option.Some(id) => {
+                            if std.text.starts_with(id.clone(), "caption".clone()) {
+                                caption = true
+                            }
+                        },
+                        Option.None => (),
+                    }
+                    if caption {
+                        caption_clips += 1
+                        caption_intervals.push(interval)
+                    }
+                    let has_sample = false
+                    let sample = ""
+                    let has_color = false
+                    let color = ""
+                    let has_font = false
+                    let font_size: u32 = 0
+                    match find_title_source(bin.clone(), clip.clone()) {
+                        Option.Some(source) => {
+                            match source.title {
+                                Option.Some(title) => {
+                                    let text = std.text.trim(title.text.clone())
+                                    if text.len() > 0 {
+                                        has_sample = true
+                                        sample = text.clone()
+                                    }
+                                    let raw_color = std.text.trim(title.color.clone())
+                                    if raw_color.len() > 0 {
+                                        has_color = true
+                                        color = match widevideo.core.normalize_hex_color(raw_color.clone()) {
+                                            Option.Some(canon) => canon.clone(),
+                                            Option.None => raw_color.clone(),
+                                        }
+                                    }
+                                    has_font = true
+                                    font_size = title.font_size
+                                },
+                                Option.None => (),
+                            }
+                        },
+                        Option.None => (),
+                    }
+                    text_entries.push(TextEntry {
+                        start: start_raw,
+                        track: ti,
+                        clip_id: clip.id.clone(),
+                        sample: if has_sample { Option.Some(sample.clone()) } else { Option.None },
+                        color: if has_color { Option.Some(color.clone()) } else { Option.None },
+                        font_size: if has_font { Option.Some(font_size) } else { Option.None },
+                    })
+                }
+            }
+            if std.f64.abs(clip.speed - 1.0) > 1e-9 {
+                speed_changes += 1
+                if clip.speed < min_speed {
+                    min_speed = clip.speed
+                }
+                if clip.speed > max_speed {
+                    max_speed = clip.speed
+                }
+            }
+        }
+    }
+    let final_min_speed = if speed_changes == 0 { 1.0 } else { min_speed }
+    let final_max_speed = if speed_changes == 0 { 1.0 } else { max_speed }
+
+    let shot_durations: Vec<i64> = Vec.new()
+    let cuts: Vec<i64> = Vec.new()
+    if has_primary {
+        let track = tracks[primary_index].clone()
+        let clips: Vec<widevideo.core.Clip> = Vec.new()
+        for ci in 0..track.clips.len() {
+            let clip = track.clips[ci].clone()
+            if !is_title_clip(bin.clone(), clip.clone()) {
+                clips.push(clip.clone())
+            }
+        }
+        clips.sort_by { a, b =>
+            let first = cmp_i64(a.start.raw, b.start.raw)
+            if first == std.Ordering.Equal {
+                std.text.cmp(a.id.clone(), b.id.clone())
+            } else {
+                first
+            }
+        }
+        for i in 0..clips.len() {
+            let clip = clips[i].clone()
+            let dur = if clip.duration.raw > 0 { clip.duration.raw } else { 0 }
+            shot_durations.push(dur)
+            if i > 0 {
+                cuts.push(clip.start.raw)
+            }
+        }
+    }
+    let shots = shot_durations.len()
+    let duration_seconds = duration_frames.to_f64() / fps
+    let cuts_per_minute = if duration_seconds > 0.0 {
+        round_to(cuts.len().to_f64() * 60.0 / duration_seconds, 2)
+    } else {
+        0.0
+    }
+    let average_shot_frames: f64 = 0.0
+    let median_shot_frames: f64 = 0.0
+    let min_shot_frames: i64 = 0
+    let max_shot_frames: i64 = 0
+    if shots > 0 {
+        let total: i64 = 0
+        for i in 0..shot_durations.len() {
+            total += shot_durations[i]
+        }
+        let average = total.to_f64() / shots.to_f64()
+        let sorted = shot_durations.clone()
+        sorted.sort_by { a, b => cmp_i64(a.clone(), b.clone()) }
+        let median = if sorted.len() % 2 == 1 {
+            sorted[sorted.len() / 2].to_f64()
+        } else {
+            (sorted[sorted.len() / 2 - 1] + sorted[sorted.len() / 2]).to_f64() / 2.0
+        }
+        average_shot_frames = round_to(average, 2)
+        median_shot_frames = round_to(median, 2)
+        min_shot_frames = sorted[0]
+        max_shot_frames = sorted[sorted.len() - 1]
+    }
+    let average_shot_seconds = if fps > 0.0 { average_shot_frames / fps } else { 0.0 }
+    let rhythm = if shots == 0 {
+        "empty".clone()
+    } else if average_shot_seconds < 1.5 {
+        "fast".clone()
+    } else if average_shot_seconds < 4.0 {
+        "medium".clone()
+    } else {
+        "slow".clone()
+    }
+
+    // Peak number of overlapping video clips (sweep over clip edges).
+    let edges: Vec<(i64, i64)> = Vec.new()
+    for ti in 0..tracks.len() {
+        let track = tracks[ti].clone()
+        if track.kind != widevideo.core.TrackKind.Video {
+            continue
+        }
+        for ci in 0..track.clips.len() {
+            let clip = track.clips[ci].clone()
+            if clip.duration.raw > 0 {
+                edges.push((clip.start.raw, 1))
+                edges.push((clip.start.raw + clip.duration.raw, -1))
+            }
+        }
+    }
+    edges.sort_by { a, b =>
+        let first = cmp_i64(a.0, b.0)
+        if first == std.Ordering.Equal {
+            cmp_i64(a.1, b.1)
+        } else {
+            first
+        }
+    }
+    let current: i64 = 0
+    let peak_video_clips: u64 = 0
+    for i in 0..edges.len() {
+        current += edges[i].1
+        let clamped = if current > 0 { current.to_u64() } else { 0 }
+        if clamped > peak_video_clips {
+            peak_video_clips = clamped
+        }
+    }
+
+    let transition_services: Vec<str> = Vec.new()
+    for i in 0..project.sequence.transitions.len() {
+        transition_services.push(project.sequence.transitions[i].service.clone())
+    }
+    let transitions = count_by_service(transition_services)
+    let effects = count_by_service(effect_services)
+
+    let mixed_audio_tracks: u64 = 0
+    let mixes = project.track_mix.entries()
+    for i in 0..mixes.len() {
+        let mix = mixes[i].1
+        if std.f64.abs(mix.gain_db) > 1e-9 || std.f64.abs(mix.pan) > 1e-9 {
+            mixed_audio_tracks += 1
+        }
+    }
+
+    luts.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+    text_entries.sort_by { a, b => text_entry_cmp(a, b) }
+    let title_colors: Vec<str> = Vec.new()
+    let title_font_sizes: Vec<u32> = Vec.new()
+    let text_samples: Vec<str> = Vec.new()
+    for i in 0..text_entries.len() {
+        let entry = text_entries[i].clone()
+        match entry.color {
+            Option.Some(color) => title_colors.push(color.clone()),
+            Option.None => (),
+        }
+        match entry.font_size {
+            Option.Some(size) => title_font_sizes.push(size),
+            Option.None => (),
+        }
+        match entry.sample {
+            Option.Some(sample) => {
+                let known = false
+                for j in 0..text_samples.len() {
+                    if text_samples[j] == sample {
+                        known = true
+                    }
+                }
+                if !known && text_samples.len() < MAX_TEXT_SAMPLES {
+                    text_samples.push(sample.clone())
+                }
+            },
+            Option.None => (),
+        }
+    }
+    let text_dominant_color = dominant_str(title_colors.clone())
+    let text_dominant_font_size = dominant_u32(title_font_sizes.clone())
+    let sorted_colors = title_colors.clone()
+    sorted_colors.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+    let colors = dedupe_sorted_strings(sorted_colors)
+    let sorted_font_sizes = title_font_sizes.clone()
+    sorted_font_sizes.sort_by { a, b => cmp_u64(a.to_u64(), b.to_u64()) }
+    let font_sizes = dedupe_sorted_u32(sorted_font_sizes)
+    let title_seconds = if fps > 0.0 {
+        round_to(union_frames(title_intervals).to_f64() / fps, 3)
+    } else {
+        0.0
+    }
+    let caption_seconds = if fps > 0.0 {
+        round_to(union_frames(caption_intervals).to_f64() / fps, 3)
+    } else {
+        0.0
+    }
+    let text = TextAnalysis {
+        title_clips: title_clips,
+        caption_clips: caption_clips,
+        title_seconds: title_seconds,
+        caption_seconds: caption_seconds,
+        first_frame: if has_first_frame { Option.Some(text_first_frame) } else { Option.None },
+        last_frame: if has_last_frame { Option.Some(text_last_frame) } else { Option.None },
+        dominant_color: text_dominant_color,
+        colors: colors,
+        dominant_font_size: text_dominant_font_size,
+        font_sizes: font_sizes,
+        samples: text_samples,
+    }
+    let tags: Vec<str> = Vec.new()
+    if shots > 0 {
+        tags.push("${rhythm}-cut")
+    }
+    if transitions.len() > 0 {
+        tags.push("transitions".clone())
+    }
+    if speed_changes > 0 {
+        tags.push("speed-changes".clone())
+    }
+    if graded_clips > 0 {
+        tags.push("graded".clone())
+    }
+    if lut_clips > 0 {
+        tags.push("luts".clone())
+    }
+    if motion_clips > 0 {
+        tags.push("motion".clone())
+    }
+    if title_clips > 0 {
+        tags.push("titles".clone())
+    }
+    if caption_clips > 0 {
+        tags.push("captions".clone())
+    }
+    if mixed_audio_tracks > 0 {
+        tags.push("audio-mix".clone())
+    }
+
+    let summary = ""
+    if shots == 0 {
+        summary = "${project.name} - empty timeline (${format_fixed(duration_seconds, 2)}s, ${format_fixed(fps, 0)} fps)"
+    } else {
+        let transition_total: u64 = 0
+        for i in 0..transitions.len() {
+            transition_total += transitions[i].count
+        }
+        let effect_total: u64 = 0
+        for i in 0..effects.len() {
+            effect_total += effects[i].count
+        }
+        summary = "${project.name} - ${shots} shot(s), ${format_fixed(duration_seconds, 2)}s, avg ${format_fixed(average_shot_seconds, 2)}s, ${format_fixed(cuts_per_minute, 2)} cuts/min, ${rhythm} (${transition_total} transition(s), ${effect_total} effect(s), ${graded_clips} graded, ${lut_clips} LUT, ${motion_clips} motion, ${title_clips} title(s))"
+    }
+
+    StyleProfile {
+        name: project.name.clone(),
+        width: profile.width,
+        height: profile.height,
+        frame_rate: profile.frame_rate.clone(),
+        duration_frames: duration_frames,
+        duration_seconds: round_to(duration_seconds, 3),
+        video_tracks: video_tracks,
+        audio_tracks: audio_tracks,
+        primary_video_track: if has_primary { Option.Some(tracks[primary_index].id.clone()) } else { Option.None },
+        clip_count: clip_count,
+        peak_video_clips: peak_video_clips,
+        shots: shots,
+        cuts: cuts,
+        cuts_per_minute: cuts_per_minute,
+        shot_durations: shot_durations,
+        average_shot_frames: average_shot_frames,
+        median_shot_frames: median_shot_frames,
+        min_shot_frames: min_shot_frames,
+        max_shot_frames: max_shot_frames,
+        rhythm: rhythm.clone(),
+        speed_changes: speed_changes,
+        min_speed: final_min_speed,
+        max_speed: final_max_speed,
+        transitions: transitions,
+        effects: effects,
+        graded_clips: graded_clips,
+        dominant_grade: dominant_grade(grades),
+        lut_clips: lut_clips,
+        luts: luts,
+        motion_clips: motion_clips,
+        dominant_motion: dominant_motion(motions),
+        title_clips: title_clips,
+        caption_clips: caption_clips,
+        markers: project.markers.len(),
+        mixed_audio_tracks: mixed_audio_tracks,
+        text: text,
+        tags: tags,
+        summary: summary.clone(),
+    }
+}
