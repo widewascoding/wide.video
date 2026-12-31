@@ -1,0 +1,477 @@
+namespace widevideo.core
+
+// Tests ported from crates/widevideo-core/src/lib.rs (slice 1: fixtures and
+// the core transactional engine behaviours).
+
+fn core_fixture() -> Project {
+    let project = Project.empty("Test", Profile.hd_1080p25())
+    project.bin.push(Source {
+        id: "src-1",
+        service: "avformat",
+        resource: "clip.mp4",
+        length: .Some(Frame.new(500)),
+        caption: .None,
+        hash: .None,
+        extra: Map.new(),
+        title: .None,
+    })
+    let clips: Vec<Clip> = Vec.new()
+    clips.push(Clip {
+        id: "clip-a",
+        source_id: .Some("src-1"),
+        resource: .None,
+        start: Frame.new(0),
+        duration: Frame.new(100),
+        source_in: Frame.new(0),
+        speed: 1.0,
+        effects: Vec.new(),
+        label: .Some("A"),
+        color: .None,
+    })
+    project.sequence.tracks.push(Track {
+        id: "v1",
+        kind: TrackKind.Video,
+        name: "V1",
+        muted: false,
+        hidden: false,
+        locked: false,
+        height: 67,
+        clips: clips,
+        effects: Vec.new(),
+    })
+    project
+}
+
+fn core_clip(id: str, start: i64, duration: i64) -> Clip {
+    Clip {
+        id: id.clone(),
+        source_id: .Some("src-1"),
+        resource: .None,
+        start: Frame.new(start),
+        duration: Frame.new(duration),
+        source_in: Frame.new(0),
+        speed: 1.0,
+        effects: Vec.new(),
+        label: .None,
+        color: .None,
+    }
+}
+
+fn core_engine(project: Project) -> Engine {
+    match Engine.new(project) {
+        .Ok(e) => e,
+        .Err(_) => {
+            assert false
+            Engine {
+                project: Project.empty("Test", Profile.hd_1080p25()),
+                undo_stack: Vec.new(),
+                redo_stack: Vec.new(),
+            }
+        },
+    }
+}
+
+fn core_expect_ok(move r: Result<Applied, EngineError>) -> Applied {
+    match r {
+        .Ok(a) => a,
+        .Err(_) => {
+            assert false
+            Applied {
+                revision: 0,
+                label: "",
+                actor: "",
+                operations: Vec.new(),
+                inverse_ops: Vec.new(),
+            }
+        },
+    }
+}
+
+fn core_expect_err(move r: Result<Applied, EngineError>) -> EngineError {
+    match r {
+        .Ok(_) => {
+            assert false
+            .EmptyTransaction
+        },
+        .Err(err) => err,
+    }
+}
+
+fn core_apply_ok(mut engine: Engine, tx: Transaction) -> Applied needs { std.sys.Clock } {
+    core_expect_ok(engine.apply(tx))
+}
+
+fn core_undo_ok(mut engine: Engine, actor: str) -> Applied needs { std.sys.Clock } {
+    core_expect_ok(engine.undo(actor))
+}
+
+fn core_redo_ok(mut engine: Engine, actor: str) -> Applied needs { std.sys.Clock } {
+    core_expect_ok(engine.redo(actor))
+}
+
+test "split_move_trim_undo_redo_roundtrip" {
+  provide { std.sys.Clock.Test } {
+    let engine = core_engine(core_fixture())
+    let before = engine.project()
+
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.SplitClip {
+        track_id: "v1",
+        clip_id: "clip-a",
+        at: Frame.new(40),
+        new_clip_id: "clip-a-right",
+    })
+    ops.push(Operation.MoveClip {
+        from_track: "v1",
+        clip_id: "clip-a-right",
+        to_track: "v1",
+        start: Frame.new(120),
+    })
+    ops.push(Operation.TrimClip {
+        track_id: "v1",
+        clip_id: "clip-a-right",
+        start: Frame.new(120),
+        duration: Frame.new(30),
+        source_in: Frame.new(50),
+    })
+    let applied = core_apply_ok(mut engine, Transaction.new("Cut the intro", "human:editor", ops))
+    assert applied.revision == 1
+    let current = engine.project()
+    let clips = current.sequence.tracks[0].clips
+    assert clips.len() == 2
+    assert clips[0].id == "clip-a"
+    assert clips[0].duration == Frame.new(40)
+    assert clips[1].id == "clip-a-right"
+    assert clips[1].start == Frame.new(120)
+    assert clips[1].duration == Frame.new(30)
+    assert clips[1].source_in == Frame.new(50)
+
+    core_undo_ok(mut engine, "ai:freecode")
+    let current = engine.project()
+    assert current.sequence.tracks[0].clips.len() == 1
+    assert current.sequence.tracks[0].clips[0] == before.sequence.tracks[0].clips[0]
+    assert current.revision == 2
+
+    core_redo_ok(mut engine, "human:editor")
+    let current = engine.project()
+    let clips = current.sequence.tracks[0].clips
+    assert clips.len() == 2
+    assert clips[1].start == Frame.new(120)
+    assert clips[1].duration == Frame.new(30)
+    assert current.revision == 3
+  }
+}
+
+test "failed_batch_rolls_back_completely" {
+  provide { std.sys.Clock.Test } {
+    let engine = core_engine(core_fixture())
+    let before = engine.project()
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.AddMarker(Marker {
+        id: "m1",
+        frame: Frame.new(10),
+        text: "should not survive",
+        color: .None,
+        category: .None,
+        duration: .None,
+    }))
+    ops.push(Operation.AddClip {
+        track_id: "v1",
+        clip: core_clip("clip-b", 50, 100),
+    })
+    let err = core_expect_err(engine.apply(Transaction.new("Bad overlap batch", "ai:freecode", ops)))
+    assert EngineError.message(err).contains("overlap".clone())
+    assert engine.project() == before
+    assert engine.undo_stack().is_empty()
+  }
+}
+
+test "stale_revision_and_proposals_do_not_mutate" {
+  provide { std.sys.Clock.Test } {
+    let engine = core_engine(core_fixture())
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.AddClip {
+        track_id: "v1",
+        clip: core_clip("clip-b", 100, 50),
+    })
+    let tx = Transaction.new("Add clip", "ai:freecode", ops)
+    tx.base_revision = .Some(0)
+    let proposal = engine.propose(tx.clone())
+    assert proposal.valid
+    assert !proposal.inverse_ops.is_empty()
+    assert engine.project().revision == 0
+    let current = engine.project()
+    for i in 0..current.sequence.tracks[0].clips.len() {
+        assert current.sequence.tracks[0].clips[i].id != "clip-b"
+    }
+    assert engine.undo_stack().len() == 0
+
+    core_apply_ok(mut engine, tx.clone())
+    let stale = core_expect_err(engine.apply(tx))
+    assert stale == EngineError.RevisionConflict { expected: 0, actual: 1 }
+  }
+}
+
+test "effects_markers_and_zone_are_transactional" {
+  provide { std.sys.Clock.Test } {
+    let params: Map<str, ParamValue> = Map.new()
+    params.insert("start".clone(), ParamValue.Number(1.0))
+    let keyframes: Vec<Keyframe> = Vec.new()
+    keyframes.push(Keyframe {
+        frame: Frame.new(0),
+        value: 1.0,
+        interpolation: Interpolation.Linear,
+    })
+    let effect = Effect {
+        id: "fx-1",
+        service: "brightness",
+        params: params,
+        keyframe_param: .Some("level"),
+        keyframes: keyframes,
+        disabled: false,
+        in_range: .None,
+    }
+    let engine = core_engine(core_fixture())
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.AddEffect {
+        track_id: "v1",
+        clip_id: .Some("clip-a"),
+        effect: effect,
+    })
+    ops.push(Operation.AddMarker(Marker {
+        id: "m1",
+        frame: Frame.new(25),
+        text: "tighten here",
+        color: .Some("#ff0000"),
+        category: .Some("review"),
+        duration: .None,
+    }))
+    ops.push(Operation.SetZone(.Some(TimeRange.new(Frame.new(0), Frame.new(25)))))
+    core_apply_ok(mut engine, Transaction.new("Look + notes", "ai:freecode", ops))
+    let current = engine.project()
+    assert current.sequence.tracks[0].clips[0].effects.len() == 1
+    assert current.markers.len() == 1
+    let zone = current.zone.get()?
+    assert zone.duration == Frame.new(25)
+    core_undo_ok(mut engine, "human")
+    let current = engine.project()
+    assert current.sequence.tracks[0].clips[0].effects.len() == 0
+    assert current.markers.len() == 0
+    assert current.zone.is_none()
+  }
+}
+
+test "bin_sources_are_added_removed_and_guarded" {
+  provide { std.sys.Clock.Test } {
+    let engine = core_engine(core_fixture())
+    let before = engine.project().bin.len()
+    let source = Source {
+        id: "s-new",
+        service: "avformat-novalidate",
+        resource: "media/clip.mp4",
+        length: .Some(Frame.new(250)),
+        caption: .Some("clip"),
+        hash: .Some("abc"),
+        extra: Map.new(),
+        title: .None,
+    }
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.AddSource(source.clone()))
+    core_apply_ok(mut engine, Transaction.new("import media", "human", ops))
+    assert engine.project().bin.len() == before + 1
+    let current = engine.project()
+    assert current.bin[current.bin.len() - 1] == source
+
+    // Duplicate ids and empty fields are rejected.
+    let bad_duplicate = source.clone()
+    let bad_blank = Source {
+        id: "s-blank",
+        service: source.service.clone(),
+        resource: "  ",
+        length: source.length,
+        caption: source.caption.clone(),
+        hash: source.hash.clone(),
+        extra: source.extra.clone(),
+        title: source.title.clone(),
+    }
+    let bad_noservice = Source {
+        id: "s-noservice",
+        service: "",
+        resource: source.resource.clone(),
+        length: source.length,
+        caption: source.caption.clone(),
+        hash: source.hash.clone(),
+        extra: source.extra.clone(),
+        title: source.title.clone(),
+    }
+    let bads: Vec<Source> = Vec.new()
+    bads.push(bad_duplicate)
+    bads.push(bad_blank)
+    bads.push(bad_noservice)
+    for i in 0..bads.len() {
+        let bad_ops: Vec<Operation> = Vec.new()
+        bad_ops.push(Operation.AddSource(bads[i].clone()))
+        assert engine.apply(Transaction.new("bad source", "human", bad_ops)).is_err()
+    }
+
+    // Undo removes it again; redo puts it back at the same position.
+    core_undo_ok(mut engine, "human")
+    assert engine.project().bin.len() == before
+    core_redo_ok(mut engine, "human")
+    assert engine.project().bin.len() == before + 1
+
+    // A clip referencing the source blocks removal...
+    let clip = Clip {
+        id: "clip-new",
+        source_id: .Some("s-new"),
+        resource: .None,
+        start: Frame.new(200),
+        duration: Frame.new(50),
+        source_in: Frame.new(0),
+        speed: 1.0,
+        effects: Vec.new(),
+        label: .None,
+        color: .None,
+    }
+    let place_ops: Vec<Operation> = Vec.new()
+    place_ops.push(Operation.AddClip {
+        track_id: "v1",
+        clip: clip,
+    })
+    core_apply_ok(mut engine, Transaction.new("place clip", "human", place_ops))
+    let remove_ops: Vec<Operation> = Vec.new()
+    remove_ops.push(Operation.RemoveSource("s-new"))
+    let err = core_expect_err(engine.apply(Transaction.new("remove used source", "human", remove_ops)))
+    assert EngineError.message(err).contains("in use by clip clip-new".clone())
+    assert engine.project().bin.len() == before + 1
+
+    // ...and once the clip is gone, removal and undo work in place.
+    core_undo_ok(mut engine, "human")
+    let remove_ops2: Vec<Operation> = Vec.new()
+    remove_ops2.push(Operation.RemoveSource("s-new"))
+    core_apply_ok(mut engine, Transaction.new("remove source", "human", remove_ops2))
+    let current = engine.project()
+    for i in 0..current.bin.len() {
+        assert current.bin[i].id != "s-new"
+    }
+    core_undo_ok(mut engine, "human")
+    let current = engine.project()
+    assert current.bin[current.bin.len() - 1].id == "s-new"
+    let missing_ops: Vec<Operation> = Vec.new()
+    missing_ops.push(Operation.RemoveSource("nope"))
+    let err = core_expect_err(engine.apply(Transaction.new("missing source", "human", missing_ops)))
+    assert EngineError.message(err).contains("source nope not found".clone())
+  }
+}
+
+test "removing_a_track_can_be_undone_in_place" {
+  provide { std.sys.Clock.Test } {
+    let engine = core_engine(core_fixture())
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.RemoveTrack("v1"))
+    core_apply_ok(mut engine, Transaction.new("Remove V1", "human", ops))
+    assert engine.project().sequence.tracks.is_empty()
+    core_undo_ok(mut engine, "human")
+    let current = engine.project()
+    assert current.sequence.tracks[0].id == "v1"
+    assert current.sequence.tracks[0].clips[0].id == "clip-a"
+  }
+}
+
+test "empty_transaction_is_rejected" {
+  provide { std.sys.Clock.Test } {
+    let engine = core_engine(core_fixture())
+    let ops: Vec<Operation> = Vec.new()
+    let err = core_expect_err(engine.apply(Transaction.new("Nothing", "human", ops)))
+    assert err == EngineError.EmptyTransaction
+    assert engine.project().revision == 0
+  }
+}
+
+test "markers_resolve_categories_and_update_transactionally" {
+  provide { std.sys.Clock.Test } {
+    let project = core_fixture()
+    project.marker_categories = MarkerCategory.defaults()
+    let engine = core_engine(project)
+
+    // No category/colour -> first category; range marker keeps duration.
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.AddMarker(Marker {
+        id: "m0",
+        frame: Frame.new(10),
+        text: "start",
+        color: .None,
+        category: .None,
+        duration: .Some(Frame.new(15)),
+    }))
+    core_apply_ok(mut engine, Transaction.new("add default marker", "human", ops))
+    let current = engine.project()
+    let m0 = current.markers[0].clone()
+    assert m0.category == .Some("Category 1".clone())
+    assert m0.color == .Some("#9b59b6".clone())
+    assert m0.duration == .Some(Frame.new(15))
+
+    // Unknown named category creates a new category entry.
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.AddMarker(Marker {
+        id: "m1",
+        frame: Frame.new(5),
+        text: "review",
+        color: .Some("#ff0000"),
+        category: .Some("Review"),
+        duration: .None,
+    }))
+    core_apply_ok(mut engine, Transaction.new("add review marker", "human", ops))
+    let current = engine.project()
+    assert current.markers.len() == 2
+    // Sorted by frame.
+    assert current.markers[0].id == "m1"
+    let review_found = false
+    let review_index: i64 = 0
+    let review_color = ""
+    for i in 0..current.marker_categories.len() {
+        if current.marker_categories[i].name == "Review" {
+            review_index = current.marker_categories[i].index
+            review_color = current.marker_categories[i].color.clone()
+            review_found = true
+        }
+    }
+    assert review_found
+    assert review_index == 9
+    assert review_color == "#ff0000"
+    assert current.markers[0].category == .Some("Review".clone())
+
+    // Two markers at one frame are rejected and rolled back.
+    let before = engine.project()
+    let dup_ops: Vec<Operation> = Vec.new()
+    dup_ops.push(Operation.AddMarker(Marker {
+        id: "m2",
+        frame: Frame.new(5),
+        text: "clash",
+        color: .None,
+        category: .None,
+        duration: .None,
+    }))
+    let err = core_expect_err(engine.apply(Transaction.new("duplicate frame", "human", dup_ops)))
+    assert EngineError.message(err).contains("invalid marker".clone())
+    assert engine.project() == before
+
+    // Update moves the marker and keeps its identity; undo restores it.
+    let moved = engine.project().markers[0].clone()
+    moved.frame = Frame.new(40)
+    moved.text = "moved".clone()
+    let move_ops: Vec<Operation> = Vec.new()
+    move_ops.push(Operation.UpdateMarker(moved))
+    core_apply_ok(mut engine, Transaction.new("move marker", "human", move_ops))
+    let current = engine.project()
+    assert current.markers[0].id == "m0"
+    assert current.markers[1].id == "m1"
+    assert current.markers[1].frame == Frame.new(40)
+    assert current.markers[1].text == "moved"
+    core_undo_ok(mut engine, "human")
+    let current = engine.project()
+    assert current.markers[0].id == "m1"
+    assert current.markers[0].frame == Frame.new(5)
+    assert current.markers[0].text == "review"
+  }
+}
