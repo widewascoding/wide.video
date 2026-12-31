@@ -1,0 +1,235 @@
+namespace widevideo.core
+
+// Typed edit operations shared by the GUI, CLI, and control plane.
+
+/// One breakpoint of a stepped speed ramp: `at` is the fraction of the clip's
+/// source content (0..1, first point at 0) where `speed` starts, and that
+/// speed holds until the next point (or the end of the clip).
+@derive(Copy, Eq)
+pub struct SpeedRampPoint {
+    pub at: f64
+    pub speed: f64
+}
+
+/// Minimum and maximum number of points a speed ramp may carry.
+pub const SPEED_RAMP_MIN_POINTS: u64 = 2
+pub const SPEED_RAMP_MAX_POINTS: u64 = 32
+
+/// Validate a stepped speed ramp's points: 2..=32 strictly increasing `at`
+/// values in `[0, 1)` starting at 0, each with a finite speed in 0.01..=20.
+pub fn validate_speed_ramp(points: [SpeedRampPoint]) -> Result<(), str> {
+    if points.len() < SPEED_RAMP_MIN_POINTS || points.len() > SPEED_RAMP_MAX_POINTS {
+        return .Err("a speed ramp needs between $SPEED_RAMP_MIN_POINTS and $SPEED_RAMP_MAX_POINTS points (got ${points.len()})")
+    }
+    let previous_at: Option<f64> = .None
+    for i in 0..points.len() {
+        let point = points[i]
+        if !std.f64.is_finite(point.at) || point.at < 0.0 || point.at >= 1.0 {
+            return .Err("speed ramp point $i has at ${format_number(point.at)} outside 0..1")
+        }
+        match previous_at {
+            .Some(previous) => {
+                if point.at <= previous {
+                    return .Err("speed ramp points must have strictly increasing at values (point $i is at ${format_number(point.at)})")
+                }
+            },
+            .None => {
+                if std.f64.abs(point.at) > 1e-12 {
+                    return .Err("a speed ramp must start at at 0")
+                }
+            },
+        }
+        if !std.f64.is_finite(point.speed) || point.speed < 0.01 || point.speed > 20.0 {
+            return .Err("speed ramp point $i has speed ${format_number(point.speed)} outside 0.01..=20")
+        }
+        previous_at = .Some(point.at)
+    }
+    .Ok(())
+}
+
+/// One clip move inside a `Operation::MoveClips` batch: move `clip_id` from
+/// `from_track` (where it currently lives) to `to_track`, starting at `start`.
+@derive(Eq)
+pub struct ClipMove {
+    pub from_track: str
+    pub clip_id: str
+    pub to_track: str
+    pub start: Frame
+}
+
+@derive(Eq)
+pub enum Operation {
+    AddTrack(Track)
+    RemoveTrack(str)
+    /// Inverse of `RemoveTrack`; not normally sent by clients.
+    RestoreTrack { index: u64, track: Track }
+    AddClip { track_id: str, clip: Clip }
+    RemoveClip { track_id: str, clip_id: str }
+    /// Delete a clip and leave a gap (Kdenlive "Lift"). Same result as
+    /// `RemoveClip`; both names are accepted.
+    LiftClip { track_id: str, clip_id: str }
+    /// Delete a clip and close the gap on its track (Kdenlive "Extract"):
+    /// clips that start at or after the removed clip's end shift left by its
+    /// duration. Other tracks are untouched.
+    ExtractClip { track_id: str, clip_id: str }
+    /// Replaces the clip with the same ID. Used for trims and history restore.
+    ReplaceClip { track_id: str, clip: Clip }
+    MoveClip { from_track: str, clip_id: str, to_track: str, start: Frame }
+    /// Atomically move a group of clips (multi-selection drag).
+    MoveClips(Vec<ClipMove>)
+    /// Sets absolute clip boundaries while keeping identity and effects.
+    TrimClip { track_id: str, clip_id: str, start: Frame, duration: Frame, source_in: Frame }
+    /// Like `TrimClip`, then ripples the track.
+    RippleTrimClip { track_id: str, clip_id: str, start: Frame, duration: Frame, source_in: Frame }
+    /// Insert `clip` at `clip.start` (Kdenlive "Insert").
+    InsertClip { track_id: str, clip: Clip }
+    /// Overwrite [clip.start, clip.start + clip.duration) on the track.
+    OverwriteClip { track_id: str, clip: Clip }
+    /// Copy a clip and its effects under `new_clip_id`.
+    DuplicateClip {
+        track_id: str
+        clip_id: str
+        new_clip_id: str
+        to_track: Option<str> = .None
+        start: Option<Frame> = .None
+    }
+    SplitClip { track_id: str, clip_id: str, at: Frame, new_clip_id: str }
+    /// Move a track to a new position in the sequence track list.
+    ReorderTrack { track_id: str, to_index: u64 }
+    /// Change a track's mute, hide or lock state. At least one flag is needed.
+    SetTrackState {
+        track_id: str
+        muted: Option<bool> = .None
+        hidden: Option<bool> = .None
+        locked: Option<bool> = .None
+    }
+    /// Roll an audio cut point between two adjacent clips on an audio track.
+    JlCut { track_id: str, outgoing_clip_id: str, incoming_clip_id: str, frames: i64 }
+    /// Change a clip's playback speed (0.01..=20, backed by a bin source only).
+    SetClipSpeed { track_id: str, clip_id: str, speed: f64 }
+    /// Replace a source-backed clip with a stepped speed ramp.
+    SetClipSpeedRamp { track_id: str, clip_id: str, points: Vec<SpeedRampPoint> }
+    /// Change an audio track's mixer gain (dB, -60..=24) and/or pan (-1..=1).
+    SetTrackMix {
+        track_id: str
+        gain_db: Option<f64> = .None
+        pan: Option<f64> = .None
+    }
+    AddEffect { track_id: str, clip_id: Option<str>, effect: Effect }
+    /// Replace an existing effect's service, params, keyframes, disabled flag
+    /// or range. `effect.id` identifies the effect and cannot change.
+    UpdateEffect { track_id: str, clip_id: Option<str>, effect: Effect }
+    RemoveEffect { track_id: str, clip_id: Option<str>, effect_id: str }
+    /// Set a video clip's lift/gamma/gain colour grade.
+    SetClipGrade { track_id: str, clip_id: str, grade: ColorGrade }
+    /// Set a video clip's motion (zoom and repositioning).
+    SetClipMotion { track_id: str, clip_id: str, motion: Motion }
+    /// Apply a 3D LUT file to a video clip as the `grade-lut` effect.
+    SetClipLut { track_id: str, clip_id: str, path: str }
+    /// Add a timeline transition (Kdenlive composition) between tracks.
+    AddTransition(Transition)
+    /// Replace an existing transition's service, tracks, params and disabled
+    /// flag. `transition.id` identifies the transition and cannot change.
+    UpdateTransition(Transition)
+    RemoveTransition(str)
+    /// Inverse helper for `RemoveTransition`/`RemoveTrack`; not normally sent
+    /// by clients.
+    RestoreTransition { index: u64, transition: Transition }
+    AddMarker(Marker)
+    /// Replaces the marker with the same ID; used for moves and edits.
+    UpdateMarker(Marker)
+    RemoveMarker(str)
+    SetZone(Option<TimeRange>)
+    /// Change the project profile (resolution, frame rate, progressive flag,
+    /// aspect and colourspace). The inverse restores the previous profile.
+    SetProfile(Profile)
+    /// Add a media source to the project bin (Kdenlive "Add Clip").
+    AddSource(Source)
+    /// Change the text, font size or foreground colour of a native title
+    /// source.
+    UpdateTitle { source_id: str, title: Title }
+    /// Set FCP-style Library metadata (favorite flag and keywords) on a bin
+    /// source.
+    SetSourceMetadata { source_id: str, favorite: bool, keywords: Vec<str> }
+    /// Remove a bin source. Rejected while any clip still references it.
+    RemoveSource(str)
+    /// Inverse helper for `RemoveSource`; not normally sent by clients.
+    RestoreSource { index: u64, source: Source }
+}
+
+@derive(Eq)
+pub struct Transaction {
+    pub label: str
+    pub actor: str
+    /// Revision the caller based this transaction on.
+    pub base_revision: Option<u64> = .None
+    pub operations: Vec<Operation>
+    pub metadata: Map<str, str> = Map.new()
+    /// Optional caller-chosen retry key.
+    pub idempotency_key: Option<str> = .None
+}
+
+pub fn Transaction.new(label: str, actor: str, operations: Vec<Operation>) -> Transaction {
+    Transaction {
+        label: label.clone(),
+        actor: actor.clone(),
+        base_revision: .None,
+        operations: operations.clone(),
+        metadata: Map.new(),
+        idempotency_key: .None,
+    }
+}
+
+/// Builder helper: attach a retry key.
+pub fn Transaction.with_idempotency_key(t: Transaction, key: str) -> Transaction {
+    Transaction {
+        label: t.label.clone(),
+        actor: t.actor.clone(),
+        base_revision: t.base_revision,
+        operations: t.operations.clone(),
+        metadata: t.metadata.clone(),
+        idempotency_key: .Some(key.clone()),
+    }
+}
+
+@derive(Eq)
+pub struct Applied {
+    pub revision: u64
+    pub label: str
+    pub actor: str
+    /// Operations that were actually applied to the project.
+    pub operations: Vec<Operation>
+    pub inverse_ops: Vec<Operation>
+}
+
+@derive(Eq)
+pub struct Record {
+    pub label: str
+    pub actor: str
+    pub base_revision: u64
+    pub applied_revision: u64
+    pub operations: Vec<Operation>
+    pub inverse_ops: Vec<Operation>
+    pub metadata: Map<str, str> = Map.new()
+    /// Unix timestamp in seconds when the record was created.
+    pub timestamp: u64
+}
+
+@derive(Eq)
+pub struct Proposal {
+    pub valid: bool
+    pub label: str
+    pub actor: str
+    pub base_revision: Option<u64>
+    pub current_revision: u64
+    pub operations: Vec<Operation>
+    /// Inverse operations predicted for a commit against the current state.
+    pub inverse_ops: Vec<Operation>
+    /// Predicted project difference (only for valid proposals).
+    pub diff: Option<ProposalDiff> = .None
+    pub error: Option<str>
+}
+
+pub fn Proposal.would_change_project(p: Proposal) -> bool {
+    p.valid && !p.operations.is_empty()
+}
