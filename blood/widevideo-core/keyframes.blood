@@ -1,0 +1,884 @@
+namespace widevideo.core
+
+// MLT/Kdenlive keyframe animation strings.
+//
+// Kdenlive stores an effect's animated parameter as a `;`-separated list of
+// `time=value` pairs. `time` is either an MLT clock (`HH:MM:SS.mmm`) or an
+// integer frame, and an interpolation marker may sit between the time and `=`
+// (for example `0~=1;10=2`).
+
+pub fn format_number(value: f64) -> str {
+    let out = ""
+    if std.f64.fract(value) == 0.0 && std.f64.abs(value) < 1e15 {
+        std.text.push_i64(mut out, value.to_i64())
+    } else {
+        std.text.push_f64_shortest(mut out, value)
+    }
+    out
+}
+
+fn parse_i64_option(text: str) -> Option<i64> {
+    let out: Option<i64> = try {
+        .Some(std.num.parse_i64(text)?)
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+fn parse_f64_option(text: str) -> Option<f64> {
+    let out: Option<f64> = try {
+        .Some(std.num.parse_f64(text)?)
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+// Parse an MLT keyframe animation string into model keyframes.
+//
+// `offset` is subtracted from every frame, so clip-relative effects pass the
+// clip's source in-point.
+pub fn parse_keyframe_string(text: str, rate: FrameRate, offset: Frame) -> Result<Vec<Keyframe>, str> {
+    let keyframes: Vec<Keyframe> = Vec.new()
+    let parts = std.text.split(text, ";")
+    for i in 0..parts.len() {
+        let part = std.text.trim(parts[i])
+        if part.len() == 0 {
+            continue
+        }
+        let pair: std.text.Pair = try {
+            std.text.split_once(part, "=")?
+        } catch {
+            _ => return .Err("keyframe '$part' has no '='"),
+        }
+        let left = pair.before
+        let right = pair.after
+        let time_text = std.text.trim(left)
+        let interpolation: Interpolation = Interpolation.Linear
+        if time_text.len() > 0 {
+            let b = time_text.byte(time_text.len() - 1)
+            match interpolation_from_byte(b) {
+                .Some(kind) => {
+                    interpolation = kind
+                    time_text = std.text.trim(time_text[..time_text.len() - 1])
+                },
+                .None => (),
+            }
+        }
+        let raw_frame: Frame = if std.text.contains(time_text, ":") {
+            match FrameRate.mlt_clock_to_frame(rate, time_text) {
+                .Ok(f) => f,
+                .Err(err) => return .Err("invalid keyframe clock '$time_text': ${TimeError.message(err)}"),
+            }
+        } else {
+            match parse_i64_option(time_text) {
+                .Some(v) => Frame.new(v),
+                .None => return .Err("invalid keyframe frame '$time_text'"),
+            }
+        }
+        let value_text = std.text.trim(right)
+        if value_text.len() > 0 {
+            let b = value_text.byte(value_text.len() - 1)
+            // Some writers place the interpolation marker after the value
+            // instead of after the frame.
+            match interpolation_from_byte(b) {
+                .Some(kind) => {
+                    interpolation = kind
+                    value_text = std.text.trim(value_text[..value_text.len() - 1])
+                },
+                .None => (),
+            }
+        }
+        let value: f64 = match parse_f64_option(value_text) {
+            .Some(v) => v,
+            .None => return .Err("invalid keyframe value '$value_text'"),
+        }
+        if !std.f64.is_finite(value) {
+            return .Err("keyframe value '$value_text' is not finite")
+        }
+        let frame = Frame.new(raw_frame.raw - offset.raw)
+        if keyframes.len() > 0 {
+            let prev = keyframes[keyframes.len() - 1]
+            if frame.raw <= prev.frame.raw {
+                return .Err("keyframe frames must be strictly increasing (${frame.raw} after ${prev.frame.raw})")
+            }
+        }
+        keyframes.push(Keyframe { frame: frame, value: value, interpolation: interpolation })
+    }
+    .Ok(keyframes)
+}
+
+/// Format model keyframes as an MLT animation string. `clock` selects the
+/// `HH:MM:SS.mmm` form (Kdenlive's newer files) instead of integer frames.
+pub fn format_keyframe_string(keyframes: [Keyframe], rate: FrameRate, offset: Frame, clock: bool) -> str {
+    let out = ""
+    for i in 0..keyframes.len() {
+        if i > 0 {
+            out.push(";")
+        }
+        let k = keyframes[i]
+        let raw = Frame.new(k.frame.raw + offset.raw)
+        let time = if clock {
+            FrameRate.frame_to_mlt_clock(rate, raw)
+        } else {
+            let t = ""
+            std.text.push_i64(mut t, raw.raw)
+            t
+        }
+        out.push(time)
+        out.push(Interpolation.separator(k.interpolation))
+        out.push("=")
+        out.push(format_number(k.value))
+    }
+    out
+}
+
+/// Value of an animation at `frame`: linear between keyframes, held before
+/// the first and after the last, and held across a discrete segment.
+pub fn evaluate_keyframes(keyframes: [Keyframe], frame: Frame) -> Option<f64> {
+    evaluate_keyframes_at(keyframes, frame.raw.to_f64())
+}
+
+/// Fractional-frame form of `evaluate_keyframes`, used when re-timing
+/// animations. A keyframe's own value wins at its exact frame, including the
+/// key that ends a discrete segment.
+pub fn evaluate_keyframes_at(keyframes: [Keyframe], frame: f64) -> Option<f64> {
+    if keyframes.len() == 0 {
+        return .None
+    }
+    let first = keyframes[0]
+    if frame <= first.frame.raw.to_f64() {
+        return .Some(first.value)
+    }
+    let last = keyframes[keyframes.len() - 1]
+    if frame >= last.frame.raw.to_f64() {
+        return .Some(last.value)
+    }
+    for i in 0..keyframes.len() {
+        if i + 1 < keyframes.len() {
+            let a = keyframes[i]
+            let b = keyframes[i + 1]
+            let af = a.frame.raw.to_f64()
+            let bf = b.frame.raw.to_f64()
+            if frame >= af && frame <= bf {
+                if frame == af {
+                    return .Some(a.value)
+                }
+                if frame == bf {
+                    return .Some(b.value)
+                }
+                if a.interpolation == Interpolation.Discrete {
+                    return .Some(a.value)
+                }
+                let t = (frame - af) / (bf - af)
+                return .Some(a.value + (b.value - a.value) * t)
+            }
+        }
+    }
+    .Some(last.value)
+}
+
+fn interpolation_at(keyframes: [Keyframe], frame: Frame) -> Interpolation {
+    interpolation_at_position(keyframes, frame.raw.to_f64())
+}
+
+fn interpolation_at_position(keyframes: [Keyframe], frame: f64) -> Interpolation {
+    for i in 0..keyframes.len() {
+        if i + 1 < keyframes.len() {
+            let af = keyframes[i].frame.raw.to_f64()
+            let bf = keyframes[i + 1].frame.raw.to_f64()
+            if frame >= af && frame < bf {
+                return keyframes[i].interpolation
+            }
+        }
+    }
+    if keyframes.len() > 0 {
+        let first = keyframes[0]
+        if frame < first.frame.raw.to_f64() {
+            return first.interpolation
+        }
+        return keyframes[keyframes.len() - 1].interpolation
+    }
+    Interpolation.Linear
+}
+
+/// Split an animation at `at` (the left clip's duration in frames). Both
+/// returned lists are relative to their half's start.
+pub fn split_keyframes(keyframes: [Keyframe], at: Frame) -> (Vec<Keyframe>, Vec<Keyframe>) {
+    let left: Vec<Keyframe> = Vec.new()
+    let right: Vec<Keyframe> = Vec.new()
+    if keyframes.len() == 0 {
+        return (left, right)
+    }
+    for k in keyframes {
+        if k.frame.raw < at.raw {
+            left.push(k)
+        }
+    }
+    for k in keyframes {
+        if k.frame.raw >= at.raw {
+            right.push(Keyframe {
+                frame: Frame.new(k.frame.raw - at.raw),
+                value: k.value,
+                interpolation: k.interpolation,
+            })
+        }
+    }
+    if right.len() > 0 {
+        let add_left = at.raw > 0
+        if add_left && left.len() > 0 && left[left.len() - 1].frame.raw == at.raw - 1 {
+            add_left = false
+        }
+        if add_left {
+            let cut = Frame.new(at.raw - 1)
+            let value = evaluate_keyframes(keyframes, cut) ?? 0.0
+            left.push(Keyframe {
+                frame: cut,
+                value: value,
+                interpolation: interpolation_at(keyframes, cut),
+            })
+        }
+        if right[0].frame.raw != 0 {
+            let value = evaluate_keyframes(keyframes, at) ?? 0.0
+            right.insert(0, Keyframe {
+                frame: FRAME_ZERO,
+                value: value,
+                interpolation: interpolation_at(keyframes, at),
+            }) ?? ()
+        }
+    }
+    (left, right)
+}
+
+/// Keep only the part of a keyframe list active before `duration`, dropping
+/// keyframes past the new end and pinning the final value at the last frame.
+pub fn truncate_keyframes(keyframes: [Keyframe], duration: Frame) -> Vec<Keyframe> {
+    let kept: Vec<Keyframe> = Vec.new()
+    if keyframes.len() == 0 || duration.raw <= 0 {
+        return kept
+    }
+    let had_later = false
+    for k in keyframes {
+        if k.frame.raw >= duration.raw {
+            had_later = true
+        }
+    }
+    for k in keyframes {
+        if k.frame.raw < duration.raw {
+            kept.push(k)
+        }
+    }
+    let pin = had_later
+    if pin && kept.len() > 0 && kept[kept.len() - 1].frame.raw == duration.raw - 1 {
+        // already pinned
+    }
+    if pin && (kept.len() == 0 || kept[kept.len() - 1].frame.raw != duration.raw - 1) {
+        let cut = Frame.new(duration.raw - 1)
+        let value = evaluate_keyframes(keyframes, cut) ?? 0.0
+        kept.push(Keyframe {
+            frame: cut,
+            value: value,
+            interpolation: interpolation_at(keyframes, cut),
+        })
+    }
+    kept
+}
+
+/// Re-time an MLT animation string through `map`, which receives an old time
+/// in frames and returns the new time in frames. Only the time part of each
+/// `time=value` entry is rewritten; raw value text, interpolation markers and
+/// entry order are preserved. Entries that do not parse are left untouched.
+/// Clocks stay clocks and frame numbers stay frame numbers.
+pub fn retime_animation_string(text: str, rate: FrameRate, map: f64 -> f64) -> str {
+    let parts: Vec<str> = Vec.new()
+    let changed = false
+    let source_parts = std.text.split(text, ";")
+    for i in 0..source_parts.len() {
+        let trimmed = std.text.trim(source_parts[i])
+        if trimmed.len() == 0 {
+            continue
+        }
+        let pair: std.text.Pair = try {
+            std.text.split_once(trimmed, "=")?
+        } catch {
+            _ => {
+                parts.push(trimmed.clone())
+                continue
+            },
+        }
+        let left = pair.before
+        let right = pair.after
+        let value_text = std.text.trim(right)
+        if value_text.len() > 0 {
+            let b = value_text.byte(value_text.len() - 1)
+            match interpolation_from_byte(b) {
+                .Some(_) => {
+                    value_text = std.text.trim(value_text[..value_text.len() - 1])
+                },
+                .None => (),
+            }
+        }
+        match parse_f64_option(value_text) {
+            .Some(v) => {
+                if !std.f64.is_finite(v) {
+                    parts.push(trimmed.clone())
+                    continue
+                }
+            },
+            .None => {
+                parts.push(trimmed.clone())
+                continue
+            },
+        }
+        let time_text = std.text.trim(left)
+        let suffix = ""
+        if time_text.len() > 0 {
+            let b = time_text.byte(time_text.len() - 1)
+            match interpolation_from_byte(b) {
+                .Some(_) => {
+                    suffix = time_text[time_text.len() - 1..].clone()
+                    time_text = std.text.trim(time_text[..time_text.len() - 1])
+                },
+                .None => (),
+            }
+        }
+        let clock = std.text.contains(time_text, ":")
+        let old_frame: Frame = if clock {
+            match FrameRate.mlt_clock_to_frame(rate, time_text) {
+                .Ok(frame) => frame,
+                .Err(_) => {
+                    parts.push(trimmed.clone())
+                    continue
+                },
+            }
+        } else {
+            match parse_i64_option(time_text) {
+                .Some(frame) => Frame.new(frame),
+                .None => {
+                    parts.push(trimmed.clone())
+                    continue
+                },
+            }
+        }
+        let new_frame = Frame.new(std.f64.round(map(old_frame.raw.to_f64())).to_i64())
+        if new_frame.raw != old_frame.raw {
+            changed = true
+        }
+        let new_time = if clock {
+            FrameRate.frame_to_mlt_clock(rate, new_frame)
+        } else {
+            let t = ""
+            std.text.push_i64(mut t, new_frame.raw)
+            t
+        }
+        let entry = "$new_time$suffix=$right"
+        parts.push(entry)
+    }
+    if !changed {
+        return text.clone()
+    }
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push(";")
+        }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// Re-time a clip-relative keyframe list through `map` (old clip frame -> new
+/// clip frame) and clamp it to `duration`. `unmap` is the inverse mapping used
+/// to sample the old curve at the new clip edges. Keys whose mapped frame
+/// falls outside the new clip are dropped; when that happens at an edge the
+/// old curve's value is pinned there. When rounding collapses two keys onto
+/// one frame, the key closest to its unrounded mapped position wins.
+pub fn retime_keyframes(
+    keyframes: [Keyframe],
+    map: f64 -> f64,
+    unmap: f64 -> f64,
+    duration: Frame,
+) -> Vec<Keyframe> {
+    let result: Vec<Keyframe> = Vec.new()
+    if keyframes.len() == 0 || duration.raw <= 0 {
+        return result
+    }
+    let last = Frame.new(duration.raw - 1)
+    let dropped_before = false
+    let dropped_after = false
+    let mapped: Vec<(Keyframe, f64)> = Vec.new()
+    for i in 0..keyframes.len() {
+        let keyframe = keyframes[i]
+        let position = map(keyframe.frame.raw.to_f64())
+        let rounded = std.f64.round(position)
+        let target = rounded.to_i64()
+        if target < 0 {
+            dropped_before = true
+            continue
+        }
+        if target >= duration.raw {
+            dropped_after = true
+            continue
+        }
+        let frame = Frame.new(target)
+        let distance = std.f64.abs(position - rounded)
+        let candidate = Keyframe {
+            frame: frame,
+            value: keyframe.value,
+            interpolation: keyframe.interpolation,
+        }
+        if mapped.len() > 0 {
+            let prev = mapped[mapped.len() - 1]
+            if prev.0.frame.raw == frame.raw {
+                if distance + 1e-9 < prev.1 {
+                    let at = mapped.len() - 1
+                    mapped[at] = (candidate, distance)
+                }
+                continue
+            }
+        }
+        mapped.push((candidate, distance))
+    }
+    for i in 0..mapped.len() {
+        result.push(mapped[i].0)
+    }
+    if result.len() == 0 {
+        let old_at = unmap(0.0)
+        let value = evaluate_keyframes_at(keyframes, old_at) ?? keyframes[0].value
+        result.push(Keyframe { frame: FRAME_ZERO, value: value, interpolation: Interpolation.Linear })
+        return result
+    }
+    if dropped_before && result[0].frame.raw != 0 {
+        let old_at = unmap(0.0)
+        let value = evaluate_keyframes_at(keyframes, old_at) ?? keyframes[0].value
+        result.insert(0, Keyframe {
+            frame: FRAME_ZERO,
+            value: value,
+            interpolation: interpolation_at_position(keyframes, old_at),
+        }) ?? ()
+    }
+    if dropped_after && result[result.len() - 1].frame.raw != last.raw {
+        let old_at = unmap(last.raw.to_f64())
+        let value = evaluate_keyframes_at(keyframes, old_at) ?? keyframes[0].value
+        result.push(Keyframe {
+            frame: last,
+            value: value,
+            interpolation: interpolation_at_position(keyframes, old_at),
+        })
+    }
+    result
+}
+
+/// Validate an effect's animation invariants. Shared by model validation and
+/// the engine so failures read the same everywhere.
+pub fn validate_effect_animation(effect: Effect) -> Result<(), str> {
+    let has_param = effect.keyframe_param is .Some(_)
+    match effect.keyframe_param {
+        .Some(param) => {
+            if std.text.trim(param).len() == 0 {
+                return .Err("effect ${effect.id} has an empty keyframe parameter")
+            }
+            if effect.keyframes.len() == 0 {
+                return .Err("effect ${effect.id} names keyframe_param '$param' but has no keyframes")
+            }
+            if effect.params.contains_str(param) {
+                return .Err("effect ${effect.id} stores '$param' both as a param and as keyframes")
+            }
+        },
+        .None => {
+            if effect.keyframes.len() > 0 {
+                return .Err("effect ${effect.id} has keyframes but no keyframe_param")
+            }
+        },
+    }
+    let _ = has_param
+    let previous: Option<Frame> = .None
+    for i in 0..effect.keyframes.len() {
+        let keyframe = effect.keyframes[i]
+        if !std.f64.is_finite(keyframe.value) {
+            return .Err("effect ${effect.id} has a non-finite keyframe value")
+        }
+        match previous {
+            .Some(prev) => {
+                if keyframe.frame.raw <= prev.raw {
+                    return .Err("effect ${effect.id} keyframe frames must be strictly increasing")
+                }
+            },
+            .None => (),
+        }
+        previous = .Some(keyframe.frame)
+    }
+    match effect.in_range {
+        .Some(range) => {
+            if !TimeRange.is_valid(range) {
+                return .Err("effect ${effect.id} has an invalid in_range")
+            }
+        },
+        .None => (),
+    }
+    .Ok(())
+}
+
+/// Separator written between a keyframe frame and `=` in MLT/Kdenlive.
+pub fn Interpolation.separator(kind: Interpolation) -> str {
+    match kind {
+        .Linear => "",
+        .Discrete => "!",
+        .Smooth => "~",
+        .SmoothLoose => "~",
+        .SmoothNatural => "$",
+        .SmoothTight => "-",
+        .SinusoidalIn => "a",
+        .SinusoidalOut => "b",
+        .SinusoidalInOut => "c",
+        .QuadraticIn => "d",
+        .QuadraticOut => "e",
+        .QuadraticInOut => "f",
+        .CubicIn => "g",
+        .CubicOut => "h",
+        .CubicInOut => "i",
+        .QuarticIn => "j",
+        .QuarticOut => "k",
+        .QuarticInOut => "l",
+        .QuinticIn => "m",
+        .QuinticOut => "n",
+        .QuinticInOut => "o",
+        .ExponentialIn => "p",
+        .ExponentialOut => "q",
+        .ExponentialInOut => "r",
+        .CircularIn => "s",
+        .CircularOut => "t",
+        .CircularInOut => "u",
+        .BackIn => "v",
+        .BackOut => "w",
+        .BackInOut => "x",
+        .ElasticIn => "y",
+        .ElasticOut => "z",
+        .ElasticInOut => "A",
+        .BounceIn => "B",
+        .BounceOut => "C",
+        .BounceInOut => "D",
+    }
+}
+
+pub fn Interpolation.default() -> Interpolation {
+    .Linear
+}
+
+pub fn Interpolation.from_separator(ch: u32) -> Option<Interpolation> {
+    if ch > 127 {
+        return .None
+    }
+    interpolation_from_byte(ch.to_u8())
+}
+
+fn interpolation_from_byte(b: u8) -> Option<Interpolation> {
+    match b {
+        124 => .Some(.Discrete),        // '|'
+        33 => .Some(.Discrete),         // '!'
+        126 => .Some(.Smooth),          // '~'
+        36 => .Some(.SmoothNatural),    // '$'
+        45 => .Some(.SmoothTight),      // '-'
+        97 => .Some(.SinusoidalIn),     // 'a'
+        98 => .Some(.SinusoidalOut),    // 'b'
+        99 => .Some(.SinusoidalInOut),  // 'c'
+        100 => .Some(.QuadraticIn),     // 'd'
+        101 => .Some(.QuadraticOut),    // 'e'
+        102 => .Some(.QuadraticInOut),  // 'f'
+        103 => .Some(.CubicIn),         // 'g'
+        104 => .Some(.CubicOut),        // 'h'
+        105 => .Some(.CubicInOut),      // 'i'
+        106 => .Some(.QuarticIn),       // 'j'
+        107 => .Some(.QuarticOut),      // 'k'
+        108 => .Some(.QuarticInOut),    // 'l'
+        109 => .Some(.QuinticIn),       // 'm'
+        110 => .Some(.QuinticOut),      // 'n'
+        111 => .Some(.QuinticInOut),    // 'o'
+        112 => .Some(.ExponentialIn),   // 'p'
+        113 => .Some(.ExponentialOut),  // 'q'
+        114 => .Some(.ExponentialInOut), // 'r'
+        115 => .Some(.CircularIn),      // 's'
+        116 => .Some(.CircularOut),     // 't'
+        117 => .Some(.CircularInOut),   // 'u'
+        118 => .Some(.BackIn),          // 'v'
+        119 => .Some(.BackOut),         // 'w'
+        120 => .Some(.BackInOut),       // 'x'
+        121 => .Some(.ElasticIn),       // 'y'
+        122 => .Some(.ElasticOut),      // 'z'
+        65 => .Some(.ElasticInOut),     // 'A'
+        66 => .Some(.BounceIn),         // 'B'
+        67 => .Some(.BounceOut),        // 'C'
+        68 => .Some(.BounceInOut),      // 'D'
+        _ => .None,
+    }
+}
+
+pub fn Interpolation.as_str(kind: Interpolation) -> str {
+    match kind {
+        .Linear => "linear",
+        .Discrete => "discrete",
+        .Smooth => "smooth",
+        .SmoothLoose => "smooth_loose",
+        .SmoothNatural => "smooth_natural",
+        .SmoothTight => "smooth_tight",
+        .SinusoidalIn => "sinusoidal_in",
+        .SinusoidalOut => "sinusoidal_out",
+        .SinusoidalInOut => "sinusoidal_in_out",
+        .QuadraticIn => "quadratic_in",
+        .QuadraticOut => "quadratic_out",
+        .QuadraticInOut => "quadratic_in_out",
+        .CubicIn => "cubic_in",
+        .CubicOut => "cubic_out",
+        .CubicInOut => "cubic_in_out",
+        .QuarticIn => "quartic_in",
+        .QuarticOut => "quartic_out",
+        .QuarticInOut => "quartic_in_out",
+        .QuinticIn => "quintic_in",
+        .QuinticOut => "quintic_out",
+        .QuinticInOut => "quintic_in_out",
+        .ExponentialIn => "exponential_in",
+        .ExponentialOut => "exponential_out",
+        .ExponentialInOut => "exponential_in_out",
+        .CircularIn => "circular_in",
+        .CircularOut => "circular_out",
+        .CircularInOut => "circular_in_out",
+        .BackIn => "back_in",
+        .BackOut => "back_out",
+        .BackInOut => "back_in_out",
+        .ElasticIn => "elastic_in",
+        .ElasticOut => "elastic_out",
+        .ElasticInOut => "elastic_in_out",
+        .BounceIn => "bounce_in",
+        .BounceOut => "bounce_out",
+        .BounceInOut => "bounce_in_out",
+    }
+}
+
+pub fn Interpolation.from_str(text: str) -> Result<Interpolation, str> {
+    let key = std.text.ascii_lower_str(std.text.trim(text))
+    match key {
+        "linear" => .Ok(.Linear),
+        "discrete" => .Ok(.Discrete),
+        "smooth" => .Ok(.Smooth),
+        "smooth_loose" => .Ok(.SmoothLoose),
+        "smooth_natural" => .Ok(.SmoothNatural),
+        "smooth_tight" => .Ok(.SmoothTight),
+        "sinusoidal_in" => .Ok(.SinusoidalIn),
+        "sinusoidal_out" => .Ok(.SinusoidalOut),
+        "sinusoidal_in_out" => .Ok(.SinusoidalInOut),
+        "quadratic_in" => .Ok(.QuadraticIn),
+        "quadratic_out" => .Ok(.QuadraticOut),
+        "quadratic_in_out" => .Ok(.QuadraticInOut),
+        "cubic_in" => .Ok(.CubicIn),
+        "cubic_out" => .Ok(.CubicOut),
+        "cubic_in_out" => .Ok(.CubicInOut),
+        "quartic_in" => .Ok(.QuarticIn),
+        "quartic_out" => .Ok(.QuarticOut),
+        "quartic_in_out" => .Ok(.QuarticInOut),
+        "quintic_in" => .Ok(.QuinticIn),
+        "quintic_out" => .Ok(.QuinticOut),
+        "quintic_in_out" => .Ok(.QuinticInOut),
+        "exponential_in" => .Ok(.ExponentialIn),
+        "exponential_out" => .Ok(.ExponentialOut),
+        "exponential_in_out" => .Ok(.ExponentialInOut),
+        "circular_in" => .Ok(.CircularIn),
+        "circular_out" => .Ok(.CircularOut),
+        "circular_in_out" => .Ok(.CircularInOut),
+        "back_in" => .Ok(.BackIn),
+        "back_out" => .Ok(.BackOut),
+        "back_in_out" => .Ok(.BackInOut),
+        "elastic_in" => .Ok(.ElasticIn),
+        "elastic_out" => .Ok(.ElasticOut),
+        "elastic_in_out" => .Ok(.ElasticInOut),
+        "bounce_in" => .Ok(.BounceIn),
+        "bounce_out" => .Ok(.BounceOut),
+        "bounce_in_out" => .Ok(.BounceInOut),
+        _ => .Err("unknown interpolation '$key' (linear, discrete, smooth, ...)"),
+    }
+}
+
+fn test_rate() -> FrameRate {
+    FrameRate { num: 25, den: 1 }
+}
+
+fn ok_keyframes(result: Result<Vec<Keyframe>, str>) -> Vec<Keyframe> {
+    match result {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            let empty: Vec<Keyframe> = Vec.new()
+            empty
+        },
+    }
+}
+
+fn keyframe_at(frame: i64, value: f64, interpolation: Interpolation) -> Keyframe {
+    Keyframe { frame: Frame.new(frame), value: value, interpolation: interpolation }
+}
+
+fn val(v: Option<f64>) -> f64 {
+    match v {
+        .Some(x) => x,
+        .None => -999999.0,
+    }
+}
+
+test "parses and formats clock keyframes with offset" {
+    let rate = test_rate()
+    let text = "00:00:00.000=1;00:00:00.040=2.17;00:00:00.080=1.48;00:00:00.160=0.86"
+    let parsed = ok_keyframes(parse_keyframe_string(text, rate, FRAME_ZERO))
+    assert parsed.len() == 4
+    assert parsed[0].frame.raw == 0
+    assert parsed[1].frame.raw == 1
+    assert parsed[1].value == 2.17
+    assert parsed[3].frame.raw == 4
+    assert format_keyframe_string(parsed, rate, FRAME_ZERO, true) == text
+    assert format_keyframe_string(parsed, rate, FRAME_ZERO, false) == "0=1;1=2.17;2=1.48;4=0.86"
+    // With a clip source_in offset the stored frames shift by offset and
+    // come back unchanged when formatted.
+    let shifted = format_keyframe_string(parsed, rate, Frame.new(10), true)
+    assert shifted == "00:00:00.400=1;00:00:00.440=2.17;00:00:00.480=1.48;00:00:00.560=0.86"
+    let reparsed = ok_keyframes(parse_keyframe_string(shifted, rate, Frame.new(10)))
+    assert reparsed.len() == parsed.len()
+    for i in 0..parsed.len() {
+        assert reparsed[i].frame.raw == parsed[i].frame.raw
+        assert reparsed[i].value == parsed[i].value
+        assert reparsed[i].interpolation == parsed[i].interpolation
+    }
+}
+
+test "parses interpolation markers and rejects bad keyframes" {
+    let rate = test_rate()
+    let parsed = ok_keyframes(parse_keyframe_string("0=1;10~=2;20!=3;30$=4;40-=5", rate, FRAME_ZERO))
+    assert parsed.len() == 5
+    assert parsed[0].interpolation == Interpolation.Linear
+    assert parsed[1].interpolation == Interpolation.Smooth
+    assert parsed[2].interpolation == Interpolation.Discrete
+    assert parsed[3].interpolation == Interpolation.SmoothNatural
+    assert parsed[4].interpolation == Interpolation.SmoothTight
+    let formatted = format_keyframe_string(parsed, rate, FRAME_ZERO, false)
+    assert formatted == "0=1;10~=2;20!=3;30$=4;40-=5"
+    assert parse_keyframe_string("10=1;5=2", rate, FRAME_ZERO) is .Err(_)
+    assert parse_keyframe_string("0=x", rate, FRAME_ZERO) is .Err(_)
+    assert parse_keyframe_string("0", rate, FRAME_ZERO) is .Err(_)
+}
+
+test "splits keyframes with boundary values" {
+    let kfs: Vec<Keyframe> = Vec.new()
+    kfs.push(keyframe_at(0, 0.0, Interpolation.Linear))
+    kfs.push(keyframe_at(10, 10.0, Interpolation.Linear))
+    kfs.push(keyframe_at(20, 20.0, Interpolation.Linear))
+    let pair = split_keyframes(kfs, Frame.new(5))
+    let left = pair.0
+    let right = pair.1
+    assert left.len() == 2
+    assert left[0].frame.raw == 0
+    assert left[1].frame.raw == 4
+    assert left[1].value == 4.0
+    assert right.len() == 3
+    assert right[0].frame.raw == 0
+    assert right[0].value == 5.0
+    assert right[1].frame.raw == 5
+    assert right[1].value == 10.0
+    assert right[2].frame.raw == 15
+
+    // Splitting exactly on a keyframe keeps it as the right start.
+    let pair2 = split_keyframes(kfs, Frame.new(10))
+    let left2 = pair2.0
+    let right2 = pair2.1
+    assert left2[left2.len() - 1].frame.raw == 9
+    assert left2[left2.len() - 1].value == 9.0
+    assert right2[0].frame.raw == 0
+    assert right2[0].value == 10.0
+    assert right2[1].frame.raw == 10
+}
+
+test "truncation pins the cut value" {
+    let kfs: Vec<Keyframe> = Vec.new()
+    kfs.push(keyframe_at(0, 0.0, Interpolation.Linear))
+    kfs.push(keyframe_at(10, 10.0, Interpolation.Linear))
+    let cut = truncate_keyframes(kfs, Frame.new(5))
+    assert cut.len() == 2
+    assert cut[1].frame.raw == 4
+    assert cut[1].value == 4.0
+    let whole = truncate_keyframes(kfs, Frame.new(20))
+    assert whole.len() == kfs.len()
+    assert whole[1].frame.raw == 10
+    assert whole[1].value == 10.0
+}
+
+test "discrete keys hand their value to the next key at its exact frame" {
+    let kfs: Vec<Keyframe> = Vec.new()
+    kfs.push(keyframe_at(0, 1.0, Interpolation.Discrete))
+    kfs.push(keyframe_at(10, 5.0, Interpolation.Linear))
+    kfs.push(keyframe_at(20, 9.0, Interpolation.Linear))
+    assert val(evaluate_keyframes(kfs, Frame.new(0))) == 1.0
+    assert val(evaluate_keyframes(kfs, Frame.new(9))) == 1.0
+    // At the next keyframe's own frame its value wins over the held
+    // discrete value.
+    assert val(evaluate_keyframes(kfs, Frame.new(10))) == 5.0
+    assert val(evaluate_keyframes(kfs, Frame.new(15))) == 7.0
+    assert val(evaluate_keyframes_at(kfs, 12.5)) == 6.0
+
+    let pair = split_keyframes(kfs, Frame.new(10))
+    let left = pair.0
+    let right = pair.1
+    assert left[left.len() - 1].frame.raw == 9
+    assert left[left.len() - 1].value == 1.0
+    assert right[0].frame.raw == 0
+    assert right[0].value == 5.0
+    assert right[1].frame.raw == 10
+    assert right[1].value == 9.0
+    // Truncating exactly on the next keyframe pins that key's value.
+    let cut = truncate_keyframes(kfs, Frame.new(11))
+    assert cut[cut.len() - 1].frame.raw == 10
+    assert cut[cut.len() - 1].value == 5.0
+}
+
+test "retiming animation strings preserves raw values and time style" {
+    let rate = test_rate()
+    let text = "0=1.0;10~=2.17;20!=0.86"
+    assert retime_animation_string(text, rate, { frame => frame * 0.5 }) == "0=1.0;5~=2.17;10!=0.86"
+    let clock = "00:00:00.000=1;00:00:00.400=2.17"
+    assert retime_animation_string(clock, rate, { frame => frame * 2.0 }) == "00:00:00.000=1;00:00:00.800=2.17"
+    assert retime_animation_string(clock, rate, { frame => frame + 25.0 }) == "00:00:01.000=1;00:00:01.400=2.17"
+    // Identity mapping and non-animation text are returned untouched.
+    assert retime_animation_string(text, rate, { frame => frame }) == text
+    assert retime_animation_string("D:/luts/warm.cube", rate, { frame => frame + 5.0 }) == "D:/luts/warm.cube"
+    assert retime_animation_string("label=1;other=x", rate, { frame => frame + 5.0 }) == "label=1;other=x"
+}
+
+test "retiming keyframes scales pins edges and resolves collisions" {
+    let kfs: Vec<Keyframe> = Vec.new()
+    kfs.push(keyframe_at(0, 0.0, Interpolation.Linear))
+    kfs.push(keyframe_at(10, 10.0, Interpolation.Linear))
+    kfs.push(keyframe_at(20, 20.0, Interpolation.Linear))
+    // At 2x speed: keys 0/10 map to 0/5; key 20 maps to 10, past a
+    // 5-frame duration, so the value at the old frame 8 is pinned at 4.
+    let fast = retime_keyframes(kfs, { f => f * 0.5 }, { f => f * 2.0 }, Frame.new(5))
+    assert fast.len() == 2
+    assert fast[0].frame.raw == 0
+    assert fast[0].value == 0.0
+    assert fast[1].frame.raw == 4
+    assert fast[1].value == 8.0
+
+    // At 4x speed keys 0/1/4 round to 0/0/1: the key nearest its unrounded
+    // position (key 0 at 0.0) wins the collision.
+    let dense: Vec<Keyframe> = Vec.new()
+    dense.push(keyframe_at(0, 0.0, Interpolation.Linear))
+    dense.push(keyframe_at(1, 1.0, Interpolation.Linear))
+    dense.push(keyframe_at(4, 4.0, Interpolation.Linear))
+    let squeezed = retime_keyframes(dense, { f => f * 0.25 }, { f => f * 4.0 }, Frame.new(10))
+    assert squeezed.len() == 2
+    assert squeezed[0].frame.raw == 0
+    assert squeezed[0].value == 0.0
+    assert squeezed[1].frame.raw == 1
+    assert squeezed[1].value == 4.0
+
+    // Mapping past the final key drops everything; the old start value
+    // is held at frame 0.
+    let late = retime_keyframes(kfs, { f => f - 50.0 }, { f => f + 50.0 }, Frame.new(10))
+    assert late.len() == 1
+    assert late[0].frame.raw == 0
+    assert late[0].value == 20.0
+}

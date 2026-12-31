@@ -1,0 +1,761 @@
+namespace widevideo.core
+
+// Canonical domain model. Stable IDs survive save/load; MLT's graph is derived.
+
+@derive(Eq)
+pub struct Profile {
+    pub width: u32
+    pub height: u32
+    pub frame_rate: FrameRate
+    pub progressive: bool
+    pub sample_aspect_num: u32
+    pub sample_aspect_den: u32
+    pub display_aspect_num: u32
+    pub display_aspect_den: u32
+    /// MLT colorspace code, e.g. 709 for Rec. 709.
+    pub colorspace: u32
+    pub description: Option<str> = .None
+}
+
+pub fn Profile.hd_1080p25() -> Profile {
+    Profile {
+        width: 1920,
+        height: 1080,
+        frame_rate: FrameRate { num: 25, den: 1 },
+        progressive: true,
+        sample_aspect_num: 1,
+        sample_aspect_den: 1,
+        display_aspect_num: 16,
+        display_aspect_den: 9,
+        colorspace: 709,
+        description: .Some("HD 1080p 25 fps"),
+    }
+}
+
+/// MLT service of a native title generator (Kdenlive's in-project title).
+pub const MLT_TITLE_SERVICE: str = "kdenlivetitle"
+
+/// Editable content of a native title clip: one text item on a transparent
+/// background.
+@derive(Eq)
+pub struct Title {
+    /// Plain text shown on screen. May contain line breaks and any Unicode.
+    pub text: str
+    /// Font size in pixels (`font-pixel-size` in the title document).
+    pub font_size: u32
+    /// Foreground colour as `#rrggbb` (lowercase hex).
+    pub color: str
+}
+
+pub const DEFAULT_TITLE_FONT_SIZE: u32 = 48
+pub const DEFAULT_TITLE_COLOR: str = "#ffffff"
+pub const MIN_TITLE_FONT_SIZE: u32 = 4
+pub const MAX_TITLE_FONT_SIZE: u32 = 512
+/// Upper bound on title text length (characters).
+pub const MAX_TITLE_TEXT_CHARS: u64 = 2000
+
+pub fn Title.default() -> Title {
+    Title {
+        text: "Title",
+        font_size: DEFAULT_TITLE_FONT_SIZE,
+        color: DEFAULT_TITLE_COLOR,
+    }
+}
+
+fn is_control_char(ch: u32) -> bool {
+    ch < 0x20 || (ch >= 0x7f && ch <= 0x9f)
+}
+
+pub fn Title.normalized(title: Title) -> Result<Title, str> {
+    if std.text.trim(title.text).len() == 0 {
+        return .Err("title text must not be empty")
+    }
+    let count: u64 = 0
+    for ch in title.text.chars() {
+        count += 1
+    }
+    if count > MAX_TITLE_TEXT_CHARS {
+        return .Err("title text is longer than 2000 characters")
+    }
+    for ch in title.text.chars() {
+        if is_control_char(ch) && ch != '\n' && ch != '\r' && ch != '\t' {
+            return .Err("title text contains control characters")
+        }
+    }
+    if title.font_size < MIN_TITLE_FONT_SIZE || title.font_size > MAX_TITLE_FONT_SIZE {
+        return .Err("title font size must be between 4 and 512 pixels")
+    }
+    let color = normalize_hex_color(title.color)
+    match color {
+        .Some(c) => .Ok(Title {
+            text: title.text.clone(),
+            font_size: title.font_size,
+            color: c,
+        }),
+        .None => .Err("title colour '${title.color}' must be #rrggbb"),
+    }
+}
+
+/// Canonicalise `#rrggbb` (accepts upper or lower case hex).
+pub fn normalize_hex_color(color: str) -> Option<str> {
+    let raw = std.text.trim(color)
+    if !std.text.starts_with(raw, "#") {
+        return .None
+    }
+    let hex = raw[1..].clone()
+    if hex.len() != 6 {
+        return .None
+    }
+    for i in 0..6 {
+        if !std.text.is_ascii_hexdigit(hex.byte(i)) {
+            return .None
+        }
+    }
+    let lower = std.text.ascii_lower_str(hex).clone()
+    .Some("#$lower")
+}
+
+pub struct Source {
+    pub id: str
+    pub service: str
+    pub resource: str
+    pub length: Option<Frame> = .None
+    pub caption: Option<str> = .None
+    pub hash: Option<str> = .None
+    pub extra: Map<str, str> = Map.new()
+    /// Present for native title generators (`kdenlivetitle`). Absent for media.
+    pub title: Option<Title> = .None
+}
+
+pub fn Source.is_title(s: Source) -> bool {
+    if s.title is .Some(_) && s.service == MLT_TITLE_SERVICE {
+        true
+    } else {
+        false
+    }
+}
+
+/// True when `resource` may be empty: embedded titles have no file path.
+pub fn Source.allows_empty_resource(s: Source) -> bool {
+    s.is_title()
+}
+
+@derive(Copy, Eq)
+pub enum TrackKind {
+    Video
+    Audio
+}
+
+pub struct Track {
+    pub id: str
+    pub kind: TrackKind
+    pub name: str
+    pub muted: bool = false
+    pub hidden: bool = false
+    pub locked: bool = false
+    pub height: u32 = 67
+    pub clips: Vec<Clip> = Vec.new()
+    pub effects: Vec<Effect> = Vec.new()
+}
+
+pub struct Clip {
+    pub id: str
+    pub start: Frame
+    pub duration: Frame
+    pub source_id: Option<str> = .None
+    /// Direct resource, used for generated clips (colour, title, etc.).
+    pub resource: Option<str> = .None
+    pub source_in: Frame = FRAME_ZERO
+    pub speed: f64 = 1.0
+    pub effects: Vec<Effect> = Vec.new()
+    pub label: Option<str> = .None
+    pub color: Option<str> = .None
+}
+
+pub fn Clip.range(c: Clip) -> TimeRange {
+    TimeRange.new(c.start, c.duration)
+}
+
+pub fn Clip.end(c: Clip) -> Frame {
+    Frame.new(c.start.raw + c.duration.raw)
+}
+
+pub enum ParamValue {
+    Text(str)
+    Number(f64)
+    Bool(bool)
+}
+
+pub fn ParamValue.as_text(p: ParamValue) -> Option<str> {
+    match p {
+        .Text(v) => .Some(v.clone()),
+        _ => .None,
+    }
+}
+
+/// Keyframe interpolation, matching Kdenlive's `KeyframeType` / MLT's
+/// `mlt_keyframe_type`. `Linear` is the default.
+@derive(Copy, Eq, Ord, Hash)
+pub enum Interpolation {
+    Linear
+    Discrete
+    Smooth
+    SmoothLoose
+    SmoothNatural
+    SmoothTight
+    SinusoidalIn
+    SinusoidalOut
+    SinusoidalInOut
+    QuadraticIn
+    QuadraticOut
+    QuadraticInOut
+    CubicIn
+    CubicOut
+    CubicInOut
+    QuarticIn
+    QuarticOut
+    QuarticInOut
+    QuinticIn
+    QuinticOut
+    QuinticInOut
+    ExponentialIn
+    ExponentialOut
+    ExponentialInOut
+    CircularIn
+    CircularOut
+    CircularInOut
+    BackIn
+    BackOut
+    BackInOut
+    ElasticIn
+    ElasticOut
+    ElasticInOut
+    BounceIn
+    BounceOut
+    BounceInOut
+}
+
+@derive(Copy)
+pub struct Keyframe {
+    pub frame: Frame
+    pub value: f64
+    pub interpolation: Interpolation = Interpolation.Linear
+}
+
+pub struct Effect {
+    pub id: str
+    /// Asset / MLT service id (`kdenlive_id` / `mlt_service` in Kdenlive XML).
+    pub service: str
+    /// Static parameters. The animated parameter named by `keyframe_param` is
+    /// stored in `keyframes` instead of here.
+    pub params: Map<str, ParamValue> = Map.new()
+    /// Name of the parameter animated by `keyframes` (for example `level`).
+    pub keyframe_param: Option<str> = .None
+    /// Keyframes relative to the clip start for clip effects, or to the
+    /// timeline start for track effects.
+    pub keyframes: Vec<Keyframe> = Vec.new()
+    pub disabled: bool = false
+    /// Optional active range, in the same coordinate space as `keyframes`.
+    pub in_range: Option<TimeRange> = .None
+}
+
+pub struct Transition {
+    pub id: str
+    pub service: str
+    pub to_track: str
+    pub from_track: Option<str> = .None
+    pub params: Map<str, ParamValue> = Map.new()
+    pub disabled: bool = false
+}
+
+/// Default guide/marker category colours used by Kdenlive when a document has
+/// no explicit category table.
+pub const DEFAULT_MARKER_CATEGORY_COLORS: [str; 9] = [
+    "#9b59b6", "#3daee9", "#1abc9c", "#1cdc9a", "#c9ce3b", "#fdbc4b", "#f39c1f", "#f47750",
+    "#da4453",
+]
+
+/// A marker category (Kdenlive calls these guide categories). `index` is the
+/// integer stored in the marker's `type` field.
+@derive(Eq)
+pub struct MarkerCategory {
+    pub index: i64
+    pub name: str
+    pub color: str
+}
+
+/// Kdenlive's built-in categories: "Category 1".."Category 9".
+pub fn MarkerCategory.defaults() -> Vec<MarkerCategory> {
+    let out: Vec<MarkerCategory> = Vec.new()
+    for i in 0..DEFAULT_MARKER_CATEGORY_COLORS.len() {
+        let n: u64 = i + 1
+        out.push(MarkerCategory {
+            index: i.to_i64(),
+            name: "Category $n",
+            color: DEFAULT_MARKER_CATEGORY_COLORS[i].clone(),
+        })
+    }
+    out
+}
+
+pub fn MarkerCategory.default_at(index: i64) -> Option<MarkerCategory> {
+    if index < 0 || index >= 9 {
+        return .None
+    }
+    let i = index.to_u64()
+    let n: u64 = i + 1
+    .Some(MarkerCategory {
+        index: index,
+        name: "Category $n",
+        color: DEFAULT_MARKER_CATEGORY_COLORS[i].clone(),
+    })
+}
+
+fn nonempty_trimmed(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(v) => {
+            let trimmed = std.text.trim(v)
+            if trimmed.len() == 0 {
+                .None
+            } else {
+                .Some(trimmed.clone())
+            }
+        },
+        .None => .None,
+    }
+}
+
+fn next_category_index(categories: [MarkerCategory]) -> i64 {
+    let have = false
+    let best: i64 = 0
+    for i in 0..categories.len() {
+        let index = categories[i].index
+        if !have || index > best {
+            best = index
+            have = true
+        }
+    }
+    if have { best + 1 } else { 0 }
+}
+
+/// Pick the category for a marker. A named category wins over a bare colour:
+/// an existing name match is reused, then a built-in default name if the
+/// document's table has no entry at that index, otherwise a new category is
+/// appended. With no name, a matching colour (or a built-in default colour)
+/// is reused, otherwise a new category is created.
+pub fn resolve_marker_category(
+    mut categories: Vec<MarkerCategory>,
+    category: Option<str>,
+    color: Option<str>,
+) -> MarkerCategory {
+    let name = nonempty_trimmed(category)
+    let color = nonempty_trimmed(color)
+
+    match name {
+        .Some(n) => {
+            for i in 0..categories.len() {
+                if categories[i].name == n {
+                    return categories[i].clone()
+                }
+            }
+            let defaults = MarkerCategory.defaults()
+            for i in 0..defaults.len() {
+                if defaults[i].name == n {
+                    let default = defaults[i].clone()
+                    let taken = false
+                    for j in 0..categories.len() {
+                        if categories[j].index == default.index {
+                            taken = true
+                        }
+                    }
+                    if !taken {
+                        return default
+                    }
+                }
+            }
+            let next_index = next_category_index(categories)
+            let created_color = match color {
+                .Some(c) => c,
+                .None => DEFAULT_MARKER_CATEGORY_COLORS[categories.len() % 9].clone(),
+            }
+            let created = MarkerCategory { index: next_index, name: n, color: created_color }
+            categories.push(created.clone())
+            return created
+        },
+        .None => (),
+    }
+
+    match color {
+        .Some(c) => {
+            for i in 0..categories.len() {
+                if std.text.eq_ignore_ascii_case(categories[i].color, c) {
+                    return categories[i].clone()
+                }
+            }
+            let defaults = MarkerCategory.defaults()
+            for i in 0..defaults.len() {
+                if std.text.eq_ignore_ascii_case(defaults[i].color, c) {
+                    let default = defaults[i].clone()
+                    let taken = false
+                    for j in 0..categories.len() {
+                        if categories[j].index == default.index {
+                            taken = true
+                        }
+                    }
+                    if !taken {
+                        return default
+                    }
+                }
+            }
+            let next_index = next_category_index(categories)
+            let n = next_index + 1
+            let created = MarkerCategory { index: next_index, name: "Category $n", color: c }
+            categories.push(created.clone())
+            created
+        },
+        .None => {
+            let best: Option<MarkerCategory> = .None
+            for i in 0..categories.len() {
+                let cand = categories[i].clone()
+                best = match best {
+                    .Some(b) => if cand.index < b.index { .Some(cand) } else { .Some(b) },
+                    .None => .Some(cand),
+                }
+            }
+            match best {
+                .Some(first) => return first,
+                .None => (),
+            }
+            let created = MarkerCategory {
+                index: 0,
+                name: "Category 1",
+                color: DEFAULT_MARKER_CATEGORY_COLORS[0].clone(),
+            }
+            categories.push(created.clone())
+            created
+        },
+    }
+}
+
+pub struct Marker {
+    pub id: str
+    pub frame: Frame
+    pub text: str
+    pub color: Option<str> = .None
+    pub category: Option<str> = .None
+    /// Range markers span `duration` frames; `None` is a point marker.
+    pub duration: Option<Frame> = .None
+}
+
+pub struct Guide {
+    pub id: str
+    pub frame: Frame
+    pub text: str
+    pub color: Option<str> = .None
+}
+
+pub struct Sequence {
+    pub id: str
+    pub tracks: Vec<Track> = Vec.new()
+    pub transitions: Vec<Transition> = Vec.new()
+}
+
+pub fn Sequence.track_index(seq: Sequence, id: str) -> Option<u64> {
+    for i in 0..seq.tracks.len() {
+        if seq.tracks[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Sequence.track(seq: Sequence, id: str) -> Option<Track> {
+    match Sequence.track_index(seq, id) {
+        .Some(i) => .Some(seq.tracks[i].clone()),
+        .None => .None,
+    }
+}
+
+/// Audio mixer state for one track. `gain_db` is the fader in decibels
+/// (0 dB = unity) and `pan` runs from -1.0 (hard left) through 0.0 (centre)
+/// to +1.0 (hard right).
+@derive(Copy)
+pub struct TrackMix {
+    pub gain_db: f64 = 0.0
+    pub pan: f64 = 0.0
+}
+
+pub fn TrackMix.is_default(mix: TrackMix) -> bool {
+    mix.gain_db == 0.0 && mix.pan == 0.0
+}
+
+pub struct Project {
+    pub id: str
+    pub name: str
+    pub profile: Profile
+    pub sequence: Sequence
+    pub revision: u64 = 0
+    pub zone: Option<TimeRange> = .None
+    pub settings: Map<str, str> = Map.new()
+    pub bin: Vec<Source> = Vec.new()
+    pub markers: Vec<Marker> = Vec.new()
+    pub marker_categories: Vec<MarkerCategory> = Vec.new()
+    pub guides: Vec<Guide> = Vec.new()
+    /// Per-track audio mixer settings keyed by track id. Only non-default
+    /// entries are stored, so an untouched project stays empty.
+    pub track_mix: Map<str, TrackMix> = Map.new()
+}
+
+pub fn Project.empty(name: str, profile: Profile) -> Project {
+    Project {
+        id: "project",
+        name: name.clone(),
+        profile: profile.clone(),
+        revision: 0,
+        zone: .None,
+        settings: Map.new(),
+        bin: Vec.new(),
+        sequence: Sequence { id: "sequence-1", tracks: Vec.new(), transitions: Vec.new() },
+        markers: Vec.new(),
+        marker_categories: Vec.new(),
+        guides: Vec.new(),
+        track_mix: Map.new(),
+    }
+}
+
+fn validate_profile(profile: Profile) -> Result<(), ModelError> {
+    if profile.width == 0 || profile.height == 0 {
+        return .Err(.InvalidProfile("width and height must be non-zero"))
+    }
+    if profile.sample_aspect_num == 0 || profile.sample_aspect_den == 0 {
+        return .Err(.InvalidProfile("sample aspect must be non-zero"))
+    }
+    if profile.display_aspect_num == 0 || profile.display_aspect_den == 0 {
+        return .Err(.InvalidProfile("display aspect must be non-zero"))
+    }
+    if profile.frame_rate.num == 0 || profile.frame_rate.den == 0 {
+        return .Err(.InvalidProfile("frame rate must be non-zero"))
+    }
+    .Ok(())
+}
+
+fn check_id(mut ids: Map<str, bool>, id: str, kind: str) -> Result<(), ModelError> {
+    if id.len() == 0 {
+        return .Err(.EmptyId(kind.clone()))
+    }
+    if ids.contains_str(id) {
+        return .Err(.DuplicateId(id.clone()))
+    }
+    ids.insert(id.clone(), true)
+    .Ok(())
+}
+
+fn validate_effects(effects: [Effect], mut ids: Map<str, bool>) -> Result<(), ModelError> {
+    for effect in effects {
+        check_id(mut ids, effect.id, "effect")?
+        if std.text.trim(effect.service).len() == 0 {
+            return .Err(.InvalidEffect(effect.id.clone()))
+        }
+        match validate_effect_animation(effect) {
+            .Ok(_) => (),
+            .Err(reason) => return .Err(.InvalidEffect(reason)),
+        }
+    }
+    .Ok(())
+}
+
+fn f64_in(value: f64, lo: f64, hi: f64) -> bool {
+    std.f64.is_finite(value) && value >= lo && value <= hi
+}
+
+pub fn Project.validate(p: Project) -> Result<(), ModelError> {
+    if p.id.len() == 0 {
+        return .Err(.EmptyId("project"))
+    }
+    validate_profile(p.profile)?
+    let mixes = p.track_mix.entries()
+    for i in 0..mixes.len() {
+        let track_id = mixes[i].0.clone()
+        let mix = mixes[i].1
+        if !f64_in(mix.gain_db, -60.0, 24.0) {
+            return .Err(.InvalidMix("track $track_id gain ${mix.gain_db} dB is outside -60..=24 dB"))
+        }
+        if !f64_in(mix.pan, -1.0, 1.0) {
+            return .Err(.InvalidMix("track $track_id pan ${mix.pan} is outside -1..=1"))
+        }
+    }
+
+    let ids: Map<str, bool> = Map.new()
+    for source in p.bin {
+        check_id(mut ids, source.id, "source")?
+        match source.title {
+            .Some(title) => {
+                if source.service != MLT_TITLE_SERVICE {
+                    return .Err(.InvalidTitle("source ${source.id} carries title data but uses service '${source.service}'"))
+                }
+                match Title.normalized(title) {
+                    .Ok(_) => (),
+                    .Err(reason) => return .Err(.InvalidTitle(reason)),
+                }
+            },
+            .None => {
+                if source.service == MLT_TITLE_SERVICE && std.text.trim(source.resource).len() == 0 {
+                    return .Err(.InvalidTitle("title source ${source.id} has neither embedded title data nor a resource"))
+                }
+            },
+        }
+    }
+    check_id(mut ids, p.sequence.id, "sequence")?
+
+    let source_ids: Map<str, bool> = Map.new()
+    for s in p.bin {
+        source_ids.insert(s.id.clone(), true)
+    }
+
+    for track in p.sequence.tracks {
+        check_id(mut ids, track.id, "track")?
+        validate_effects(track.effects, mut ids)?
+
+        let ranges: Vec<(TimeRange, str)> = Vec.new()
+        for c in track.clips {
+            ranges.push((c.range(), c.id.clone()))
+        }
+        ranges.sort_by_key { r => r.0.start }
+
+        for clip in track.clips {
+            check_id(mut ids, clip.id, "clip")?
+            if clip.duration.raw <= 0 {
+                return .Err(.InvalidClip { clip: clip.id.clone(), reason: "duration must be at least one frame" })
+            }
+            if clip.start.raw < 0 || clip.source_in.raw < 0 {
+                return .Err(.InvalidClip { clip: clip.id.clone(), reason: "start and source_in must be non-negative" })
+            }
+            if !f64_in(clip.speed, 0.01, 20.0) {
+                return .Err(.InvalidClip { clip: clip.id.clone(), reason: "speed must be between 0.01 and 20" })
+            }
+            match clip.source_id {
+                .Some(source_id) => {
+                    if !source_ids.contains_str(source_id) {
+                        return .Err(.UnknownSource(source_id.clone()))
+                    }
+                },
+                .None => (),
+            }
+            if clip.source_id is .None && clip.resource is .None {
+                return .Err(.InvalidClip { clip: clip.id.clone(), reason: "clip needs a source_id or resource" })
+            }
+            validate_effects(clip.effects, mut ids)?
+        }
+
+        for i in 0..ranges.len() {
+            if i + 1 < ranges.len() {
+                let a = ranges[i].clone()
+                let b = ranges[i + 1].clone()
+                if TimeRange.overlaps(a.0, b.0) {
+                    return .Err(.Overlap { track: track.id.clone(), first: a.1, second: b.1 })
+                }
+            }
+        }
+    }
+
+    for transition in p.sequence.transitions {
+        check_id(mut ids, transition.id, "transition")?
+        if std.text.trim(transition.service).len() == 0 {
+            return .Err(.InvalidEffect(transition.id.clone()))
+        }
+        if Sequence.track_index(p.sequence, transition.to_track) is .None {
+            return .Err(.UnknownTrack(transition.to_track.clone()))
+        }
+        match transition.from_track {
+            .Some(from) => {
+                if Sequence.track_index(p.sequence, from) is .None {
+                    return .Err(.UnknownTrack(from.clone()))
+                }
+            },
+            .None => (),
+        }
+    }
+
+    let category_indices: Map<i64, bool> = Map.new()
+    for category in p.marker_categories {
+        if std.text.trim(category.name).len() == 0 || std.text.trim(category.color).len() == 0 {
+            return .Err(.InvalidMarker("category ${category.index}"))
+        }
+        if category_indices.contains(category.index) {
+            return .Err(.InvalidMarker("category ${category.index}"))
+        }
+        category_indices.insert(category.index, true)
+    }
+
+    let marker_frames: Map<i64, bool> = Map.new()
+    for marker in p.markers {
+        check_id(mut ids, marker.id, "marker")?
+        if marker.frame.raw < 0 || marker_frames.contains(marker.frame.raw) {
+            // Kdenlive keys markers by position, so two markers at one
+            // frame cannot both survive a save.
+            return .Err(.InvalidMarker(marker.id.clone()))
+        }
+        marker_frames.insert(marker.frame.raw, true)
+        match marker.duration {
+            .Some(d) => {
+                if d.raw <= 0 {
+                    return .Err(.InvalidMarker(marker.id.clone()))
+                }
+            },
+            .None => (),
+        }
+    }
+
+    for guide in p.guides {
+        check_id(mut ids, guide.id, "guide")?
+        if guide.frame.raw < 0 {
+            return .Err(.InvalidMarker(guide.id.clone()))
+        }
+    }
+    match p.zone {
+        .Some(zone) => {
+            if !TimeRange.is_valid(zone) {
+                return .Err(.InvalidZone)
+            }
+        },
+        .None => (),
+    }
+    if p.settings.len() > 10000 {
+        return .Err(.TooManySettings)
+    }
+    .Ok(())
+}
+
+pub enum ModelError {
+    InvalidProfile(str)
+    EmptyId(str)
+    DuplicateId(str)
+    UnknownSource(str)
+    UnknownTrack(str)
+    InvalidClip { clip: str, reason: str }
+    InvalidTitle(str)
+    Overlap { track: str, first: str, second: str }
+    InvalidEffect(str)
+    InvalidMarker(str)
+    InvalidMix(str)
+    InvalidZone
+    TooManySettings
+}
+
+pub fn ModelError.message(err: ModelError) -> str {
+    match err {
+        .InvalidProfile(reason) => "invalid profile: $reason",
+        .EmptyId(kind) => "empty $kind id",
+        .DuplicateId(id) => "duplicate id: $id",
+        .UnknownSource(id) => "unknown source: $id",
+        .UnknownTrack(id) => "unknown track: $id",
+        .InvalidClip { clip, reason } => "invalid clip $clip: $reason",
+        .InvalidTitle(reason) => "invalid title: $reason",
+        .Overlap { track, first, second } => "overlap on track $track between clips $first and $second",
+        .InvalidEffect(reason) => "invalid effect: $reason",
+        .InvalidMarker(reason) => "invalid marker or guide: $reason",
+        .InvalidMix(reason) => "invalid track mix: $reason",
+        .InvalidZone => "invalid zone",
+        .TooManySettings => "project has too many settings",
+    }
+}
