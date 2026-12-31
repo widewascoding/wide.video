@@ -475,3 +475,651 @@ test "markers_resolve_categories_and_update_transactionally" {
     assert current.markers[0].text == "review"
   }
 }
+
+fn core_sequenced_engine(tracks: Vec<Track>) -> Engine {
+    let project = Project.empty("Seq", Profile.hd_1080p25())
+    project.bin.push(Source {
+        id: "src-1",
+        service: "avformat",
+        resource: "clip.mp4",
+        length: .Some(Frame.new(2000)),
+        caption: .None,
+        hash: .None,
+        extra: Map.new(),
+        title: .None,
+    })
+    project.sequence.tracks = tracks.clone()
+    core_engine(project)
+}
+
+fn core_track_with(id: str, clips: Vec<Clip>) -> Track {
+    let name = std.text.upper(id).clone()
+    Track {
+        id: id.clone(),
+        kind: TrackKind.Video,
+        name: name,
+        muted: false,
+        hidden: false,
+        locked: false,
+        height: 67,
+        clips: clips.clone(),
+        effects: Vec.new(),
+    }
+}
+
+fn core_span(engine: Engine, track: str) -> Vec<(str, i64, i64)> {
+    let out: Vec<(str, i64, i64)> = Vec.new()
+    let project = engine.project()
+    match project.sequence.track(track) {
+        .Some(t) => {
+            for i in 0..t.clips.len() {
+                let c = t.clips[i].clone()
+                out.push((c.id.clone(), c.start.raw, c.duration.raw))
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+test "lift_and_extract_ripple_only_the_edited_track_and_undo" {
+  provide { std.sys.Clock.Test } {
+    let v1_clips: Vec<Clip> = Vec.new()
+    v1_clips.push(core_clip("a", 0, 100))
+    v1_clips.push(core_clip("b", 150, 100))
+    v1_clips.push(core_clip("c", 300, 100))
+    let v2_clips: Vec<Clip> = Vec.new()
+    v2_clips.push(core_clip("d", 300, 50))
+    let tracks: Vec<Track> = Vec.new()
+    tracks.push(core_track_with("v1", v1_clips))
+    tracks.push(core_track_with("v2", v2_clips))
+    let engine = core_sequenced_engine(tracks)
+    let original = engine.project()
+
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.LiftClip {
+        track_id: "v1",
+        clip_id: "b",
+    })
+    core_apply_ok(mut engine, Transaction.new("lift b", "human", ops))
+    let expected: Vec<(str, i64, i64)> = Vec.new()
+    expected.push(("a".clone(), 0, 100))
+    expected.push(("c".clone(), 300, 100))
+    assert core_span(engine, "v1") == expected
+
+    core_undo_ok(mut engine, "human")
+    assert engine.project().sequence == original.sequence
+
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.ExtractClip {
+        track_id: "v1",
+        clip_id: "b",
+    })
+    core_apply_ok(mut engine, Transaction.new("extract b", "human", ops))
+    let expected: Vec<(str, i64, i64)> = Vec.new()
+    expected.push(("a".clone(), 0, 100))
+    expected.push(("c".clone(), 200, 100))
+    assert core_span(engine, "v1") == expected
+    // Other tracks are not rippled.
+    let expected_v2: Vec<(str, i64, i64)> = Vec.new()
+    expected_v2.push(("d".clone(), 300, 50))
+    assert core_span(engine, "v2") == expected_v2
+
+    core_undo_ok(mut engine, "human")
+    assert engine.project().sequence == original.sequence
+    assert core_span(engine, "v1")[1] == ("b".clone(), 150, 100)
+
+    core_redo_ok(mut engine, "human")
+    let expected: Vec<(str, i64, i64)> = Vec.new()
+    expected.push(("a".clone(), 0, 100))
+    expected.push(("c".clone(), 200, 100))
+    assert core_span(engine, "v1") == expected
+    core_undo_ok(mut engine, "human")
+
+    // Extracting several clips in one transaction is an atomic batch.
+    let batch: Vec<Operation> = Vec.new()
+    batch.push(Operation.ExtractClip {
+        track_id: "v1",
+        clip_id: "a",
+    })
+    batch.push(Operation.ExtractClip {
+        track_id: "v1",
+        clip_id: "b",
+    })
+    core_apply_ok(mut engine, Transaction.new("extract a and b", "human", batch))
+    let expected: Vec<(str, i64, i64)> = Vec.new()
+    expected.push(("c".clone(), 100, 100))
+    assert core_span(engine, "v1") == expected
+    core_undo_ok(mut engine, "human")
+    assert engine.project().sequence == original.sequence
+  }
+}
+
+test "move_clips_moves_a_group_atomically_and_undoes" {
+  provide { std.sys.Clock.Test } {
+    let v1_clips: Vec<Clip> = Vec.new()
+    v1_clips.push(core_clip("a", 0, 100))
+    v1_clips.push(core_clip("b", 100, 100))
+    v1_clips.push(core_clip("c", 300, 100))
+    let v2_clips: Vec<Clip> = Vec.new()
+    v2_clips.push(core_clip("d", 0, 50))
+    let tracks: Vec<Track> = Vec.new()
+    tracks.push(core_track_with("v1", v1_clips))
+    tracks.push(core_track_with("v2", v2_clips))
+    let engine = core_sequenced_engine(tracks)
+    let original = engine.project()
+
+    // Move the two adjacent clips right by 100 together: sequential
+    // MoveClip operations would overlap transitively, but the batch lifts
+    // every clip first. `d` also moves from v2 onto v1 in the same batch.
+    let moves: Vec<ClipMove> = Vec.new()
+    moves.push(ClipMove {
+        from_track: "v1",
+        clip_id: "a",
+        to_track: "v1",
+        start: Frame.new(100),
+    })
+    moves.push(ClipMove {
+        from_track: "v1",
+        clip_id: "b",
+        to_track: "v1",
+        start: Frame.new(200),
+    })
+    moves.push(ClipMove {
+        from_track: "v2",
+        clip_id: "d",
+        to_track: "v1",
+        start: Frame.new(500),
+    })
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.MoveClips(moves))
+    core_apply_ok(mut engine, Transaction.new("box move", "human", ops))
+    let expected: Vec<(str, i64, i64)> = Vec.new()
+    expected.push(("a".clone(), 100, 100))
+    expected.push(("b".clone(), 200, 100))
+    expected.push(("c".clone(), 300, 100))
+    expected.push(("d".clone(), 500, 50))
+    assert core_span(engine, "v1") == expected
+    assert core_span(engine, "v2").is_empty()
+
+    core_undo_ok(mut engine, "human")
+    assert engine.project().sequence == original.sequence
+    core_redo_ok(mut engine, "human")
+    assert core_span(engine, "v1")[0] == ("a".clone(), 100, 100)
+    assert core_span(engine, "v1")[3] == ("d".clone(), 500, 50)
+    assert core_span(engine, "v2").is_empty()
+
+    // Rejected batches leave both the sequence and the revision untouched.
+    let before_failed = engine.project()
+    let bad_moves: Vec<ClipMove> = Vec.new()
+    bad_moves.push(ClipMove {
+        from_track: "v1",
+        clip_id: "a",
+        to_track: "v1",
+        start: Frame.new(100),
+    })
+    bad_moves.push(ClipMove {
+        from_track: "v1",
+        clip_id: "b",
+        to_track: "v1",
+        start: Frame.new(100),
+    })
+    let bad_ops: Vec<Operation> = Vec.new()
+    bad_ops.push(Operation.MoveClips(bad_moves))
+    let err = core_expect_err(engine.apply(Transaction.new("overlapping group", "human", bad_ops)))
+    match err {
+        .InvalidOperation(_) => (),
+        _ => assert false,
+    }
+    assert engine.project().sequence == before_failed.sequence
+    assert engine.project().revision == before_failed.revision
+
+    // An empty batch and a clip listed twice are both invalid.
+    let empty_ops: Vec<Operation> = Vec.new()
+    empty_ops.push(Operation.MoveClips(Vec.new()))
+    assert engine.apply(Transaction.new("empty", "human", empty_ops)).is_err()
+    let twice_moves: Vec<ClipMove> = Vec.new()
+    twice_moves.push(ClipMove {
+        from_track: "v1",
+        clip_id: "a",
+        to_track: "v1",
+        start: Frame.new(100),
+    })
+    twice_moves.push(ClipMove {
+        from_track: "v1",
+        clip_id: "a",
+        to_track: "v1",
+        start: Frame.new(250),
+    })
+    let twice_ops: Vec<Operation> = Vec.new()
+    twice_ops.push(Operation.MoveClips(twice_moves))
+    assert engine.apply(Transaction.new("twice", "human", twice_ops)).is_err()
+    assert engine.project().sequence == before_failed.sequence
+    assert engine.project().revision == before_failed.revision
+
+    // A locked destination track rejects the batch without moving anything.
+    let lock_ops: Vec<Operation> = Vec.new()
+    lock_ops.push(Operation.SetTrackState {
+        track_id: "v2",
+        muted: .None,
+        hidden: .None,
+        locked: .Some(true),
+    })
+    core_apply_ok(mut engine, Transaction.new("lock v2", "human", lock_ops))
+    let before_locked = engine.project()
+    let into_moves: Vec<ClipMove> = Vec.new()
+    into_moves.push(ClipMove {
+        from_track: "v1",
+        clip_id: "a",
+        to_track: "v2",
+        start: Frame.new(0),
+    })
+    let into_ops: Vec<Operation> = Vec.new()
+    into_ops.push(Operation.MoveClips(into_moves))
+    let err = core_expect_err(engine.apply(Transaction.new("into locked", "human", into_ops)))
+    match err {
+        .InvalidOperation(_) => (),
+        _ => assert false,
+    }
+    assert engine.project().sequence == before_locked.sequence
+    assert engine.project().revision == before_locked.revision
+  }
+}
+
+test "ripple_trim_moves_following_clips_by_the_end_delta_and_undoes" {
+  provide { std.sys.Clock.Test } {
+    let clips: Vec<Clip> = Vec.new()
+    clips.push(core_clip("a", 0, 100))
+    clips.push(core_clip("b", 150, 100))
+    clips.push(core_clip("c", 300, 50))
+    let tracks: Vec<Track> = Vec.new()
+    tracks.push(core_track_with("v1", clips))
+    let engine = core_sequenced_engine(tracks)
+    let original = engine.project()
+
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.RippleTrimClip {
+        track_id: "v1",
+        clip_id: "a",
+        start: Frame.new(0),
+        duration: Frame.new(60),
+        source_in: Frame.new(0),
+    })
+    core_apply_ok(mut engine, Transaction.new("shorten a", "human", ops))
+    let expected: Vec<(str, i64, i64)> = Vec.new()
+    expected.push(("a".clone(), 0, 60))
+    expected.push(("b".clone(), 110, 100))
+    expected.push(("c".clone(), 260, 50))
+    assert core_span(engine, "v1") == expected
+    core_undo_ok(mut engine, "human")
+    assert engine.project().sequence == original.sequence
+
+    // Extending the end pushes following clips right, still gap-free.
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.RippleTrimClip {
+        track_id: "v1",
+        clip_id: "a",
+        start: Frame.new(0),
+        duration: Frame.new(120),
+        source_in: Frame.new(0),
+    })
+    core_apply_ok(mut engine, Transaction.new("lengthen a", "human", ops))
+    let expected: Vec<(str, i64, i64)> = Vec.new()
+    expected.push(("a".clone(), 0, 120))
+    expected.push(("b".clone(), 170, 100))
+    expected.push(("c".clone(), 320, 50))
+    assert core_span(engine, "v1") == expected
+    core_undo_ok(mut engine, "human")
+
+    // Extending the start into the previous clip is still rejected.
+    let before = engine.project()
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.RippleTrimClip {
+        track_id: "v1",
+        clip_id: "b",
+        start: Frame.new(40),
+        duration: Frame.new(210),
+        source_in: Frame.new(0),
+    })
+    let err = core_expect_err(engine.apply(Transaction.new("overlap previous", "human", ops)))
+    assert EngineError.message(err).contains("overlap".clone())
+    assert engine.project() == before
+  }
+}
+
+test "insert_clip_splits_straddler_shifts_right_and_roundtrips" {
+  provide { std.sys.Clock.Test } {
+    let clips: Vec<Clip> = Vec.new()
+    clips.push(core_clip("a", 0, 100))
+    clips.push(core_clip("b", 100, 100))
+    let tracks: Vec<Track> = Vec.new()
+    tracks.push(core_track_with("v1", clips))
+    let engine = core_sequenced_engine(tracks)
+    let original = engine.project()
+
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.InsertClip {
+        track_id: "v1",
+        clip: core_clip("x", 50, 30),
+    })
+    core_apply_ok(mut engine, Transaction.new("insert x", "human", ops))
+    let expected: Vec<(str, i64, i64)> = Vec.new()
+    expected.push(("a".clone(), 0, 50))
+    expected.push(("x".clone(), 50, 30))
+    expected.push(("a-split-50".clone(), 80, 50))
+    expected.push(("b".clone(), 130, 100))
+    assert core_span(engine, "v1") == expected
+    let current = engine.project()
+    let v1 = current.sequence.track("v1").get()?
+    let right = v1.clips[2].clone()
+    assert right.source_in == Frame.new(50)
+    assert right.effects.len() == 0
+
+    core_undo_ok(mut engine, "human")
+    assert engine.project().sequence == original.sequence
+
+    core_redo_ok(mut engine, "human")
+    assert core_span(engine, "v1") == expected
+    core_undo_ok(mut engine, "human")
+
+    // Insert at a clip boundary needs no split: everything shifts right.
+    let ops2: Vec<Operation> = Vec.new()
+    ops2.push(Operation.InsertClip {
+        track_id: "v1",
+        clip: core_clip("y", 0, 10),
+    })
+    core_apply_ok(mut engine, Transaction.new("insert y at start", "human", ops2))
+    let expected2: Vec<(str, i64, i64)> = Vec.new()
+    expected2.push(("y".clone(), 0, 10))
+    expected2.push(("a".clone(), 10, 100))
+    expected2.push(("b".clone(), 110, 100))
+    assert core_span(engine, "v1") == expected2
+    core_undo_ok(mut engine, "human")
+    assert engine.project().sequence == original.sequence
+  }
+}
+
+test "overwrite_trims_removes_fully_covered_and_roundtrips" {
+  provide { std.sys.Clock.Test } {
+    let clips: Vec<Clip> = Vec.new()
+    clips.push(core_clip("a", 0, 20))
+    clips.push(core_clip("b", 30, 30))
+    clips.push(core_clip("c", 70, 50))
+    clips.push(core_clip("d", 130, 70))
+    let tracks: Vec<Track> = Vec.new()
+    tracks.push(core_track_with("v1", clips))
+    let engine = core_sequenced_engine(tracks)
+    let original = engine.project()
+
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.OverwriteClip {
+        track_id: "v1",
+        clip: core_clip("x", 10, 150),
+    })
+    core_apply_ok(mut engine, Transaction.new("overwrite range", "human", ops))
+    let expected: Vec<(str, i64, i64)> = Vec.new()
+    expected.push(("a".clone(), 0, 10))
+    expected.push(("x".clone(), 10, 150))
+    expected.push(("d".clone(), 160, 40))
+    assert core_span(engine, "v1") == expected
+    let current = engine.project()
+    let v1 = current.sequence.track("v1").get()?
+    let d = v1.clips[2].clone()
+    assert d.source_in == Frame.new(30)
+
+    core_undo_ok(mut engine, "human")
+    assert engine.project().sequence == original.sequence
+
+    core_redo_ok(mut engine, "human")
+    assert core_span(engine, "v1") == expected
+    let _ = core_undo_ok(mut engine, "human")
+  }
+}
+
+test "overwrite_inside_a_single_clip_splits_it_and_undoes" {
+  provide { std.sys.Clock.Test } {
+    let clips: Vec<Clip> = Vec.new()
+    clips.push(core_clip("a", 0, 200))
+    let tracks: Vec<Track> = Vec.new()
+    tracks.push(core_track_with("v1", clips))
+    let engine = core_sequenced_engine(tracks)
+    let original = engine.project()
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.OverwriteClip {
+        track_id: "v1",
+        clip: core_clip("x", 50, 70),
+    })
+    core_apply_ok(mut engine, Transaction.new("overwrite middle", "human", ops))
+    let expected: Vec<(str, i64, i64)> = Vec.new()
+    expected.push(("a".clone(), 0, 50))
+    expected.push(("x".clone(), 50, 70))
+    expected.push(("a-split-120".clone(), 120, 80))
+    assert core_span(engine, "v1") == expected
+    let current = engine.project()
+    let v1 = current.sequence.track("v1").get()?
+    let right = v1.clips[2].clone()
+    assert right.source_in == Frame.new(120)
+
+    core_undo_ok(mut engine, "human")
+    assert engine.project().sequence == original.sequence
+    core_redo_ok(mut engine, "human")
+    assert core_span(engine, "v1") == expected
+    core_undo_ok(mut engine, "human")
+    assert engine.project().sequence == original.sequence
+  }
+}
+
+test "duplicate_clip_copies_effects_with_fresh_ids_and_undoes" {
+  provide { std.sys.Clock.Test } {
+    let project = core_fixture()
+    project.sequence.tracks[0].clips[0].effects.push(Effect {
+        id: "fx-1",
+        service: "brightness",
+        params: Map.new(),
+        keyframe_param: .None,
+        keyframes: Vec.new(),
+        disabled: false,
+        in_range: .None,
+    })
+    let engine = core_engine(project)
+    let original = engine.project()
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.DuplicateClip {
+        track_id: "v1",
+        clip_id: "clip-a",
+        new_clip_id: "copy",
+        to_track: .None,
+        start: .None,
+    })
+    core_apply_ok(mut engine, Transaction.new("duplicate a", "human", ops))
+    let expected: Vec<(str, i64, i64)> = Vec.new()
+    expected.push(("clip-a".clone(), 0, 100))
+    expected.push(("copy".clone(), 100, 100))
+    assert core_span(engine, "v1") == expected
+    let current = engine.project()
+    let v1 = current.sequence.track("v1").get()?
+    let copy = v1.clips[1].clone()
+    assert copy.effects.len() == 1
+    assert copy.effects[0].id == "copy-fx1"
+    assert copy.effects[0].service == "brightness"
+    // Original effect id is untouched.
+    let v1_again = current.sequence.track("v1").get()?
+    assert v1_again.clips[0].effects[0].id == "fx-1"
+
+    core_undo_ok(mut engine, "human")
+    assert engine.project().sequence == original.sequence
+    core_redo_ok(mut engine, "human")
+    let current = engine.project()
+    let v1 = current.sequence.track("v1").get()?
+    assert v1.clips[1].effects[0].id == "copy-fx1"
+    core_undo_ok(mut engine, "human")
+
+    // Duplicating onto another track defaults to the original start.
+    let add_ops: Vec<Operation> = Vec.new()
+    add_ops.push(Operation.AddTrack(core_track_with("v2", Vec.new())))
+    core_apply_ok(mut engine, Transaction.new("add v2", "human", add_ops))
+    let copy_ops: Vec<Operation> = Vec.new()
+    copy_ops.push(Operation.DuplicateClip {
+        track_id: "v1",
+        clip_id: "clip-a",
+        new_clip_id: "copy-v2",
+        to_track: .Some("v2"),
+        start: .None,
+    })
+    core_apply_ok(mut engine, Transaction.new("copy to v2", "human", copy_ops))
+    let expected: Vec<(str, i64, i64)> = Vec.new()
+    expected.push(("copy-v2".clone(), 0, 100))
+    assert core_span(engine, "v2") == expected
+  }
+}
+
+test "track_state_lock_reorder_and_transitions_are_transactional" {
+  provide { std.sys.Clock.Test } {
+    let v1_clips: Vec<Clip> = Vec.new()
+    v1_clips.push(core_clip("a", 0, 100))
+    let tracks: Vec<Track> = Vec.new()
+    tracks.push(core_track_with("v1", v1_clips))
+    tracks.push(core_track_with("v2", Vec.new()))
+    let engine = core_sequenced_engine(tracks)
+    let params1: Map<str, ParamValue> = Map.new()
+    params1.insert("kdenlive_id".clone(), ParamValue.Text("dissolve"))
+    let transition = Transition {
+        id: "tr-1",
+        service: "luma",
+        to_track: "v2",
+        from_track: .Some("v1"),
+        params: params1,
+        disabled: false,
+    }
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.AddTransition(transition.clone()))
+    core_apply_ok(mut engine, Transaction.new("add transition", "human", ops))
+    let current = engine.project()
+    assert current.sequence.transitions.len() == 1
+    assert current.sequence.transitions[0] == transition
+
+    // Update a transition in place; id stays, service/tracks/params/disabled
+    // change; undo restores the previous definition; bad edits are atomic.
+    let params2: Map<str, ParamValue> = Map.new()
+    params2.insert("always_active".clone(), ParamValue.Number(1.0))
+    let updated = Transition {
+        id: "tr-1",
+        service: "mix",
+        to_track: "v1",
+        from_track: .None,
+        params: params2,
+        disabled: true,
+    }
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.UpdateTransition(updated.clone()))
+    core_apply_ok(mut engine, Transaction.new("update transition", "human", ops))
+    let current = engine.project()
+    assert current.sequence.transitions.len() == 1
+    assert current.sequence.transitions[0] == updated
+    core_undo_ok(mut engine, "human")
+    let current = engine.project()
+    assert current.sequence.transitions[0] == transition
+    core_redo_ok(mut engine, "human")
+    let current = engine.project()
+    assert current.sequence.transitions[0] == updated
+    let before_bad = engine.project()
+    let bad = updated.clone()
+    bad.to_track = "missing".clone()
+    let bad_ops: Vec<Operation> = Vec.new()
+    bad_ops.push(Operation.UpdateTransition(bad))
+    let err = core_expect_err(engine.apply(Transaction.new("bad transition track", "human", bad_ops)))
+    assert EngineError.message(err).contains("unknown track".clone())
+    let bad2 = updated.clone()
+    bad2.service = "  ".clone()
+    let bad2_ops: Vec<Operation> = Vec.new()
+    bad2_ops.push(Operation.UpdateTransition(bad2))
+    assert engine.apply(Transaction.new("empty transition service", "human", bad2_ops)).is_err()
+    let missing = updated.clone()
+    missing.id = "tr-missing".clone()
+    let missing_ops: Vec<Operation> = Vec.new()
+    missing_ops.push(Operation.UpdateTransition(missing))
+    assert engine.apply(Transaction.new("missing transition", "human", missing_ops)).is_err()
+    assert engine.project() == before_bad
+    core_undo_ok(mut engine, "human")
+    let current = engine.project()
+    assert current.sequence.transitions[0] == transition
+
+    // Reorder v1 after v2 and back.
+    let reorder_ops: Vec<Operation> = Vec.new()
+    reorder_ops.push(Operation.ReorderTrack {
+        track_id: "v1",
+        to_index: 1,
+    })
+    core_apply_ok(mut engine, Transaction.new("reorder", "human", reorder_ops))
+    let current = engine.project()
+    assert current.sequence.tracks[0].id == "v2"
+    assert current.sequence.tracks[1].id == "v1"
+    core_undo_ok(mut engine, "human")
+    let current = engine.project()
+    assert current.sequence.tracks[0].id == "v1"
+    assert current.sequence.tracks[1].id == "v2"
+    let before = engine.project()
+    let bad_reorder: Vec<Operation> = Vec.new()
+    bad_reorder.push(Operation.ReorderTrack {
+        track_id: "v1",
+        to_index: 9,
+    })
+    assert engine.apply(Transaction.new("bad reorder", "human", bad_reorder)).is_err()
+    assert engine.project() == before
+
+    // Track flags round-trip, and a locked track rejects clip edits.
+    let state_ops: Vec<Operation> = Vec.new()
+    state_ops.push(Operation.SetTrackState {
+        track_id: "v1",
+        muted: .Some(true),
+        hidden: .Some(true),
+        locked: .Some(true),
+    })
+    core_apply_ok(mut engine, Transaction.new("state", "human", state_ops))
+    let current = engine.project()
+    let v1 = current.sequence.track("v1").get()?
+    assert v1.muted && v1.hidden && v1.locked
+    let before_lock = engine.project()
+    let rm_ops: Vec<Operation> = Vec.new()
+    rm_ops.push(Operation.RemoveClip {
+        track_id: "v1",
+        clip_id: "a",
+    })
+    let err = core_expect_err(engine.apply(Transaction.new("edit locked", "human", rm_ops)))
+    assert EngineError.message(err).contains("locked".clone())
+    let ex_ops: Vec<Operation> = Vec.new()
+    ex_ops.push(Operation.ExtractClip {
+        track_id: "v1",
+        clip_id: "a",
+    })
+    let err = core_expect_err(engine.apply(Transaction.new("extract locked", "human", ex_ops)))
+    assert EngineError.message(err).contains("locked".clone())
+    assert engine.project() == before_lock
+
+    let empty_state: Vec<Operation> = Vec.new()
+    empty_state.push(Operation.SetTrackState {
+        track_id: "v1",
+        muted: .None,
+        hidden: .None,
+        locked: .None,
+    })
+    assert engine.apply(Transaction.new("empty state", "human", empty_state)).is_err()
+
+    // Removing the track also drops its transition; undo restores both.
+    let remove_ops: Vec<Operation> = Vec.new()
+    remove_ops.push(Operation.RemoveTrack("v1"))
+    core_apply_ok(mut engine, Transaction.new("remove v1", "human", remove_ops))
+    let current = engine.project()
+    assert current.sequence.transitions.is_empty()
+    assert current.sequence.tracks.len() == 1
+    core_undo_ok(mut engine, "human")
+    let current = engine.project()
+    assert current.sequence.tracks[0].id == "v1"
+    assert current.sequence.transitions.len() == 1
+    assert current.sequence.transitions[0] == transition
+    core_undo_ok(mut engine, "human")
+    let current = engine.project()
+    let v1 = current.sequence.track("v1").get()?
+    assert !v1.muted && !v1.hidden && !v1.locked
+  }
+}
