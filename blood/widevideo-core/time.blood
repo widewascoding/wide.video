@@ -1,0 +1,321 @@
+namespace widevideo.core
+
+/// A position or duration on the timeline, measured in whole frames.
+@derive(Copy, Eq, Ord)
+pub struct Frame {
+    pub raw: i64
+}
+
+/// Zero frames.
+pub const FRAME_ZERO: Frame = Frame { raw: 0 }
+
+pub fn Frame.new(frames: i64) -> Frame {
+    Frame { raw: frames }
+}
+
+pub fn Frame.get(f: Frame) -> i64 {
+    f.raw
+}
+
+pub fn Frame.checked_add(a: Frame, b: Frame) -> Option<Frame> {
+    let out: Option<Frame> = try {
+        .Some(Frame { raw: a.raw.checked_add(b.raw)? })
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+pub fn Frame.checked_sub(a: Frame, b: Frame) -> Option<Frame> {
+    let out: Option<Frame> = try {
+        .Some(Frame { raw: a.raw.checked_sub(b.raw)? })
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+/// Half-open timeline range [start, end).
+@derive(Copy, Eq)
+pub struct TimeRange {
+    pub start: Frame
+    pub duration: Frame
+}
+
+pub fn TimeRange.new(start: Frame, duration: Frame) -> TimeRange {
+    TimeRange { start: start, duration: duration }
+}
+
+pub fn TimeRange.end(range: TimeRange) -> Frame {
+    Frame { raw: range.start.raw + range.duration.raw }
+}
+
+pub fn TimeRange.contains(range: TimeRange, frame: Frame) -> bool {
+    frame.raw >= range.start.raw && frame.raw < TimeRange.end(range).raw
+}
+
+pub fn TimeRange.overlaps(range: TimeRange, other: TimeRange) -> bool {
+    range.start.raw < TimeRange.end(other).raw && other.start.raw < TimeRange.end(range).raw
+}
+
+pub fn TimeRange.is_valid(range: TimeRange) -> bool {
+    range.start.raw >= 0 && range.duration.raw > 0
+}
+
+/// A positive rational frame rate, e.g. 30000/1001 or 25/1.
+@derive(Copy, Eq)
+pub struct FrameRate {
+    pub num: u32
+    pub den: u32
+}
+
+/// Why a time conversion or rate failed.
+pub enum TimeError {
+    ZeroRate
+    InvalidClock { text: str }
+    OutOfRange
+}
+
+pub fn TimeError.message(err: TimeError) -> str {
+    match err {
+        .ZeroRate => "frame rate numerator and denominator must be non-zero",
+        .InvalidClock { text } => "invalid MLT clock string: $text",
+        .OutOfRange => "time value is out of range",
+    }
+}
+
+pub fn FrameRate.new(num: u32, den: u32) -> Result<FrameRate, TimeError> {
+    if num == 0 || den == 0 {
+        return .Err(.ZeroRate)
+    }
+    .Ok(FrameRate { num: num, den: den })
+}
+
+pub fn FrameRate.fps(rate: FrameRate) -> f64 {
+    rate.num.to_f64() / rate.den.to_f64()
+}
+
+fn rounded_div(num: i64, den: i64) -> i64 {
+    if num >= 0 {
+        (num + den / 2) / den
+    } else {
+        (num - den / 2) / den
+    }
+}
+
+/// a * mul / div rounded half away from zero, matching rounded_div over
+/// i128 inputs for values whose product fits i64 (extreme values fall back to
+/// an f64 approximation instead of trapping).
+fn mul_div_rounded(a: i64, mul: i64, div: i64) -> i64 {
+    let product: Option<i64> = try {
+        .Some(a.checked_mul(mul)?)
+    } catch {
+        _ => .None,
+    }
+    match product {
+        .Some(p) => rounded_div(p, div),
+        .None => {
+            let f = (a.to_f64() * mul.to_f64()) / div.to_f64()
+            std.f64.round(f).to_i64()
+        },
+    }
+}
+
+fn push_two(mut out: str, value: i64) {
+    if value < 10 {
+        out.push("0")
+    }
+    std.text.push_i64(mut out, value)
+}
+
+fn push_three(mut out: str, value: i64) {
+    if value < 100 {
+        out.push("0")
+    }
+    if value < 10 {
+        out.push("0")
+    }
+    std.text.push_i64(mut out, value)
+}
+
+pub fn format_clock_ms(total_ms: i64) -> str {
+    let out = ""
+    let ms = total_ms % 1000
+    let total_s = total_ms / 1000
+    let s = total_s % 60
+    let total_m = total_s / 60
+    let m = total_m % 60
+    let h = total_m / 60
+    push_two(mut out, h)
+    out.push(":")
+    push_two(mut out, m)
+    out.push(":")
+    push_two(mut out, s)
+    out.push(".")
+    push_three(mut out, ms)
+    out
+}
+
+/// Convert a frame index to an MLT clock string (HH:MM:SS.mmm).
+pub fn FrameRate.frame_to_mlt_clock(rate: FrameRate, frame: Frame) -> str {
+    let total_ms = mul_div_rounded(frame.raw, 1000 * rate.den.to_i64(), rate.num.to_i64())
+    if total_ms < 0 {
+        total_ms = 0
+    }
+    format_clock_ms(total_ms)
+}
+
+fn invalid_clock(text: str) -> Result<i64, TimeError> {
+    .Err(.InvalidClock { text: text.clone() })
+}
+
+/// Parse HH:MM:SS.mmm into total milliseconds.
+pub fn parse_clock_ms(clock: str) -> Result<i64, TimeError> {
+    let pair = try {
+        std.text.split_once(clock, ".")?
+    } catch {
+        _ => return invalid_clock(clock),
+    }
+    let hms = pair.before
+    let ms_part = pair.after
+    if ms_part.len() == 0 || ms_part.len() > 3 {
+        return invalid_clock(clock)
+    }
+    for i in 0..ms_part.len() {
+        if !std.text.is_ascii_digit(ms_part.byte(i)) {
+            return invalid_clock(clock)
+        }
+    }
+    let millis: i64 = match ms_part.len() {
+        1 => {
+            let v = try {
+                std.num.parse_i64(ms_part)?
+            } catch {
+                _ => return invalid_clock(clock),
+            }
+            v * 100
+        },
+        2 => {
+            let v = try {
+                std.num.parse_i64(ms_part)?
+            } catch {
+                _ => return invalid_clock(clock),
+            }
+            v * 10
+        },
+        3 => {
+            try {
+                std.num.parse_i64(ms_part)?
+            } catch {
+                _ => return invalid_clock(clock),
+            }
+        },
+        _ => return invalid_clock(clock),
+    }
+    let parts = std.text.split(hms, ":")
+    if parts.len() != 3 {
+        return invalid_clock(clock)
+    }
+    let h = try {
+        std.num.parse_i64(parts[0])?
+    } catch {
+        _ => return invalid_clock(clock),
+    }
+    let m = try {
+        std.num.parse_i64(parts[1])?
+    } catch {
+        _ => return invalid_clock(clock),
+    }
+    let s = try {
+        std.num.parse_i64(parts[2])?
+    } catch {
+        _ => return invalid_clock(clock),
+    }
+    if h < 0 || m < 0 || m >= 60 || s < 0 || s >= 60 {
+        return invalid_clock(clock)
+    }
+    let secs = (h * 60 + m) * 60 + s
+    let total: Option<i64> = try {
+        let scaled = secs.checked_mul(1000)?
+        .Some(scaled.checked_add(millis)?)
+    } catch {
+        _ => .None,
+    }
+    match total {
+        .Some(value) => .Ok(value),
+        .None => .Err(.OutOfRange),
+    }
+}
+
+/// Parse an MLT clock string into the nearest frame.
+pub fn FrameRate.mlt_clock_to_frame(rate: FrameRate, clock: str) -> Result<Frame, TimeError> {
+    let ms = match parse_clock_ms(clock) {
+        .Ok(value) => value,
+        .Err(err) => return .Err(err),
+    }
+    let frame = mul_div_rounded(ms, rate.num.to_i64(), 1000 * rate.den.to_i64())
+    .Ok(Frame { raw: frame })
+}
+
+/// Duration in frames for a source length given as milliseconds.
+pub fn FrameRate.ms_to_frames(rate: FrameRate, ms: i64) -> Frame {
+    Frame { raw: mul_div_rounded(ms, rate.num.to_i64(), 1000 * rate.den.to_i64()) }
+}
+
+fn rate_25() -> FrameRate {
+    FrameRate { num: 25, den: 1 }
+}
+
+fn ok_frame(result: Result<Frame, TimeError>) -> Frame {
+    match result {
+        .Ok(f) => f,
+        .Err(_) => Frame { raw: -999999 },
+    }
+}
+
+fn ok_rate(result: Result<FrameRate, TimeError>) -> FrameRate {
+    match result {
+        .Ok(r) => r,
+        .Err(_) => FrameRate { num: 1, den: 1 },
+    }
+}
+
+test "clock roundtrip 25fps" {
+    let rate = rate_25()
+    assert FrameRate.frame_to_mlt_clock(rate, Frame { raw: 0 }) == "00:00:00.000"
+    assert FrameRate.frame_to_mlt_clock(rate, Frame { raw: 25 }) == "00:00:01.000"
+    assert FrameRate.frame_to_mlt_clock(rate, Frame { raw: 1500 }) == "00:01:00.000"
+    let one = ok_frame(FrameRate.mlt_clock_to_frame(rate, "00:00:01.000"))
+    assert one.raw == 25
+    let f = ok_frame(FrameRate.mlt_clock_to_frame(rate, "00:00:00.040"))
+    assert f.raw == 1
+}
+
+test "clock roundtrip 23976" {
+    let rate = ok_rate(FrameRate.new(24000, 1001))
+    let samples: [i64] = [0, 1, 24, 239, 2400, 100000]
+    for i in 0..samples.len() {
+        let frame = samples[i]
+        let clock = FrameRate.frame_to_mlt_clock(rate, Frame { raw: frame })
+        let back = ok_frame(FrameRate.mlt_clock_to_frame(rate, clock))
+        let diff = back.raw - frame
+        let abs = if diff < 0 { -diff } else { diff }
+        assert abs <= 1
+    }
+}
+
+test "rejects bad rates and clocks" {
+    assert FrameRate.new(0, 1) is .Err(_)
+    assert FrameRate.new(25, 0) is .Err(_)
+    let rate = rate_25()
+    assert FrameRate.mlt_clock_to_frame(rate, "nope") is .Err(_)
+    assert FrameRate.mlt_clock_to_frame(rate, "00:99:00.000") is .Err(_)
+}
+
+test "range overlap is half open" {
+    let a = TimeRange.new(Frame { raw: 0 }, Frame { raw: 10 })
+    let b = TimeRange.new(Frame { raw: 10 }, Frame { raw: 5 })
+    assert !TimeRange.overlaps(a, b)
+    assert TimeRange.contains(a, Frame { raw: 9 })
+    assert !TimeRange.contains(a, Frame { raw: 10 })
+}
