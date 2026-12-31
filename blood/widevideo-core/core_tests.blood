@@ -1952,3 +1952,447 @@ test "lut_sets_updates_clears_and_undoes" {
     assert EngineError.message(err).contains("locked".clone())
   }
 }
+
+fn core_approx_motion(actual: Option<Motion>, expected: Motion) -> bool {
+    match actual {
+        .Some(a) => {
+            std.f64.abs(a.zoom - expected.zoom) < 1e-3
+                && std.f64.abs(a.center_x - expected.center_x) < 1e-3
+                && std.f64.abs(a.center_y - expected.center_y) < 1e-3
+        },
+        .None => false,
+    }
+}
+
+fn core_audio_bounds(engine: Engine, id: str) -> (i64, i64, i64) {
+    let project = engine.project()
+    match project.sequence.track("a1") {
+        .Some(track) => {
+            for i in 0..track.clips.len() {
+                if track.clips[i].id == id {
+                    let c = track.clips[i].clone()
+                    return (c.start.raw, c.duration.raw, c.source_in.raw)
+                }
+            }
+            (0, 0, 0)
+        },
+        .None => (0, 0, 0),
+    }
+}
+
+fn core_audio_engine(out_clip: Clip, in_clip: Clip, locked: bool) -> Engine {
+    let clips: Vec<Clip> = Vec.new()
+    clips.push(out_clip.clone())
+    clips.push(in_clip.clone())
+    let track = core_track_with("a1", clips)
+    track.kind = TrackKind.Audio
+    track.locked = locked
+    let tracks: Vec<Track> = Vec.new()
+    tracks.push(track)
+    core_sequenced_engine(tracks)
+}
+
+test "motion_sets_updates_resets_and_undoes" {
+  provide { std.sys.Clock.Test } {
+    let audio_clips: Vec<Clip> = Vec.new()
+    audio_clips.push(core_clip("a", 0, 100))
+    let audio = core_track_with("a1", audio_clips)
+    audio.kind = TrackKind.Audio
+    let v1_clips: Vec<Clip> = Vec.new()
+    v1_clips.push(core_clip("v", 0, 100))
+    let v2_clips: Vec<Clip> = Vec.new()
+    v2_clips.push(core_clip("plain", 0, 100))
+    let tracks: Vec<Track> = Vec.new()
+    tracks.push(core_track_with("v1", v1_clips))
+    tracks.push(core_track_with("v2", v2_clips))
+    tracks.push(audio)
+    let engine = core_sequenced_engine(tracks)
+    let punch = Motion {
+        zoom: 1.6,
+        center_x: 0.5,
+        center_y: 0.5,
+    }
+    let right = Motion {
+        zoom: 1.4,
+        center_x: 0.58,
+        center_y: 0.5,
+    }
+    let right_preset = lookup_motion_preset(" Right ").get()?
+    assert right_preset.motion == right
+    let zoom_in_preset = lookup_motion_preset("zoom_in").get()?
+    assert zoom_in_preset.name == "zoom-in"
+    assert lookup_motion_preset("nope").is_none()
+    let mps = motion_presets()
+    assert mps.len() == 8
+    assert Motion.is_neutral(Motion.neutral())
+    assert !Motion.is_neutral(punch)
+    for i in 0..mps.len() {
+        let preset = mps[i].clone()
+        assert Motion.validate(preset.motion).is_ok()
+    }
+    assert Motion.rect_string(punch) == "18.750%/18.750%:62.500%x62.500%:100"
+    match Motion.from_rect(Motion.rect_string(punch)) {
+        .Some(m) => {
+            assert m.zoom == 1.6
+            assert m.center_x == 0.5
+            assert m.center_y == 0.5
+        },
+        .None => assert false,
+    }
+    assert Motion.from_rect("160/90:320x180:100").is_none()
+    assert Motion.from_rect("garbage").is_none()
+    let bad_zoom = Motion {
+        zoom: 0.0,
+        center_x: 0.5,
+        center_y: 0.5,
+    }
+    assert Motion.validate(bad_zoom).error()?.contains("zoom".clone())
+    let bad_cx = Motion {
+        zoom: 1.0,
+        center_x: 1.5,
+        center_y: 0.5,
+    }
+    assert Motion.validate(bad_cx).error()?.contains("center_x".clone())
+    let nan = std.f64.from_bits(0x7ff8000000000000)
+    let bad_cy = Motion {
+        zoom: 1.0,
+        center_x: 0.5,
+        center_y: nan,
+    }
+    assert Motion.validate(bad_cy).error()?.contains("center_y".clone())
+
+    // Apply punch-in: one motion-qtblend effect carrying the rect param.
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.SetClipMotion {
+        track_id: "v1",
+        clip_id: "v",
+        motion: punch,
+    })
+    core_apply_ok(mut engine, Transaction.new("punch in", "human", ops))
+    let fx = core_effects_with_id(engine, "v1", "v", MOTION_EFFECT_ID.clone())
+    assert fx.len() == 1
+    assert fx[0].service == MOTION_EFFECT_SERVICE
+    assert fx[0].params.lookup_str(MOTION_RECT_PARAM.clone()) == .Some(ParamValue.Text("18.750%/18.750%:62.500%x62.500%:100".clone()))
+    assert core_approx_motion(Motion.from_effect(fx[0].clone()), punch)
+    // A colour grade coexists with motion.
+    let grade_ops: Vec<Operation> = Vec.new()
+    grade_ops.push(Operation.SetClipGrade {
+        track_id: "v1",
+        clip_id: "v",
+        grade: ColorGrade {
+            lift: [0.0, 0.0, 0.0],
+            gamma: [1.0, 1.0, 1.0],
+            gain: [1.1, 1.0, 1.0],
+        },
+    })
+    core_apply_ok(mut engine, Transaction.new("grade too", "human", grade_ops))
+    assert core_effects_with_id(engine, "v1", "v", MOTION_EFFECT_ID.clone()).len() == 1
+
+    // Update to right, undo, redo, undo.
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.SetClipMotion {
+        track_id: "v1",
+        clip_id: "v",
+        motion: right,
+    })
+    core_apply_ok(mut engine, Transaction.new("look right", "human", ops))
+    let fx = core_effects_with_id(engine, "v1", "v", MOTION_EFFECT_ID.clone())
+    assert core_approx_motion(Motion.from_effect(fx[0].clone()), right)
+    core_undo_ok(mut engine, "human")
+    let fx = core_effects_with_id(engine, "v1", "v", MOTION_EFFECT_ID.clone())
+    assert core_approx_motion(Motion.from_effect(fx[0].clone()), punch)
+    core_redo_ok(mut engine, "human")
+    let fx = core_effects_with_id(engine, "v1", "v", MOTION_EFFECT_ID.clone())
+    assert core_approx_motion(Motion.from_effect(fx[0].clone()), right)
+    core_undo_ok(mut engine, "human")
+
+    // Neutral removes only the motion effect; the grade stays.
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.SetClipMotion {
+        track_id: "v1",
+        clip_id: "v",
+        motion: Motion.neutral(),
+    })
+    core_apply_ok(mut engine, Transaction.new("reset motion", "human", ops))
+    assert core_effects_with_id(engine, "v1", "v", MOTION_EFFECT_ID.clone()).is_empty()
+    let current = engine.project()
+    let v1 = current.sequence.track("v1").get()?
+    let effects = v1.clips[0].effects.clone()
+    let grade_count: u64 = 0
+    for i in 0..effects.len() {
+        if effects[i].id == "grade-lgg" {
+            grade_count += 1
+        }
+    }
+    assert grade_count == 1
+    core_undo_ok(mut engine, "human")
+    let fx = core_effects_with_id(engine, "v1", "v", MOTION_EFFECT_ID.clone())
+    assert core_approx_motion(Motion.from_effect(fx[0].clone()), punch)
+
+    // Rejections leave the project untouched.
+    let before = engine.project()
+    let bad_ops: Vec<Operation> = Vec.new()
+    bad_ops.push(Operation.SetClipMotion {
+        track_id: "a1",
+        clip_id: "a",
+        motion: punch,
+    })
+    bad_ops.push(Operation.SetClipMotion {
+        track_id: "v1",
+        clip_id: "missing",
+        motion: punch,
+    })
+    bad_ops.push(Operation.SetClipMotion {
+        track_id: "v1",
+        clip_id: "v",
+        motion: punch,
+    })
+    bad_ops.push(Operation.SetClipMotion {
+        track_id: "v2",
+        clip_id: "plain",
+        motion: Motion.neutral(),
+    })
+    bad_ops.push(Operation.SetClipMotion {
+        track_id: "v1",
+        clip_id: "v",
+        motion: Motion {
+            zoom: 20.0,
+            center_x: 0.5,
+            center_y: 0.5,
+        },
+    })
+    for i in 0..bad_ops.len() {
+        let one: Vec<Operation> = Vec.new()
+        one.push(bad_ops[i].clone())
+        assert engine.apply(Transaction.new("bad motion", "human", one)).is_err()
+        assert engine.project() == before
+    }
+    let locked = engine.project()
+    locked.sequence.tracks[0].locked = true
+    let engine2 = core_engine(locked)
+    let lock_ops: Vec<Operation> = Vec.new()
+    lock_ops.push(Operation.SetClipMotion {
+        track_id: "v1",
+        clip_id: "v",
+        motion: punch,
+    })
+    let err = core_expect_err(engine2.apply(Transaction.new("locked", "human", lock_ops)))
+    assert EngineError.message(err).contains("locked".clone())
+  }
+}
+
+test "jl_cut_rolls_an_audio_cut_point_and_undoes" {
+  provide { std.sys.Clock.Test } {
+    let out_clip = core_clip("out", 0, 100)
+    out_clip.source_in = Frame.new(20)
+    let in_clip = core_clip("in", 100, 80)
+    in_clip.source_in = Frame.new(30)
+    let kfs: Vec<Keyframe> = Vec.new()
+    kfs.push(Keyframe {
+        frame: Frame.new(0),
+        value: 0.0,
+        interpolation: Interpolation.Linear,
+    })
+    kfs.push(Keyframe {
+        frame: Frame.new(40),
+        value: 1.0,
+        interpolation: Interpolation.Linear,
+    })
+    let brightness_params: Map<str, ParamValue> = Map.new()
+    brightness_params.insert("start".clone(), ParamValue.Number(1.0))
+    in_clip.effects.push(Effect {
+        id: "fx-in",
+        service: "brightness",
+        params: brightness_params,
+        keyframe_param: .Some("level"),
+        keyframes: kfs,
+        disabled: false,
+        in_range: .None,
+    })
+    let audio_clips: Vec<Clip> = Vec.new()
+    audio_clips.push(out_clip)
+    audio_clips.push(in_clip)
+    let audio = core_track_with("a1", audio_clips)
+    audio.kind = TrackKind.Audio
+    let video_clips: Vec<Clip> = Vec.new()
+    video_clips.push(core_clip("pic-a", 0, 100))
+    video_clips.push(core_clip("pic-b", 100, 80))
+    let video = core_track_with("v1", video_clips)
+    let tracks: Vec<Track> = Vec.new()
+    tracks.push(video)
+    tracks.push(audio)
+    let engine = core_sequenced_engine(tracks)
+    let original = engine.project()
+    let original_tracks = original.sequence.tracks.clone()
+
+    // J-cut: the audio edit point moves 10 frames earlier. The incoming
+    // clip starts before its cut, gains source head and its keyframes
+    // shift with the new head; the outgoing clip loses 10 frames of tail.
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.JlCut {
+        track_id: "a1",
+        outgoing_clip_id: "out",
+        incoming_clip_id: "in",
+        frames: 10,
+    })
+    core_apply_ok(mut engine, Transaction.new("j-cut", "human", ops))
+    assert core_audio_bounds(engine, "out") == (0, 90, 20)
+    assert core_audio_bounds(engine, "in") == (90, 90, 20)
+    let current = engine.project()
+    let a1 = current.sequence.track("a1").get()?
+    let in_clip_now = a1.clips[1].clone()
+    assert in_clip_now.id == "in"
+    let in_kfs = in_clip_now.effects[0].keyframes.clone()
+    assert in_kfs.len() == 2
+    assert in_kfs[0].frame.raw == 10
+    assert in_kfs[1].frame.raw == 50
+    let current_v = current.sequence.track("v1").get()?.clips.clone()
+    let orig_v = original.sequence.track("v1").get()?.clips.clone()
+    assert current_v == orig_v
+    core_undo_ok(mut engine, "human")
+    assert engine.project().sequence.tracks == original_tracks
+    core_redo_ok(mut engine, "human")
+    assert core_audio_bounds(engine, "out") == (0, 90, 20)
+    core_undo_ok(mut engine, "human")
+    assert engine.project().sequence.tracks == original_tracks
+
+    // L-cut: the audio edit point moves 15 frames later. The outgoing clip
+    // runs longer into its source tail and the incoming clip starts later
+    // with 15 more source frames consumed.
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.JlCut {
+        track_id: "a1",
+        outgoing_clip_id: "out",
+        incoming_clip_id: "in",
+        frames: -15,
+    })
+    core_apply_ok(mut engine, Transaction.new("l-cut", "human", ops))
+    assert core_audio_bounds(engine, "out") == (0, 115, 20)
+    assert core_audio_bounds(engine, "in") == (115, 65, 45)
+    core_undo_ok(mut engine, "human")
+    assert engine.project().sequence.tracks == original_tracks
+    core_redo_ok(mut engine, "human")
+    assert core_audio_bounds(engine, "out") == (0, 115, 20)
+    core_undo_ok(mut engine, "human")
+    assert engine.project().sequence.tracks == original_tracks
+
+    // A video track is refused.
+    let before_video = engine.project()
+    let video_ops: Vec<Operation> = Vec.new()
+    video_ops.push(Operation.JlCut {
+        track_id: "v1",
+        outgoing_clip_id: "pic-a",
+        incoming_clip_id: "pic-b",
+        frames: 10,
+    })
+    assert engine.apply(Transaction.new("video jl", "human", video_ops)).is_err()
+    assert engine.project() == before_video
+    // Zero offset, same clip and unknown clips are refused atomically.
+    let bad_ops: Vec<Operation> = Vec.new()
+    bad_ops.push(Operation.JlCut {
+        track_id: "a1",
+        outgoing_clip_id: "out",
+        incoming_clip_id: "in",
+        frames: 0,
+    })
+    bad_ops.push(Operation.JlCut {
+        track_id: "a1",
+        outgoing_clip_id: "out",
+        incoming_clip_id: "out",
+        frames: 5,
+    })
+    bad_ops.push(Operation.JlCut {
+        track_id: "a1",
+        outgoing_clip_id: "out",
+        incoming_clip_id: "missing",
+        frames: 5,
+    })
+    for i in 0..bad_ops.len() {
+        let one: Vec<Operation> = Vec.new()
+        one.push(bad_ops[i].clone())
+        assert engine.apply(Transaction.new("bad jl", "human", one)).is_err()
+        assert engine.project() == before_video
+    }
+
+    // Clips with a gap between them are not at a cut point.
+    let engine = core_audio_engine(core_clip("out", 0, 100), core_clip("in", 120, 80), false)
+    let before = engine.project()
+    let gap_ops: Vec<Operation> = Vec.new()
+    gap_ops.push(Operation.JlCut {
+        track_id: "a1",
+        outgoing_clip_id: "out",
+        incoming_clip_id: "in",
+        frames: 10,
+    })
+    assert engine.apply(Transaction.new("gap", "human", gap_ops)).is_err()
+    assert engine.project() == before
+    // Locked audio track is refused.
+    let engine = core_audio_engine(core_clip("out", 0, 100), core_clip("in", 100, 80), true)
+    let before = engine.project()
+    let locked_ops: Vec<Operation> = Vec.new()
+    locked_ops.push(Operation.JlCut {
+        track_id: "a1",
+        outgoing_clip_id: "out",
+        incoming_clip_id: "in",
+        frames: 10,
+    })
+    assert engine.apply(Transaction.new("locked", "human", locked_ops)).is_err()
+    assert engine.project() == before
+    // J-cut needs source head on the incoming clip: source_in 5 < 10.
+    let early = core_clip("in", 100, 80)
+    early.source_in = Frame.new(5)
+    let engine = core_audio_engine(core_clip("out", 0, 100), early, false)
+    let before = engine.project()
+    let head_ops: Vec<Operation> = Vec.new()
+    head_ops.push(Operation.JlCut {
+        track_id: "a1",
+        outgoing_clip_id: "out",
+        incoming_clip_id: "in",
+        frames: 10,
+    })
+    assert engine.apply(Transaction.new("no head", "human", head_ops)).is_err()
+    assert engine.project() == before
+    // L-cut needs source tail past the outgoing clip: source is 2000
+    // frames long, so 1950 + 60 + 20 runs past its end.
+    let late = core_clip("out", 0, 60)
+    late.source_in = Frame.new(1950)
+    let engine = core_audio_engine(late, core_clip("in", 60, 80), false)
+    let before = engine.project()
+    let tail_ops: Vec<Operation> = Vec.new()
+    tail_ops.push(Operation.JlCut {
+        track_id: "a1",
+        outgoing_clip_id: "out",
+        incoming_clip_id: "in",
+        frames: -20,
+    })
+    assert engine.apply(Transaction.new("no tail", "human", tail_ops)).is_err()
+    assert engine.project() == before
+    // L-cut cannot extend a generated clip without source media.
+    let generated = core_clip("out", 0, 100)
+    generated.source_id = .None
+    generated.resource = .Some("mlt:producer0")
+    let engine = core_audio_engine(generated, core_clip("in", 100, 80), false)
+    let before = engine.project()
+    let source_ops: Vec<Operation> = Vec.new()
+    source_ops.push(Operation.JlCut {
+        track_id: "a1",
+        outgoing_clip_id: "out",
+        incoming_clip_id: "in",
+        frames: -5,
+    })
+    assert engine.apply(Transaction.new("no source", "human", source_ops)).is_err()
+    assert engine.project() == before
+    // L-cut cannot collapse the incoming clip below one frame.
+    let engine = core_audio_engine(core_clip("out", 0, 100), core_clip("in", 100, 10), false)
+    let before = engine.project()
+    let collapse_ops: Vec<Operation> = Vec.new()
+    collapse_ops.push(Operation.JlCut {
+        track_id: "a1",
+        outgoing_clip_id: "out",
+        incoming_clip_id: "in",
+        frames: -10,
+    })
+    assert engine.apply(Transaction.new("collapse", "human", collapse_ops)).is_err()
+    assert engine.project() == before
+  }
+}
