@@ -1,0 +1,436 @@
+namespace widevideo.core
+
+// Core-owned snap points for timeline editing.
+//
+// The GUI shell, CLI and control plane all ask the core for the same
+// candidate frames (clip edges, playhead, markers and zone), so snapping
+// decisions do not drift between surfaces.
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum SnapKind {
+    ZoneEnd
+    ZoneStart
+    Playhead
+    Marker
+    MarkerStart
+    MarkerEnd
+    ClipStart
+    ClipEnd
+}
+
+@derive(Eq)
+pub struct SnapPoint {
+    pub frame: Frame
+    pub kind: SnapKind
+    pub track_id: Option<str> = .None
+    pub clip_id: Option<str> = .None
+    pub marker_id: Option<str> = .None
+}
+
+/// Restricts and positions a snap query. `track_id` limits clip edge points to
+/// one track (markers, zone and playhead stay global); `exclude_clip_id`
+/// drops the edges of the clip being dragged. `near` and `tolerance` are used
+/// by `nearest_snap`.
+@derive(Eq)
+pub struct SnapQuery {
+    pub playhead: Option<Frame> = .None
+    pub track_id: Option<str> = .None
+    pub exclude_clip_id: Option<str> = .None
+    pub near: Option<Frame> = .None
+    pub tolerance: Option<Frame> = .None
+}
+
+pub fn SnapQuery.default() -> SnapQuery {
+    SnapQuery {
+        playhead: .None,
+        track_id: .None,
+        exclude_clip_id: .None,
+        near: .None,
+        tolerance: .None,
+    }
+}
+
+fn snap_cmp_option_str(a: Option<str>, b: Option<str>) -> std.Ordering {
+    match a {
+        .None => match b {
+            .None => std.Ordering.Equal,
+            .Some(_) => std.Ordering.Less,
+        },
+        .Some(x) => match b {
+            .Some(y) => std.Ord.cmp(x, y),
+            .None => std.Ordering.Greater,
+        },
+    }
+}
+
+/// All snap points for the project, sorted by frame and then kind.
+pub fn snap_points(project: Project, query: SnapQuery) -> Vec<SnapPoint> {
+    let points: Vec<SnapPoint> = Vec.new()
+    let wanted = query.track_id.clone()
+    let excluded = query.exclude_clip_id.clone()
+
+    for track in project.sequence.tracks {
+        let skip_track = match wanted.clone() {
+            .Some(w) => w != track.id,
+            .None => false,
+        }
+        if skip_track {
+            continue
+        }
+        for clip in track.clips {
+            let skip_clip = match excluded.clone() {
+                .Some(x) => x == clip.id,
+                .None => false,
+            }
+            if skip_clip {
+                continue
+            }
+            points.push(SnapPoint {
+                frame: clip.start,
+                kind: SnapKind.ClipStart,
+                track_id: .Some(track.id.clone()),
+                clip_id: .Some(clip.id.clone()),
+                marker_id: .None,
+            })
+            points.push(SnapPoint {
+                frame: clip.end(),
+                kind: SnapKind.ClipEnd,
+                track_id: .Some(track.id.clone()),
+                clip_id: .Some(clip.id.clone()),
+                marker_id: .None,
+            })
+        }
+    }
+
+    match query.playhead {
+        .Some(playhead) => {
+            if playhead.raw >= 0 {
+                points.push(SnapPoint {
+                    frame: playhead,
+                    kind: SnapKind.Playhead,
+                    track_id: .None,
+                    clip_id: .None,
+                    marker_id: .None,
+                })
+            }
+        },
+        .None => (),
+    }
+
+    for marker in project.markers {
+        match marker.duration {
+            .Some(duration) => {
+                points.push(SnapPoint {
+                    frame: marker.frame,
+                    kind: SnapKind.MarkerStart,
+                    track_id: .None,
+                    clip_id: .None,
+                    marker_id: .Some(marker.id.clone()),
+                })
+                points.push(SnapPoint {
+                    frame: Frame.new(marker.frame.raw + duration.raw),
+                    kind: SnapKind.MarkerEnd,
+                    track_id: .None,
+                    clip_id: .None,
+                    marker_id: .Some(marker.id.clone()),
+                })
+            },
+            .None => {
+                points.push(SnapPoint {
+                    frame: marker.frame,
+                    kind: SnapKind.Marker,
+                    track_id: .None,
+                    clip_id: .None,
+                    marker_id: .Some(marker.id.clone()),
+                })
+            },
+        }
+    }
+
+    match project.zone {
+        .Some(zone) => {
+            points.push(SnapPoint {
+                frame: zone.start,
+                kind: SnapKind.ZoneStart,
+                track_id: .None,
+                clip_id: .None,
+                marker_id: .None,
+            })
+            points.push(SnapPoint {
+                frame: zone.end(),
+                kind: SnapKind.ZoneEnd,
+                track_id: .None,
+                clip_id: .None,
+                marker_id: .None,
+            })
+        },
+        .None => (),
+    }
+
+    points.sort_by { a, b =>
+        let first = std.Ord.cmp(a.frame, b.frame)
+        let second = std.Ord.cmp(a.kind, b.kind)
+        let third = snap_cmp_option_str(a.track_id.clone(), b.track_id.clone())
+        let fourth = snap_cmp_option_str(a.clip_id.clone(), b.clip_id.clone())
+        let fifth = snap_cmp_option_str(a.marker_id.clone(), b.marker_id.clone())
+        first.then(second).then(third).then(fourth).then(fifth)
+    }
+    points
+}
+
+fn snap_distance(frame: Frame, near: Frame) -> Option<u64> {
+    let diff: Option<i64> = try {
+        .Some(frame.raw.checked_sub(near.raw)?)
+    } catch {
+        _ => .None,
+    }
+    match diff {
+        .Some(d) => .Some(std.i64.unsigned_abs(d)),
+        .None => .None,
+    }
+}
+
+fn snap_key_cmp(ad: u64, af: i64, ak: SnapKind, bd: u64, bf: i64, bk: SnapKind) -> std.Ordering {
+    let first = std.Ord.cmp(ad, bd)
+    let second = std.Ord.cmp(af, bf)
+    let third = std.Ord.cmp(ak, bk)
+    first.then(second).then(third)
+}
+
+/// Closest snap point to `query.near` within `query.tolerance` frames
+/// (unbounded when tolerance is omitted). Ties prefer the lower frame, then
+/// kind order.
+pub fn nearest_snap(project: Project, query: SnapQuery) -> Option<SnapPoint> {
+    let near: Frame = match query.near {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let tolerance_raw: i64 = match query.tolerance {
+        .Some(t) => if t.raw < 0 { 0 } else { t.raw },
+        .None => std.i64.MAX / 4,
+    }
+    let points = snap_points(project, query)
+    let best: Option<SnapPoint> = .None
+    let have = false
+    let best_dist: u64 = 0
+    let best_frame: i64 = 0
+    let best_kind: SnapKind = SnapKind.ZoneEnd
+    for i in 0..points.len() {
+        let point = points[i].clone()
+        match snap_distance(point.frame, near) {
+            .Some(dist) => {
+                if dist <= tolerance_raw.to_u64() {
+                    let better = !have || snap_key_cmp(dist, point.frame.raw, point.kind, best_dist, best_frame, best_kind) == std.Ordering.Less
+                    if better {
+                        best_dist = dist
+                        best_frame = point.frame.raw
+                        best_kind = point.kind
+                        best = .Some(point)
+                        have = true
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    best
+}
+
+fn snap_clip(id: str, start: i64, duration: i64) -> Clip {
+    Clip {
+        id: id.clone(),
+        source_id: .Some("src-1"),
+        resource: .None,
+        start: Frame.new(start),
+        duration: Frame.new(duration),
+        source_in: FRAME_ZERO,
+        speed: 1.0,
+        effects: Vec.new(),
+        label: .None,
+        color: .None,
+    }
+}
+
+fn snap_sample_project() -> Project {
+    let project = Project.empty("Snap", Profile.hd_1080p25())
+    project.bin.push(Source {
+        id: "src-1",
+        service: "avformat",
+        resource: "clip.mp4",
+        length: .Some(Frame.new(500)),
+        caption: .None,
+        hash: .None,
+        extra: Map.new(),
+        title: .None,
+    })
+    let v1_clips: Vec<Clip> = Vec.new()
+    v1_clips.push(snap_clip("a", 10, 20))
+    v1_clips.push(snap_clip("b", 50, 10))
+    project.sequence.tracks.push(Track {
+        id: "v1",
+        kind: TrackKind.Video,
+        name: "V1",
+        muted: false,
+        hidden: false,
+        locked: false,
+        height: 67,
+        clips: v1_clips,
+        effects: Vec.new(),
+    })
+    let v2_clips: Vec<Clip> = Vec.new()
+    v2_clips.push(snap_clip("c", 100, 10))
+    project.sequence.tracks.push(Track {
+        id: "v2",
+        kind: TrackKind.Video,
+        name: "V2",
+        muted: false,
+        hidden: false,
+        locked: false,
+        height: 67,
+        clips: v2_clips,
+        effects: Vec.new(),
+    })
+    project.markers.push(Marker {
+        id: "m1",
+        frame: Frame.new(30),
+        text: "point",
+        color: .None,
+        category: .None,
+        duration: .None,
+    })
+    project.markers.push(Marker {
+        id: "m2",
+        frame: Frame.new(70),
+        text: "range",
+        color: .None,
+        category: .None,
+        duration: .Some(Frame.new(5)),
+    })
+    project.zone = .Some(TimeRange.new(Frame.new(5), Frame.new(15)))
+    project
+}
+
+test "snap_points_cover_edges_playhead_markers_and_zone" {
+    let project = snap_sample_project()
+    let query = SnapQuery { playhead: .Some(Frame.new(45)), ..SnapQuery.default() }
+    let points = snap_points(project, query)
+    let summary: Vec<(i64, SnapKind)> = Vec.new()
+    for i in 0..points.len() {
+        summary.push((points[i].frame.raw, points[i].kind))
+    }
+    assert summary.len() == 12
+    assert summary[0].0 == 5 && summary[0].1 == SnapKind.ZoneStart
+    assert summary[1].0 == 10 && summary[1].1 == SnapKind.ClipStart
+    assert summary[2].0 == 20 && summary[2].1 == SnapKind.ZoneEnd
+    assert summary[3].0 == 30 && summary[3].1 == SnapKind.Marker
+    assert summary[4].0 == 30 && summary[4].1 == SnapKind.ClipEnd
+    assert summary[5].0 == 45 && summary[5].1 == SnapKind.Playhead
+    assert summary[6].0 == 50 && summary[6].1 == SnapKind.ClipStart
+    assert summary[7].0 == 60 && summary[7].1 == SnapKind.ClipEnd
+    assert summary[8].0 == 70 && summary[8].1 == SnapKind.MarkerStart
+    assert summary[9].0 == 75 && summary[9].1 == SnapKind.MarkerEnd
+    assert summary[10].0 == 100 && summary[10].1 == SnapKind.ClipStart
+    assert summary[11].0 == 110 && summary[11].1 == SnapKind.ClipEnd
+    let clip_points: Vec<u64> = Vec.new()
+    for i in 0..points.len() {
+        if points[i].kind == SnapKind.ClipStart || points[i].kind == SnapKind.ClipEnd {
+            clip_points.push(i)
+        }
+    }
+    assert clip_points.len() > 0
+    let first = points[clip_points[0]].clone()
+    match first.track_id {
+        .Some(t) => assert t == "v1",
+        .None => assert false,
+    }
+    match first.clip_id {
+        .Some(c) => assert c == "a",
+        .None => assert false,
+    }
+}
+
+test "track_filter_exclude_and_nearest_snap" {
+    let project = snap_sample_project()
+    let query = SnapQuery {
+        playhead: .None,
+        track_id: .Some("v2"),
+        exclude_clip_id: .None,
+        near: .Some(Frame.new(96)),
+        tolerance: .Some(Frame.new(5)),
+    }
+    let filtered = snap_points(project, query.clone())
+    let clip_frames: Vec<i64> = Vec.new()
+    let any_v1 = false
+    for i in 0..filtered.len() {
+        let p = filtered[i].clone()
+        match p.track_id {
+            .Some(t) => {
+                if t == "v2" {
+                    clip_frames.push(p.frame.raw)
+                }
+                if t == "v1" {
+                    any_v1 = true
+                }
+            },
+            .None => (),
+        }
+    }
+    assert clip_frames.len() == 2
+    assert clip_frames[0] == 100
+    assert clip_frames[1] == 110
+    assert !any_v1
+    let nearest = nearest_snap(project, query)
+    match nearest {
+        .Some(n) => {
+            assert n.frame.raw == 100
+            assert n.kind == SnapKind.ClipStart
+        },
+        .None => assert false,
+    }
+
+    let excluded = snap_points(project, SnapQuery { exclude_clip_id: .Some("c"), ..SnapQuery.default() })
+    let has_c = false
+    for i in 0..excluded.len() {
+        match excluded[i].clip_id.clone() {
+            .Some(c) => if c == "c" { has_c = true },
+            .None => (),
+        }
+    }
+    assert !has_c
+    let far_query = SnapQuery {
+        playhead: .None,
+        track_id: .Some("v2"),
+        exclude_clip_id: .None,
+        near: .Some(Frame.new(50)),
+        tolerance: .Some(Frame.new(1)),
+    }
+    assert nearest_snap(project, far_query).is_none()
+}
+
+test "nearest_snap_breaks_ties_at_lower_frame" {
+    let project = snap_sample_project()
+    let query = SnapQuery { near: .Some(Frame.new(25)), tolerance: .Some(Frame.new(10)), ..SnapQuery.default() }
+    let nearest = nearest_snap(project, query)
+    match nearest {
+        .Some(n) => {
+            assert n.frame.raw == 20
+            assert n.kind == SnapKind.ZoneEnd
+        },
+        .None => assert false,
+    }
+    // The playhead is a snap target too.
+    let playhead_query = SnapQuery {
+        playhead: .Some(Frame.new(99)),
+        near: .Some(Frame.new(98)),
+        tolerance: .Some(Frame.new(1)),
+        ..SnapQuery.default()
+    }
+    let nearest2 = nearest_snap(project, playhead_query)
+    match nearest2 {
+        .Some(n) => {
+            assert n.frame.raw == 99
+            assert n.kind == SnapKind.Playhead
+        },
+        .None => assert false,
+    }
+}

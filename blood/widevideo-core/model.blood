@@ -115,6 +115,7 @@ pub fn normalize_hex_color(color: str) -> Option<str> {
     .Some("#$lower")
 }
 
+@derive(Eq)
 pub struct Source {
     pub id: str
     pub service: str
@@ -146,6 +147,7 @@ pub enum TrackKind {
     Audio
 }
 
+@derive(Eq)
 pub struct Track {
     pub id: str
     pub kind: TrackKind
@@ -158,6 +160,7 @@ pub struct Track {
     pub effects: Vec<Effect> = Vec.new()
 }
 
+@derive(Eq)
 pub struct Clip {
     pub id: str
     pub start: Frame
@@ -180,6 +183,7 @@ pub fn Clip.end(c: Clip) -> Frame {
     Frame.new(c.start.raw + c.duration.raw)
 }
 
+@derive(Eq)
 pub enum ParamValue {
     Text(str)
     Number(f64)
@@ -235,13 +239,14 @@ pub enum Interpolation {
     BounceInOut
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Keyframe {
     pub frame: Frame
     pub value: f64
     pub interpolation: Interpolation = Interpolation.Linear
 }
 
+@derive(Eq)
 pub struct Effect {
     pub id: str
     /// Asset / MLT service id (`kdenlive_id` / `mlt_service` in Kdenlive XML).
@@ -259,6 +264,7 @@ pub struct Effect {
     pub in_range: Option<TimeRange> = .None
 }
 
+@derive(Eq)
 pub struct Transition {
     pub id: str
     pub service: str
@@ -437,6 +443,7 @@ pub fn resolve_marker_category(
     }
 }
 
+@derive(Eq)
 pub struct Marker {
     pub id: str
     pub frame: Frame
@@ -447,6 +454,7 @@ pub struct Marker {
     pub duration: Option<Frame> = .None
 }
 
+@derive(Eq)
 pub struct Guide {
     pub id: str
     pub frame: Frame
@@ -454,6 +462,7 @@ pub struct Guide {
     pub color: Option<str> = .None
 }
 
+@derive(Eq)
 pub struct Sequence {
     pub id: str
     pub tracks: Vec<Track> = Vec.new()
@@ -479,7 +488,7 @@ pub fn Sequence.track(seq: Sequence, id: str) -> Option<Track> {
 /// Audio mixer state for one track. `gain_db` is the fader in decibels
 /// (0 dB = unity) and `pan` runs from -1.0 (hard left) through 0.0 (centre)
 /// to +1.0 (hard right).
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct TrackMix {
     pub gain_db: f64 = 0.0
     pub pan: f64 = 0.0
@@ -489,6 +498,7 @@ pub fn TrackMix.is_default(mix: TrackMix) -> bool {
     mix.gain_db == 0.0 && mix.pan == 0.0
 }
 
+@derive(Eq)
 pub struct Project {
     pub id: str
     pub name: str
