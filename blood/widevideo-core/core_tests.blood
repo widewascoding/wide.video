@@ -1123,3 +1123,398 @@ test "track_state_lock_reorder_and_transitions_are_transactional" {
     assert !v1.muted && !v1.hidden && !v1.locked
   }
 }
+
+test "track_mix_updates_audio_tracks_and_undoes" {
+  provide { std.sys.Clock.Test } {
+    let audio_clips: Vec<Clip> = Vec.new()
+    audio_clips.push(core_clip("music", 0, 100))
+    let audio = core_track_with("a1", audio_clips)
+    audio.kind = TrackKind.Audio
+    let v1_clips: Vec<Clip> = Vec.new()
+    v1_clips.push(core_clip("a", 0, 100))
+    let tracks: Vec<Track> = Vec.new()
+    tracks.push(core_track_with("v1", v1_clips))
+    tracks.push(audio)
+    let engine = core_sequenced_engine(tracks)
+    assert engine.project().track_mix.is_empty()
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.SetTrackMix {
+        track_id: "a1",
+        gain_db: .Some(-6.0),
+        pan: .None,
+    })
+    core_apply_ok(mut engine, Transaction.new("fader", "human", ops))
+    let mix = engine.project().track_mix.get("a1".clone())?
+    assert mix.gain_db == -6.0
+    assert mix.pan == 0.0
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.SetTrackMix {
+        track_id: "a1",
+        gain_db: .None,
+        pan: .Some(0.5),
+    })
+    core_apply_ok(mut engine, Transaction.new("pan", "human", ops))
+    let mix = engine.project().track_mix.get("a1".clone())?
+    assert mix.gain_db == -6.0
+    assert mix.pan == 0.5
+    core_undo_ok(mut engine, "human")
+    let mix = engine.project().track_mix.get("a1".clone())?
+    assert mix.gain_db == -6.0
+    assert mix.pan == 0.0
+    core_undo_ok(mut engine, "human")
+    assert engine.project().track_mix.is_empty()
+    core_redo_ok(mut engine, "human")
+    let mix = engine.project().track_mix.get("a1".clone())?
+    assert mix.gain_db == -6.0
+
+    // Setting both fields back to defaults removes the entry; undo brings
+    // the previous non-default value back.
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.SetTrackMix {
+        track_id: "a1",
+        gain_db: .Some(0.0),
+        pan: .Some(0.0),
+    })
+    core_apply_ok(mut engine, Transaction.new("reset", "human", ops))
+    assert engine.project().track_mix.is_empty()
+    core_undo_ok(mut engine, "human")
+    let mix = engine.project().track_mix.get("a1".clone())?
+    assert mix.gain_db == -6.0
+
+    let before = engine.project()
+    let bad_ops: Vec<Operation> = Vec.new()
+    bad_ops.push(Operation.SetTrackMix {
+        track_id: "v1",
+        gain_db: .Some(-3.0),
+        pan: .None,
+    })
+    bad_ops.push(Operation.SetTrackMix {
+        track_id: "a1",
+        gain_db: .Some(30.0),
+        pan: .None,
+    })
+    bad_ops.push(Operation.SetTrackMix {
+        track_id: "a1",
+        gain_db: .None,
+        pan: .Some(1.5),
+    })
+    bad_ops.push(Operation.SetTrackMix {
+        track_id: "a1",
+        gain_db: .None,
+        pan: .None,
+    })
+    bad_ops.push(Operation.SetTrackMix {
+        track_id: "missing",
+        gain_db: .Some(-3.0),
+        pan: .None,
+    })
+    for i in 0..bad_ops.len() {
+        let one: Vec<Operation> = Vec.new()
+        one.push(bad_ops[i].clone())
+        assert engine.apply(Transaction.new("bad mix", "human", one)).is_err()
+        assert engine.project() == before
+    }
+    // Model validation rejects an out-of-range persisted mix.
+    let invalid = engine.project()
+    let mix = invalid.track_mix.get("a1".clone())?
+    let bad_mix = TrackMix { gain_db: mix.gain_db, pan: 2.0 }
+    invalid.track_mix.insert("a1".clone(), bad_mix)
+    assert Project.validate(invalid).is_err()
+  }
+}
+
+test "clip_speed_rescales_duration_and_source_in_and_undoes" {
+  provide { std.sys.Clock.Test } {
+    let first = core_clip("a", 0, 100)
+    first.source_in = Frame.new(20)
+    let generated = core_clip("gen", 300, 40)
+    generated.source_id = .None
+    generated.resource = .Some("mlt:producer0")
+    let clips: Vec<Clip> = Vec.new()
+    clips.push(first)
+    clips.push(core_clip("b", 150, 50))
+    clips.push(generated)
+    let tracks: Vec<Track> = Vec.new()
+    tracks.push(core_track_with("v1", clips))
+    let engine = core_sequenced_engine(tracks)
+
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.SetClipSpeed {
+        track_id: "v1",
+        clip_id: "a",
+        speed: 2.0,
+    })
+    core_apply_ok(mut engine, Transaction.new("2x", "human", ops))
+    let current = engine.project()
+    let clips = current.sequence.track("v1").get()?.clips.clone()
+    let a = clips[0].clone()
+    assert a.speed == 2.0
+    assert a.duration == Frame.new(50)
+    assert a.source_in == Frame.new(10)
+    assert a.start == Frame.new(0)
+
+    // Undo restores speed, duration and source_in exactly.
+    core_undo_ok(mut engine, "human")
+    let current = engine.project()
+    let clips = current.sequence.track("v1").get()?.clips.clone()
+    let a = clips[0].clone()
+    assert a.speed == 1.0
+    assert a.duration == Frame.new(100)
+    assert a.source_in == Frame.new(20)
+    core_redo_ok(mut engine, "human")
+    let current = engine.project()
+    let clips = current.sequence.track("v1").get()?.clips.clone()
+    assert clips[0].duration == Frame.new(50)
+
+    // Slowing from 2x to 0.5x quadruples the clip to 200 frames, which
+    // would overlap clip b at 150: rejected and state left untouched.
+    let before = engine.project()
+    let slow_ops: Vec<Operation> = Vec.new()
+    slow_ops.push(Operation.SetClipSpeed {
+        track_id: "v1",
+        clip_id: "a",
+        speed: 0.5,
+    })
+    assert engine.apply(Transaction.new("slow", "human", slow_ops)).is_err()
+    assert engine.project() == before
+
+    // Move b out of the way and slow down: duration 200, source_in 40.
+    let move_ops: Vec<Operation> = Vec.new()
+    move_ops.push(Operation.MoveClip {
+        from_track: "v1",
+        clip_id: "b",
+        to_track: "v1",
+        start: Frame.new(400),
+    })
+    core_apply_ok(mut engine, Transaction.new("move b", "human", move_ops))
+    let slow_ops2: Vec<Operation> = Vec.new()
+    slow_ops2.push(Operation.SetClipSpeed {
+        track_id: "v1",
+        clip_id: "a",
+        speed: 0.5,
+    })
+    core_apply_ok(mut engine, Transaction.new("slow", "human", slow_ops2))
+    let current = engine.project()
+    let clips = current.sequence.track("v1").get()?.clips.clone()
+    let a = clips[0].clone()
+    assert a.speed == 0.5
+    assert a.duration == Frame.new(200)
+    assert a.source_in == Frame.new(40)
+
+    // Invalid changes are rejected atomically.
+    let before = engine.project()
+    let nan = std.f64.from_bits(0x7ff8000000000000)
+    let bad_ops: Vec<Operation> = Vec.new()
+    bad_ops.push(Operation.SetClipSpeed { track_id: "v1", clip_id: "a", speed: 0.0 })
+    bad_ops.push(Operation.SetClipSpeed { track_id: "v1", clip_id: "a", speed: 20.5 })
+    bad_ops.push(Operation.SetClipSpeed { track_id: "v1", clip_id: "a", speed: nan })
+    bad_ops.push(Operation.SetClipSpeed { track_id: "v1", clip_id: "a", speed: 0.5 })
+    bad_ops.push(Operation.SetClipSpeed { track_id: "v1", clip_id: "gen", speed: 2.0 })
+    bad_ops.push(Operation.SetClipSpeed { track_id: "v1", clip_id: "missing", speed: 2.0 })
+    for i in 0..bad_ops.len() {
+        let one: Vec<Operation> = Vec.new()
+        one.push(bad_ops[i].clone())
+        assert engine.apply(Transaction.new("bad speed", "human", one)).is_err()
+        assert engine.project() == before
+    }
+    // A clip whose speed would collapse below one frame is refused: 0.01x
+    // on a 1-frame clip gives a tiny duration, and 20x on 1 frame rounds to 0.
+    let tiny = core_clip("tiny", 0, 1)
+    tiny.speed = 1.0
+    let tiny_clips: Vec<Clip> = Vec.new()
+    tiny_clips.push(tiny)
+    let tiny_tracks: Vec<Track> = Vec.new()
+    tiny_tracks.push(core_track_with("v1", tiny_clips))
+    let engine = core_sequenced_engine(tiny_tracks)
+    let before = engine.project()
+    let fast_ops: Vec<Operation> = Vec.new()
+    fast_ops.push(Operation.SetClipSpeed {
+        track_id: "v1",
+        clip_id: "tiny",
+        speed: 20.0,
+    })
+    assert engine.apply(Transaction.new("too fast", "human", fast_ops)).is_err()
+    assert engine.project() == before
+    // Model validation rejects out-of-range persisted speeds.
+    let invalid = engine.project()
+    invalid.sequence.tracks[0].clips[0].speed = 25.0
+    assert Project.validate(invalid).is_err()
+  }
+}
+
+test "clip_speed_ramp_splits_into_gapless_segments_and_undoes" {
+  provide { std.sys.Clock.Test } {
+    let first = core_clip("a", 0, 100)
+    first.source_in = Frame.new(20)
+    // An effect limited to the clip's first 40 output frames (40 source
+    // frames) must stay on the first ramp segment, stretched to the 80
+    // output frames that half takes at 0.5x, and be dropped from the
+    // second (which starts past its source range).
+    first.effects.push(Effect {
+        id: "fx-range",
+        service: "brightness",
+        params: Map.new(),
+        keyframe_param: .None,
+        keyframes: Vec.new(),
+        disabled: false,
+        in_range: .Some(TimeRange.new(Frame.new(0), Frame.new(40))),
+    })
+    let clips: Vec<Clip> = Vec.new()
+    clips.push(first)
+    clips.push(core_clip("b", 300, 50))
+    let tracks: Vec<Track> = Vec.new()
+    tracks.push(core_track_with("v1", clips))
+    let engine = core_sequenced_engine(tracks)
+    let ramp: Vec<SpeedRampPoint> = Vec.new()
+    ramp.push(SpeedRampPoint { at: 0.0, speed: 0.5 })
+    ramp.push(SpeedRampPoint { at: 0.5, speed: 2.0 })
+    let ops: Vec<Operation> = Vec.new()
+    ops.push(Operation.SetClipSpeedRamp {
+        track_id: "v1",
+        clip_id: "a",
+        points: ramp.clone(),
+    })
+    core_apply_ok(mut engine, Transaction.new("ramp", "human", ops))
+    let current = engine.project()
+    let clips = current.sequence.track("v1").get()?.clips.clone()
+    assert clips.len() == 3
+    // First half of the 100 source frames at 0.5x: 100 output frames,
+    // source_in = 20 / 0.5 = 40, keeping the clip id.
+    assert clips[0].id == "a"
+    assert clips[0].speed == 0.5
+    assert clips[0].duration == Frame.new(100)
+    assert clips[0].source_in == Frame.new(40)
+    assert clips[0].start == Frame.new(0)
+    // Second half at 2x: 25 output frames, source_in = (20 + 50) / 2 = 35.
+    assert clips[1].id == "a-ramp2"
+    assert clips[1].speed == 2.0
+    assert clips[1].duration == Frame.new(25)
+    assert clips[1].source_in == Frame.new(35)
+    assert clips[1].start == Frame.new(100)
+    assert clips[1].end() == Frame.new(125)
+    // The range-limited effect stays on segment 1 only (segment 2 starts
+    // at output frame 100, beyond the effect's source range).
+    assert clips[0].effects.len() == 1
+    assert clips[0].effects[0].id == "fx-range"
+    assert clips[0].effects[0].in_range == .Some(TimeRange.new(Frame.new(0), Frame.new(80)))
+    assert clips[1].effects.is_empty()
+
+    // Undo restores the single clip exactly; redo recreates the ramp.
+    core_undo_ok(mut engine, "human")
+    let current = engine.project()
+    let clips = current.sequence.track("v1").get()?.clips.clone()
+    assert clips.len() == 2
+    assert clips[0].id == "a"
+    assert clips[0].speed == 1.0
+    assert clips[0].duration == Frame.new(100)
+    assert clips[0].source_in == Frame.new(20)
+    core_redo_ok(mut engine, "human")
+    let current = engine.project()
+    let clips = current.sequence.track("v1").get()?.clips.clone()
+    assert clips.len() == 3
+    assert clips[1].id == "a-ramp2"
+
+    // A three-step ramp on a fresh clip yields three segments with
+    // strictly increasing ids and gapless starts.
+    let three = core_clip("a", 0, 100)
+    three.source_in = Frame.new(20)
+    let three_clips: Vec<Clip> = Vec.new()
+    three_clips.push(three)
+    three_clips.push(core_clip("b", 300, 50))
+    let three_tracks: Vec<Track> = Vec.new()
+    three_tracks.push(core_track_with("v1", three_clips))
+    let engine = core_sequenced_engine(three_tracks)
+    let ramp3: Vec<SpeedRampPoint> = Vec.new()
+    ramp3.push(SpeedRampPoint { at: 0.0, speed: 0.5 })
+    ramp3.push(SpeedRampPoint { at: 0.25, speed: 1.0 })
+    ramp3.push(SpeedRampPoint { at: 0.5, speed: 2.0 })
+    let ops3: Vec<Operation> = Vec.new()
+    ops3.push(Operation.SetClipSpeedRamp {
+        track_id: "v1",
+        clip_id: "a",
+        points: ramp3,
+    })
+    core_apply_ok(mut engine, Transaction.new("ramp 3", "human", ops3))
+    let current = engine.project()
+    let clips = current.sequence.track("v1").get()?.clips.clone()
+    assert clips.len() == 4
+    assert clips[0].id == "a"
+    assert clips[0].duration == Frame.new(50)
+    assert clips[1].id == "a-ramp2"
+    assert clips[1].duration == Frame.new(25)
+    assert clips[1].start == Frame.new(50)
+    assert clips[2].id == "a-ramp3"
+    assert clips[2].duration == Frame.new(25)
+    assert clips[2].start == Frame.new(75)
+    assert clips[2].end() == Frame.new(100)
+
+    // Invalid ramps are rejected atomically.
+    let before = engine.project()
+    let bad_ramps: Vec<Vec<SpeedRampPoint>> = Vec.new()
+    let r1: Vec<SpeedRampPoint> = Vec.new()
+    r1.push(SpeedRampPoint { at: 0.0, speed: 1.0 })
+    bad_ramps.push(r1)
+    let r2: Vec<SpeedRampPoint> = Vec.new()
+    r2.push(SpeedRampPoint { at: 0.25, speed: 1.0 })
+    r2.push(SpeedRampPoint { at: 0.5, speed: 2.0 })
+    bad_ramps.push(r2)
+    let r3: Vec<SpeedRampPoint> = Vec.new()
+    r3.push(SpeedRampPoint { at: 0.0, speed: 1.0 })
+    r3.push(SpeedRampPoint { at: 0.0, speed: 2.0 })
+    bad_ramps.push(r3)
+    let r4: Vec<SpeedRampPoint> = Vec.new()
+    r4.push(SpeedRampPoint { at: 0.0, speed: 0.0 })
+    r4.push(SpeedRampPoint { at: 0.5, speed: 2.0 })
+    bad_ramps.push(r4)
+    let r5: Vec<SpeedRampPoint> = Vec.new()
+    r5.push(SpeedRampPoint { at: 0.0, speed: 1.0 })
+    r5.push(SpeedRampPoint { at: 1.0, speed: 2.0 })
+    bad_ramps.push(r5)
+    for i in 0..bad_ramps.len() {
+        let bad_ops: Vec<Operation> = Vec.new()
+        bad_ops.push(Operation.SetClipSpeedRamp {
+            track_id: "v1",
+            clip_id: "a",
+            points: bad_ramps[i].clone(),
+        })
+        assert engine.apply(Transaction.new("bad ramp", "human", bad_ops)).is_err()
+        assert engine.project() == before
+    }
+
+    // A ramp that would lengthen into the next clip is rejected.
+    let overlap_clips: Vec<Clip> = Vec.new()
+    overlap_clips.push(core_clip("a", 0, 100))
+    overlap_clips.push(core_clip("c", 120, 20))
+    let overlap_tracks: Vec<Track> = Vec.new()
+    overlap_tracks.push(core_track_with("v1", overlap_clips))
+    let engine = core_sequenced_engine(overlap_tracks)
+    let before = engine.project()
+    let overlap_ops: Vec<Operation> = Vec.new()
+    overlap_ops.push(Operation.SetClipSpeedRamp {
+        track_id: "v1",
+        clip_id: "a",
+        points: ramp.clone(),
+    })
+    let err = core_expect_err(engine.apply(Transaction.new("overlap", "human", overlap_ops)))
+    assert EngineError.message(err).contains("would overlap".clone())
+    assert engine.project() == before
+
+    // Generated clips cannot be speed-ramped.
+    let generated = core_clip("gen", 0, 40)
+    generated.source_id = .None
+    generated.resource = .Some("mlt:producer0")
+    let gen_clips: Vec<Clip> = Vec.new()
+    gen_clips.push(generated)
+    let gen_tracks: Vec<Track> = Vec.new()
+    gen_tracks.push(core_track_with("v1", gen_clips))
+    let engine = core_sequenced_engine(gen_tracks)
+    let gen_ops: Vec<Operation> = Vec.new()
+    gen_ops.push(Operation.SetClipSpeedRamp {
+        track_id: "v1",
+        clip_id: "gen",
+        points: ramp,
+    })
+    let err = core_expect_err(engine.apply(Transaction.new("generated", "human", gen_ops)))
+    assert EngineError.message(err).contains("not backed by a bin source".clone())
+  }
+}
