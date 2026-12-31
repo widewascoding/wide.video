@@ -1,0 +1,465 @@
+namespace widevideo.host.control
+
+// Caller identity, capability scopes and scoped tokens. Mirrors
+// crates/widevideo-host/src/control.rs.
+
+pub const TOKENS_FORMAT: str = "widevideo-tokens/1"
+const TOKENS_FILE: str = "tokens.json"
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum Scope {
+    Observe
+    Edit
+    Render
+    Export
+    Admin
+}
+
+pub fn Scope.as_str(scope: Scope) -> str {
+    match scope {
+        .Observe => "observe",
+        .Edit => "edit",
+        .Render => "render",
+        .Export => "export",
+        .Admin => "admin",
+    }
+}
+
+pub fn Scope.rank(scope: Scope) -> u64 {
+    match scope {
+        .Observe => 0,
+        .Edit => 1,
+        .Render => 2,
+        .Export => 3,
+        .Admin => 4,
+    }
+}
+
+pub fn Scope.parse(text: str) -> Option<Scope> {
+    let lower = std.text.ascii_lower_str(std.text.trim(text.clone())).clone()
+    match lower {
+        "observe" => Option.Some(Scope.Observe),
+        "edit" => Option.Some(Scope.Edit),
+        "render" => Option.Some(Scope.Render),
+        "export" => Option.Some(Scope.Export),
+        "admin" => Option.Some(Scope.Admin),
+        _ => Option.None,
+    }
+}
+
+pub fn Scope.all() -> Vec<Scope> {
+    let out: Vec<Scope> = Vec.new()
+    out.push(Scope.Observe)
+    out.push(Scope.Edit)
+    out.push(Scope.Render)
+    out.push(Scope.Export)
+    out.push(Scope.Admin)
+    out
+}
+
+@derive(Eq)
+pub struct Caller {
+    actor: str
+    scopes: Vec<Scope>
+}
+
+pub fn Caller.owner() -> Caller {
+    Caller { actor: "owner".clone(), scopes: Scope.all() }
+}
+
+pub fn Caller.has(caller: Caller, scope: Scope) -> bool {
+    for i in 0..caller.scopes.len() {
+        if caller.scopes[i] == scope {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Caller.require(caller: Caller, scope: Scope) -> Result<(), str> {
+    if caller.has(scope) {
+        .Ok(())
+    } else {
+        .Err("caller '${caller.actor}' lacks the '${Scope.as_str(scope)}' scope")
+    }
+}
+
+struct TokenRecord {
+    id: str
+    actor: str
+    scopes: Vec<Scope>
+    token: str
+    created_at: u64
+}
+
+struct TokensFile {
+    format: str
+    next_id: u64
+    tokens: Vec<TokenRecord>
+}
+
+@derive(Eq)
+pub struct TokenInfo {
+    id: str
+    actor: str
+    scopes: Vec<Scope>
+    created_at: u64
+}
+
+fn default_tokens_file() -> TokensFile {
+    TokensFile {
+        format: TOKENS_FORMAT,
+        next_id: 1,
+        tokens: Vec.new(),
+    }
+}
+
+fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    widevideo.host.codec.json_get(v, key)
+}
+
+fn json_items(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    widevideo.host.codec.json_items(v)
+}
+
+fn scopes_to_json(scopes: Vec<Scope>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    for i in 0..scopes.len() {
+        items.push(std.json.Value.Str { value: Scope.as_str(scopes[i]) })
+    }
+    widevideo.host.codec.json_list(items)
+}
+
+fn scopes_from_json(v: std.json.Value) -> Option<Vec<Scope>> {
+    let items = json_items(v)?
+    let out: Vec<Scope> = Vec.new()
+    for i in 0..items.len() {
+        let name = items[i].as_str()?
+        let scope = Scope.parse(name.clone())?
+        out.push(scope)
+    }
+    Option.Some(out)
+}
+
+fn token_info_to_json(info: TokenInfo) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("id".clone(), std.json.Value.Str { value: info.id.clone() }))
+    entries.push(("actor".clone(), std.json.Value.Str { value: info.actor.clone() }))
+    entries.push(("scopes".clone(), scopes_to_json(info.scopes.clone())))
+    entries.push(("created_at".clone(), std.json.Value.from_u64(info.created_at)))
+    widevideo.host.codec.json_obj(entries)
+}
+
+fn token_record_to_json(record: TokenRecord) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("id".clone(), std.json.Value.Str { value: record.id.clone() }))
+    entries.push(("actor".clone(), std.json.Value.Str { value: record.actor.clone() }))
+    entries.push(("scopes".clone(), scopes_to_json(record.scopes.clone())))
+    entries.push(("token".clone(), std.json.Value.Str { value: record.token.clone() }))
+    entries.push(("created_at".clone(), std.json.Value.from_u64(record.created_at)))
+    widevideo.host.codec.json_obj(entries)
+}
+
+fn tokens_file_to_json(file: TokensFile) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("format".clone(), std.json.Value.Str { value: file.format.clone() }))
+    entries.push(("next_id".clone(), std.json.Value.from_u64(file.next_id)))
+    let items: Vec<std.json.Value> = Vec.new()
+    for i in 0..file.tokens.len() {
+        items.push(token_record_to_json(file.tokens[i].clone()))
+    }
+    entries.push(("tokens".clone(), widevideo.host.codec.json_list(items)))
+    widevideo.host.codec.json_obj(entries)
+}
+
+fn parse_token_record(v: std.json.Value) -> Option<TokenRecord> {
+    let id = json_get(v.clone(), "id")?.as_str()?
+    let actor = json_get(v.clone(), "actor")?.as_str()?
+    let scopes = scopes_from_json(json_get(v.clone(), "scopes")?)?
+    let token = json_get(v.clone(), "token")?.as_str()?
+    let created_at = json_get(v.clone(), "created_at")?.as_u64()?
+    Option.Some(TokenRecord {
+        id: id.clone(),
+        actor: actor.clone(),
+        scopes: scopes.clone(),
+        token: token.clone(),
+        created_at: created_at,
+    })
+}
+
+fn parse_tokens_file(v: std.json.Value) -> Option<TokensFile> {
+    let format = json_get(v.clone(), "format")?.as_str()?
+    let next_id = json_get(v.clone(), "next_id")?.as_u64()?
+    let items = json_items(json_get(v.clone(), "tokens")?)?
+    let tokens: Vec<TokenRecord> = Vec.new()
+    for i in 0..items.len() {
+        tokens.push(parse_token_record(items[i].clone())?)
+    }
+    Option.Some(TokensFile {
+        format: format.clone(),
+        next_id: next_id,
+        tokens: tokens.clone(),
+    })
+}
+
+fn read_tokens_file(dir: str) -> Result<TokensFile, widevideo.host.HostError> needs { std.sys.Fs } {
+    let path = std.path.join(dir.clone(), TOKENS_FILE)
+    let exists_res: Result<bool, widevideo.host.HostError> = try {
+        .Ok(std.sys.Fs.exists(path.clone())?)
+    } catch {
+        err => .Err(widevideo.host.HostError.Io { context: "failed to read ${path}", source: "${err}" }),
+    }
+    let exists = match exists_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if !exists {
+        return .Ok(default_tokens_file())
+    }
+    let text_res: Result<str, widevideo.host.HostError> = try {
+        .Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(widevideo.host.HostError.Io { context: "failed to read ${path}", source: "I/O error" }),
+        std.Malformed { .. } => .Err(widevideo.host.HostError.Io { context: "failed to read ${path}", source: "stream did not contain valid UTF-8" }),
+    }
+    let text = match text_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => .None,
+    }
+    match parsed {
+        .Some(v) => match parse_tokens_file(v) {
+            .Some(file) => .Ok(file),
+            .None => .Err(widevideo.host.HostError.Session("invalid ${path}: malformed tokens file".clone())),
+        },
+        .None => .Err(widevideo.host.HostError.Session("invalid ${path}: malformed JSON".clone())),
+    }
+}
+
+fn write_json(path: str, value: std.json.Value) -> Result<(), widevideo.host.HostError> needs { std.sys.Fs, std.sys.Process } {
+    let text = std.json.encode_pretty(value)
+    widevideo.host.fsutil.atomic_write(path, std.bytes.of_str(text))
+}
+
+/// Create the control-plane files for a new session (idempotent).
+pub fn init_control(dir: str) -> Result<(), widevideo.host.HostError> needs { std.sys.Fs, std.sys.Process } {
+    let tokens = std.path.join(dir.clone(), TOKENS_FILE)
+    let exists_res: Result<bool, widevideo.host.HostError> = try {
+        .Ok(std.sys.Fs.exists(tokens.clone())?)
+    } catch {
+        err => .Err(widevideo.host.HostError.Io { context: "failed to create ${tokens}", source: "${err}" }),
+    }
+    let exists = match exists_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if !exists {
+        write_json(tokens.clone(), tokens_file_to_json(default_tokens_file()))?
+    }
+    widevideo.host.events.ensure_events(dir.clone())
+}
+
+fn push_zero_pad(mut out: str, value: u64, width: u64) {
+    let digits = "${value}"
+    let pad = if digits.len() < width { width - digits.len() } else { 0 }
+    for _ in 0..pad {
+        out.push("0")
+    }
+    out.push(digits)
+}
+
+fn generate_token() -> str needs { std.sys.Clock, std.sys.Process } {
+    let ns = std.time.wall_ns()
+    let now: u64 = if ns <= 0 { 0 } else { ns.to_u64() }
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    let seed = now ^ (pid << 32)
+    let bytes = std.rand.stream_bytes(seed, 32)
+    std.text.to_hex(bytes)
+}
+
+/// Create a scoped token. Returns the public metadata and the secret token.
+pub fn create_token(
+    dir: str,
+    actor: str,
+    scopes: [Scope],
+) -> Result<(TokenInfo, str), widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let actor_trimmed = std.text.trim(actor.clone())
+    if actor_trimmed.len() == 0 {
+        return .Err(widevideo.host.HostError.Session("token actor must not be empty".clone()))
+    }
+    if scopes.len() == 0 {
+        return .Err(widevideo.host.HostError.Session("a token needs at least one scope".clone()))
+    }
+    let unique: Vec<Scope> = Vec.new()
+    for i in 0..scopes.len() {
+        let scope = scopes[i]
+        let present = false
+        for j in 0..unique.len() {
+            if unique[j] == scope {
+                present = true
+            }
+        }
+        if !present {
+            unique.push(scope)
+        }
+    }
+    // Insertion sort by Scope.rank (enum declaration order).
+    let k: u64 = 1
+    while k < unique.len() {
+        let current = unique[k]
+        let j = k
+        while j > 0 && Scope.rank(unique[j - 1]) > Scope.rank(current) {
+            unique[j] = unique[j - 1]
+            j -= 1
+        }
+        unique[j] = current
+        k += 1
+    }
+    let mut_file = read_tokens_file(dir.clone())?
+    let id_prefix = "tok-"
+    push_zero_pad(mut id_prefix, mut_file.next_id, 4)
+    let id = id_prefix.clone()
+    mut_file.next_id += 1
+    let token = generate_token()
+    let record = TokenRecord {
+        id: id.clone(),
+        actor: actor_trimmed.clone(),
+        scopes: unique.clone(),
+        token: token.clone(),
+        created_at: widevideo.host.journal.now_unix(),
+    }
+    let info = TokenInfo {
+        id: record.id.clone(),
+        actor: record.actor.clone(),
+        scopes: record.scopes.clone(),
+        created_at: record.created_at,
+    }
+    mut_file.tokens.push(record.clone())
+    write_json(std.path.join(dir.clone(), TOKENS_FILE), tokens_file_to_json(mut_file.clone()))?
+
+    let data_entries: Vec<(str, std.json.Value)> = Vec.new()
+    data_entries.push(("token_id".clone(), std.json.Value.Str { value: id.clone() }))
+    data_entries.push(("token_actor".clone(), std.json.Value.Str { value: info.actor.clone() }))
+    data_entries.push(("scopes".clone(), scopes_to_json(info.scopes.clone())))
+    let fields = widevideo.host.events.EventFields {
+        revision: .None,
+        actor: .Some("owner".clone()),
+        label: .None,
+        transaction_id: .None,
+        data: widevideo.host.codec.json_obj(data_entries),
+    }
+    widevideo.host.events.append_event(dir.clone(), "token.created".clone(), fields)?
+    .Ok((info, token))
+}
+
+pub fn list_tokens(dir: str) -> Result<Vec<TokenInfo>, widevideo.host.HostError> needs { std.sys.Fs } {
+    let file = read_tokens_file(dir.clone())?
+    let out: Vec<TokenInfo> = Vec.new()
+    for i in 0..file.tokens.len() {
+        let record = file.tokens[i].clone()
+        out.push(TokenInfo {
+            id: record.id.clone(),
+            actor: record.actor.clone(),
+            scopes: record.scopes.clone(),
+            created_at: record.created_at,
+        })
+    }
+    .Ok(out)
+}
+
+pub fn revoke_token(dir: str, id: str) -> Result<TokenInfo, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let mut_file = read_tokens_file(dir.clone())?
+    let index: Option<u64> = .None
+    for i in 0..mut_file.tokens.len() {
+        if mut_file.tokens[i].id == id {
+            index = .Some(i)
+            break
+        }
+    }
+    let idx = match index {
+        .Some(i) => i,
+        .None => return .Err(widevideo.host.HostError.Session("token '${id}' not found".clone())),
+    }
+    let removed_res: Result<TokenRecord, widevideo.host.HostError> = try {
+        .Ok(mut_file.tokens.remove(idx)?)
+    } catch {
+        _ => .Err(widevideo.host.HostError.Session("token '${id}' not found".clone())),
+    }
+    let removed = match removed_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    write_json(std.path.join(dir.clone(), TOKENS_FILE), tokens_file_to_json(mut_file.clone()))?
+    let info = TokenInfo {
+        id: removed.id.clone(),
+        actor: removed.actor.clone(),
+        scopes: removed.scopes.clone(),
+        created_at: removed.created_at,
+    }
+    let data_entries: Vec<(str, std.json.Value)> = Vec.new()
+    data_entries.push(("token_id".clone(), std.json.Value.Str { value: id.clone() }))
+    data_entries.push(("token_actor".clone(), std.json.Value.Str { value: removed.actor.clone() }))
+    let fields = widevideo.host.events.EventFields {
+        revision: .None,
+        actor: .Some("owner".clone()),
+        label: .None,
+        transaction_id: .None,
+        data: widevideo.host.codec.json_obj(data_entries),
+    }
+    widevideo.host.events.append_event(dir.clone(), "token.revoked".clone(), fields)?
+    .Ok(info)
+}
+
+/// Resolve a presented token to a caller.
+pub fn caller_for_token(dir: str, token: str) -> Result<Option<Caller>, widevideo.host.HostError> needs { std.sys.Fs } {
+    let file = read_tokens_file(dir.clone())?
+    for i in 0..file.tokens.len() {
+        let record = file.tokens[i].clone()
+        if record.token == token {
+            return .Ok(Option.Some(Caller {
+                actor: record.actor.clone(),
+                scopes: record.scopes.clone(),
+            }))
+        }
+    }
+    .Ok(Option.None)
+}
+
+/// Resolve a user-supplied output path against the session directory.
+pub fn resolve_output_path(session_dir: str, out: str) -> str {
+    if std.path.is_abs(out.clone()) {
+        out.clone()
+    } else {
+        std.path.join(session_dir.clone(), out.clone())
+    }
+}
+
+fn canonicalize_lenient(path: str) -> str needs { std.sys.Fs } {
+    let normalized = std.path.normalize(path.clone())
+    let resolved: Result<str, std.sys.IoError> = try {
+        .Ok(std.path.resolve(normalized.clone())?)
+    } catch {
+        err => .Err(err),
+    }
+    match resolved {
+        .Ok(v) => std.path.normalize(v.clone()),
+        .Err(_) => normalized,
+    }
+}
+
+/// Lexical containment check after resolving as far as possible.
+pub fn path_is_within(base: str, candidate: str) -> bool needs { std.sys.Fs } {
+    let base_resolved = canonicalize_lenient(base.clone())
+    let candidate_resolved = canonicalize_lenient(candidate.clone())
+    let base_text = std.text.ascii_lower_str(std.text.replace(base_resolved, "/", "\\")).clone()
+    let candidate_text = std.text.ascii_lower_str(std.text.replace(candidate_resolved, "/", "\\")).clone()
+    if candidate_text == base_text {
+        return true
+    }
+    let prefix = "${base_text}\\"
+    std.text.starts_with(candidate_text, prefix)
+}

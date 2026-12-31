@@ -1,0 +1,69 @@
+namespace widevideo.host.fsutil
+
+// Shared filesystem helpers. Mirrors crates/widevideo-host/src/session.rs atomic_write.
+
+fn io_from(context: str, err: std.sys.IoError) -> widevideo.host.HostError {
+    widevideo.host.HostError.Io { context: context.clone(), source: "${err}" }
+}
+
+/// Write bytes via a temporary sibling file, sync it, and rename over path.
+pub fn atomic_write(path: str, bytes: [u8]) -> Result<(), widevideo.host.HostError> needs { std.sys.Fs, std.sys.Process } {
+    match try {
+        std.path.parent(path.clone())?
+    } catch {
+        std.NotFound { .. } => "".clone(),
+    } {
+        parent => {
+            if parent.len() > 0 {
+                try {
+                    std.sys.Fs.make_dir_all(parent.clone())?
+                } catch {
+                    err => return .Err(io_from("failed to create ${parent}", err)),
+                }
+            }
+        },
+    }
+    let tmp_path = "${path}.tmp-${std.sys.Process.pid()}"
+    try {
+        std.sys.Fs.write(tmp_path.clone(), bytes.to_vec())?
+    } catch {
+        err => return .Err(io_from("failed to create ${tmp_path}", err)),
+    }
+    let fd = try {
+        std.sys.Fs.open(tmp_path.clone(), std.sys.OpenHow.ReadWrite)?
+    } catch {
+        err => {
+            let _ = try { std.sys.Fs.remove(tmp_path.clone())? } catch { _ => () }
+            return .Err(io_from("failed to create ${tmp_path}", err))
+        },
+    }
+    let sync_result: Result<(), widevideo.host.HostError> = try {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        .Ok(())
+    } catch {
+        err => .Err(io_from("failed to sync ${tmp_path}", err)),
+    }
+    let close_result: Result<(), widevideo.host.HostError> = try {
+        std.sys.Fs.close(fd)?
+        .Ok(())
+    } catch {
+        err => .Err(io_from("failed to sync ${tmp_path}", err)),
+    }
+    match sync_result {
+        .Ok(()) => (),
+        .Err(e) => {
+            let _ = try { std.sys.Fs.remove(tmp_path.clone())? } catch { _ => () }
+            return .Err(e.clone())
+        },
+    }
+    close_result?
+    try {
+        std.sys.Fs.rename(tmp_path.clone(), path.clone())?
+    } catch {
+        err => {
+            let _ = try { std.sys.Fs.remove(tmp_path.clone())? } catch { _ => () }
+            return .Err(io_from("failed to replace ${path}", err))
+        },
+    }
+    .Ok(())
+}

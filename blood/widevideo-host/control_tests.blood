@@ -1,0 +1,45 @@
+namespace widevideo.host.control
+
+// Port of the control.rs unit test.
+
+test "scoped_tokens_roundtrip_and_path_resolution" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-control-test-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        init_control(dir.clone()).value()?
+
+        let scopes: Vec<Scope> = Vec.new()
+        scopes.push(Scope.Observe)
+        scopes.push(Scope.Edit)
+        scopes.push(Scope.Observe)
+        let created = create_token(dir.clone(), "editor:review".clone(), scopes.clone()).value()?
+        let info = created.0.clone()
+        let token = created.1.clone()
+        assert info.id == "tok-0001"
+        assert info.scopes.len() == 2
+        assert info.scopes[0] == Scope.Observe
+        assert info.scopes[1] == Scope.Edit
+        let caller_opt = caller_for_token(dir.clone(), token.clone()).value()?
+        let caller = match caller_opt {
+            Option.Some(c) => c,
+            Option.None => {
+                assert false
+                Caller.owner()
+            },
+        }
+        assert caller.actor == "editor:review"
+        assert caller.has(Scope.Edit) && !caller.has(Scope.Admin)
+        assert caller_for_token(dir.clone(), "nope".clone()).value()?.is_none()
+        assert list_tokens(dir.clone()).value()?.len() == 1
+
+        let revoked = revoke_token(dir.clone(), "tok-0001".clone()).value()?
+        assert revoked.id == "tok-0001"
+        assert caller_for_token(dir.clone(), token.clone()).value()?.is_none()
+
+        let inside = resolve_output_path(dir.clone(), "out.mp4".clone())
+        assert path_is_within(dir.clone(), inside.clone())
+        let escape = resolve_output_path(dir.clone(), "../escape.mp4".clone())
+        assert !path_is_within(dir.clone(), escape.clone())
+    }
+}
