@@ -1,0 +1,298 @@
+namespace widevideo.core
+
+// Colour grading model: lift/gamma/gain values, validation, presets and the
+// MLT `lift_gamma_gain` effect mapping used by `set_clip_grade`.
+
+/// Deterministic model id of the lift/gamma/gain effect on a clip.
+pub const COLOR_GRADE_EFFECT_ID: str = "grade-lgg"
+/// MLT/Kdenlive service id of the lift/gamma/gain filter.
+pub const COLOR_GRADE_SERVICE: str = "lift_gamma_gain"
+
+/// Deterministic model id of the 3D LUT effect on a clip.
+pub const LUT_EFFECT_ID: str = "grade-lut"
+/// MLT service id of the FFmpeg 3D LUT filter.
+pub const LUT_EFFECT_SERVICE: str = "avfilter.lut3d"
+/// Parameter naming the LUT file (`avfile` on FFmpeg filters is exposed as
+/// `av.file` by MLT).
+pub const LUT_FILE_PARAM: str = "av.file"
+/// Accepted LUT file extensions (lower-case).
+pub const LUT_EXTENSIONS: [str; 4] = ["cube", "3dl", "dat", "m3d"]
+
+/// Validate a LUT file path: non-empty and a supported extension. Returns the
+/// trimmed path. File existence is checked by the caller (CLI / shell / host).
+pub fn validate_lut_path(path: str) -> Result<str, str> {
+    let trimmed = std.text.trim(path)
+    if trimmed.len() == 0 {
+        return .Err("LUT path must not be empty")
+    }
+    let raw = try {
+        std.path.extension(trimmed)?
+    } catch {
+        _ => ""
+    }
+    let extension = std.text.ascii_lower_str(raw)
+    let supported = extension == "cube" || extension == "3dl" || extension == "dat" || extension == "m3d"
+    if !supported {
+        return .Err("LUT file must be .cube, .3dl, .dat or .m3d: '$trimmed'")
+    }
+    .Ok(trimmed.clone())
+}
+
+/// Build the model effect that applies the LUT at `path`.
+pub fn lut_effect(path: str) -> Effect {
+    let params: Map<str, ParamValue> = Map.new()
+    params.insert(LUT_FILE_PARAM.clone(), ParamValue.Text(path.clone()))
+    Effect {
+        id: LUT_EFFECT_ID.clone(),
+        service: LUT_EFFECT_SERVICE.clone(),
+        params: params,
+        keyframe_param: .None,
+        keyframes: Vec.new(),
+        disabled: false,
+        in_range: .None,
+    }
+}
+
+/// Path of the LUT applied by `effect`, if the effect is a LUT with a file.
+pub fn lut_path_from_effect(effect: Effect) -> Option<str> {
+    match effect.params.lookup_str(LUT_FILE_PARAM) {
+        .Some(ParamValue.Text(path)) => {
+            if std.text.trim(path).len() > 0 {
+                .Some(path.clone())
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+pub const MIN_LIFT: f64 = -1.0
+pub const MAX_LIFT: f64 = 1.0
+pub const MIN_GAMMA: f64 = 0.1
+pub const MAX_GAMMA: f64 = 5.0
+pub const MIN_GAIN: f64 = 0.0
+pub const MAX_GAIN: f64 = 5.0
+
+/// A clip's colour grade as three RGB triples: lift (shadows), gamma
+/// (midtones) and gain (highlights), matching MLT's `lift_gamma_gain` filter.
+@derive(Copy, Eq)
+pub struct ColorGrade {
+    pub lift: [f64; 3] = [0.0, 0.0, 0.0]
+    pub gamma: [f64; 3] = [1.0, 1.0, 1.0]
+    pub gain: [f64; 3] = [1.0, 1.0, 1.0]
+}
+
+pub fn ColorGrade.default() -> ColorGrade {
+    ColorGrade.neutral()
+}
+
+/// No grading: zero lift, unity gamma and unity gain.
+pub fn ColorGrade.neutral() -> ColorGrade {
+    ColorGrade {
+        lift: [0.0, 0.0, 0.0],
+        gamma: [1.0, 1.0, 1.0],
+        gain: [1.0, 1.0, 1.0],
+    }
+}
+
+/// True when every value matches the neutral grade within 1e-9.
+pub fn ColorGrade.is_neutral(g: ColorGrade) -> bool {
+    let eps = 1e-9
+    for i in 0..3 {
+        if !(std.f64.abs(g.lift[i]) < eps) {
+            return false
+        }
+        if !(std.f64.abs(g.gamma[i] - 1.0) < eps) {
+            return false
+        }
+        if !(std.f64.abs(g.gain[i] - 1.0) < eps) {
+            return false
+        }
+    }
+    true
+}
+
+fn grade_f64_in(value: f64, lo: f64, hi: f64) -> bool {
+    std.f64.is_finite(value) && value >= lo && value <= hi
+}
+
+/// Check finiteness and the allowed ranges per channel.
+pub fn ColorGrade.validate(g: ColorGrade) -> Result<(), str> {
+    for i in 0..3 {
+        if !grade_f64_in(g.lift[i], MIN_LIFT, MAX_LIFT) {
+            return .Err("lift values must be finite and between -1 and 1")
+        }
+    }
+    for i in 0..3 {
+        if !grade_f64_in(g.gamma[i], MIN_GAMMA, MAX_GAMMA) {
+            return .Err("gamma values must be finite and between 0.1 and 5")
+        }
+    }
+    for i in 0..3 {
+        if !grade_f64_in(g.gain[i], MIN_GAIN, MAX_GAIN) {
+            return .Err("gain values must be finite and between 0 and 5")
+        }
+    }
+    .Ok(())
+}
+
+/// Map to the nine MLT `lift_gamma_gain` filter parameters.
+pub fn ColorGrade.params(g: ColorGrade) -> Map<str, ParamValue> {
+    let params: Map<str, ParamValue> = Map.new()
+    let channels: [str; 3] = ["r", "g", "b"]
+    for i in 0..3 {
+        let ch = channels[i]
+        params.insert("lift_$ch".clone(), ParamValue.Number(g.lift[i]))
+        params.insert("gamma_$ch".clone(), ParamValue.Number(g.gamma[i]))
+        params.insert("gain_$ch".clone(), ParamValue.Number(g.gain[i]))
+    }
+    params
+}
+
+/// Build the model effect that represents this grade.
+pub fn ColorGrade.effect(g: ColorGrade) -> Effect {
+    Effect {
+        id: COLOR_GRADE_EFFECT_ID.clone(),
+        service: COLOR_GRADE_SERVICE.clone(),
+        params: ColorGrade.params(g),
+        keyframe_param: .None,
+        keyframes: Vec.new(),
+        disabled: false,
+        in_range: .None,
+    }
+}
+
+fn grade_param_number(params: Map<str, ParamValue>, name: str, fallback: f64) -> Option<f64> {
+    match params.lookup_str(name) {
+        .Some(ParamValue.Number(v)) => .Some(v),
+        .Some(ParamValue.Text(text)) => {
+            let parsed: Option<f64> = try {
+                .Some(std.num.parse_f64(std.text.trim(text))?)
+            } catch {
+                _ => .None,
+            }
+            parsed
+        },
+        .Some(ParamValue.Bool(_)) => .None,
+        .None => .Some(fallback),
+    }
+}
+
+fn grade_channel(params: Map<str, ParamValue>, prefix: str, fallback: f64) -> Option<[f64; 3]> {
+    let r: f64 = match grade_param_number(params, "${prefix}_r".clone(), fallback) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let g: f64 = match grade_param_number(params, "${prefix}_g".clone(), fallback) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let b: f64 = match grade_param_number(params, "${prefix}_b".clone(), fallback) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some([r, g, b])
+}
+
+/// Recover a grade from an effect's params (missing params take neutral
+/// defaults). Returns `None` when a value is not numeric.
+pub fn ColorGrade.from_effect(effect: Effect) -> Option<ColorGrade> {
+    let lift: [f64; 3] = match grade_channel(effect.params, "lift", 0.0) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let gamma: [f64; 3] = match grade_channel(effect.params, "gamma", 1.0) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let gain: [f64; 3] = match grade_channel(effect.params, "gain", 1.0) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(ColorGrade { lift: lift, gamma: gamma, gain: gain })
+}
+
+/// A named starting point for grading.
+@derive(Eq)
+pub struct ColorGradePreset {
+    pub name: str
+    pub label: str
+    pub grade: ColorGrade
+}
+
+const PRESETS: [ColorGradePreset; 6] = [
+    ColorGradePreset {
+        name: "neutral",
+        label: "Neutral",
+        grade: ColorGrade {
+            lift: [0.0, 0.0, 0.0],
+            gamma: [1.0, 1.0, 1.0],
+            gain: [1.0, 1.0, 1.0],
+        },
+    },
+    ColorGradePreset {
+        name: "warm",
+        label: "Warm Film",
+        grade: ColorGrade {
+            lift: [0.02, 0.01, 0.0],
+            gamma: [1.02, 1.0, 0.97],
+            gain: [1.08, 1.03, 0.94],
+        },
+    },
+    ColorGradePreset {
+        name: "cool",
+        label: "Cool",
+        grade: ColorGrade {
+            lift: [-0.01, 0.0, 0.02],
+            gamma: [0.97, 1.0, 1.03],
+            gain: [0.94, 1.02, 1.1],
+        },
+    },
+    ColorGradePreset {
+        name: "teal-orange",
+        label: "Teal & Orange",
+        grade: ColorGrade {
+            lift: [-0.01, 0.02, 0.03],
+            gamma: [1.05, 1.0, 0.98],
+            gain: [1.1, 1.02, 0.92],
+        },
+    },
+    ColorGradePreset {
+        name: "film-fade",
+        label: "Film Fade",
+        grade: ColorGrade {
+            lift: [0.06, 0.05, 0.04],
+            gamma: [0.95, 0.97, 1.0],
+            gain: [0.95, 0.95, 0.98],
+        },
+    },
+    ColorGradePreset {
+        name: "high-contrast",
+        label: "High Contrast",
+        grade: ColorGrade {
+            lift: [-0.03, -0.03, -0.03],
+            gamma: [1.12, 1.12, 1.12],
+            gain: [1.08, 1.08, 1.08],
+        },
+    },
+]
+
+/// All built-in colour grade presets in menu order.
+pub fn presets() -> [ColorGradePreset; 6] {
+    PRESETS
+}
+
+/// Look up a preset by name (`warm`, `teal-orange`, case-insensitive, `_`
+/// accepted for `-`).
+pub fn lookup_preset(name: str) -> Option<ColorGradePreset> {
+    let lower = std.text.ascii_lower_str(std.text.trim(name))
+    let key = std.text.replace(lower, "_", "-")
+    for i in 0..PRESETS.len() {
+        let preset = PRESETS[i].clone()
+        if preset.name == key {
+            return .Some(preset)
+        }
+    }
+    .None
+}
