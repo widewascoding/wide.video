@@ -1,0 +1,235 @@
+namespace widevideo.host.aaf_import
+
+// Ports of the aaf/import.rs fixture tests.
+
+fn fixture_path() -> str {
+    "tests/corpus/aaf/interop-timing.aaf".clone()
+}
+
+fn fixture_base() -> str {
+    "tests/corpus/aaf".clone()
+}
+
+/// A project with one bin source whose basename matches the fixture's
+/// clip-c.mov, standing in for media already known to the editor.
+fn fixture_project() -> widevideo.core.Project {
+    let project = widevideo.core.Project.empty("Interop".clone(), widevideo.core.Profile.hd_1080p25())
+    project.bin.push(widevideo.core.Source {
+        id: "bin-clip-c".clone(),
+        service: "avformat-novalidate".clone(),
+        resource: "C:/archive/clip-c.mov".clone(),
+        length: Option.Some(widevideo.core.Frame.new(500)),
+        caption: Option.Some("clip-c".clone()),
+        hash: Option.None,
+        extra: Map.new(),
+        title: Option.None,
+    })
+    project.clone()
+}
+
+fn expect_import(r: Result<AafImport, str>) -> AafImport {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            assert false
+            AafImport {
+                title: "".clone(),
+                fps: 0,
+                operations: Vec.new(),
+                clips: 0,
+                skipped: 0,
+                sources_created: 0,
+                tracks_created: 0,
+                warnings: Vec.new(),
+            }
+        },
+    }
+}
+
+fn import_err(r: Result<AafImport, str>) -> str {
+    match r {
+        .Ok(_) => {
+            assert false
+            "expected error".clone()
+        },
+        .Err(e) => e.clone(),
+    }
+}
+
+fn read_fixture() -> Vec<u8> needs { std.sys.Fs } {
+    let data: Vec<u8> = std.sys.Fs.read(fixture_path()) ?? Vec.new()
+    if data.len() == 0 {
+        assert false
+    }
+    data.clone()
+}
+
+fn same_path(a: str, b: str) -> bool {
+    std.path.normalize(a.clone()) == std.path.normalize(b.clone())
+}
+
+fn cmp_clip_rows(a: (str, str, i64, i64, i64, str, str), b: (str, str, i64, i64, i64, str, str)) -> std.Ordering {
+    std.text.cmp(a.0.clone(), b.0.clone())
+}
+
+test "independent_pyaaf2_fixture_imports_timing_effects_and_media" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let bytes = read_fixture()
+        let base = fixture_base()
+        let project = fixture_project()
+        let imported = expect_import(import_aaf(project.clone(), bytes.view_of(), Option.Some(base.clone())))
+
+        assert imported.title == "Independent AAF Interop Fixture"
+        assert imported.fps == 25
+        assert imported.clips == 10
+        assert imported.skipped == 6
+        assert imported.sources_created == 3
+        assert imported.tracks_created == 6
+
+        // Four picture slots and two sound slots create matching channels.
+        let tracks: Vec<(str, widevideo.core.TrackKind)> = Vec.new()
+        for i in 0..imported.operations.len() {
+            match imported.operations[i].clone() {
+                widevideo.core.Operation.AddTrack(track) => {
+                    tracks.push((track.name.clone(), track.kind))
+                },
+                _ => (),
+            }
+        }
+        let expected_tracks: Vec<(str, widevideo.core.TrackKind)> = Vec.new()
+        expected_tracks.push(("V1".clone(), widevideo.core.TrackKind.Video))
+        expected_tracks.push(("V2".clone(), widevideo.core.TrackKind.Video))
+        expected_tracks.push(("V3".clone(), widevideo.core.TrackKind.Video))
+        expected_tracks.push(("V4".clone(), widevideo.core.TrackKind.Video))
+        expected_tracks.push(("A1".clone(), widevideo.core.TrackKind.Audio))
+        expected_tracks.push(("A2".clone(), widevideo.core.TrackKind.Audio))
+        assert tracks.len() == expected_tracks.len()
+        for i in 0..tracks.len() {
+            assert tracks[i].0 == expected_tracks[i].0
+            assert tracks[i].1 == expected_tracks[i].1
+        }
+
+        let sources: Vec<widevideo.core.Source> = Vec.new()
+        for i in 0..imported.operations.len() {
+            match imported.operations[i].clone() {
+                widevideo.core.Operation.AddSource(source) => sources.push(source.clone()),
+                _ => (),
+            }
+        }
+        assert sources.len() == 3
+        assert sources[0].id == "aaf-src-1"
+        assert same_path(
+            sources[0].resource.clone(),
+            std.path.join(std.path.join(base.clone(), "media".clone()), "shot one.mp4".clone()),
+        )
+        assert sources[0].caption == Option.Some("shot one".clone())
+        assert sources[0].length == Option.Some(widevideo.core.Frame.new(54))
+        assert sources[1].id == "aaf-src-2"
+        assert same_path(
+            sources[1].resource.clone(),
+            std.path.join(std.path.join(base.clone(), "media".clone()), "b-roll.mp4".clone()),
+        )
+        assert sources[1].caption == Option.Some("b-roll".clone())
+        assert sources[1].length == Option.Some(widevideo.core.Frame.new(33))
+        assert sources[2].id == "aaf-src-3"
+        assert same_path(
+            sources[2].resource.clone(),
+            std.path.join(std.path.join(base.clone(), "media".clone()), "dialog.wav".clone()),
+        )
+        assert sources[2].caption == Option.Some("dialog".clone())
+        assert sources[2].length == Option.Some(widevideo.core.Frame.new(23))
+
+        // Exact expected timeline, ordered by the deterministic clip ids.
+        let clips: Vec<(str, str, i64, i64, i64, str, str)> = Vec.new()
+        for i in 0..imported.operations.len() {
+            match imported.operations[i].clone() {
+                widevideo.core.Operation.AddClip { track_id, clip } => {
+                    let source_id = match clip.source_id {
+                        Option.Some(s) => s.clone(),
+                        Option.None => "".clone(),
+                    }
+                    let label = match clip.label {
+                        Option.Some(l) => l.clone(),
+                        Option.None => "".clone(),
+                    }
+                    clips.push((
+                        clip.id.clone(),
+                        track_id.clone(),
+                        clip.start.raw,
+                        clip.duration.raw,
+                        clip.source_in.raw,
+                        source_id.clone(),
+                        label.clone(),
+                    ))
+                },
+                _ => (),
+            }
+        }
+        clips.sort_by { a, b => cmp_clip_rows(a.clone(), b.clone()) }
+        let expected: Vec<(str, str, i64, i64, i64, str, str)> = Vec.new()
+        expected.push(("aaf-001".clone(), "v1".clone(), 25, 44, 10, "aaf-src-1".clone(), "shot one".clone()))
+        expected.push(("aaf-002".clone(), "v1".clone(), 69, 26, 7, "aaf-src-2".clone(), "b-roll".clone()))
+        expected.push(("aaf-003".clone(), "v1".clone(), 95, 20, 5, "bin-clip-c".clone(), "clip-c".clone()))
+        expected.push(("aaf-004".clone(), "v2".clone(), 25, 50, 25, "aaf-src-1".clone(), "Shot One".clone()))
+        expected.push(("aaf-005".clone(), "v3".clone(), 25, 50, 25, "aaf-src-1".clone(), "shot one".clone()))
+        expected.push(("aaf-006".clone(), "v4".clone(), 15, 15, 0, "aaf-src-1".clone(), "shot one".clone()))
+        expected.push(("aaf-007".clone(), "v4".clone(), 50, 10, 1, "aaf-src-2".clone(), "b-roll".clone()))
+        expected.push(("aaf-008".clone(), "a1".clone(), 5, 20, 3, "aaf-src-3".clone(), "dialog".clone()))
+        expected.push(("aaf-009".clone(), "a1".clone(), 45, 10, 5, "aaf-src-3".clone(), "dialog".clone()))
+        expected.push(("aaf-010".clone(), "a2".clone(), 25, 50, 13, "aaf-src-3".clone(), "dialog".clone()))
+        assert clips.len() == expected.len()
+        for i in 0..clips.len() {
+            assert clips[i].0 == expected[i].0
+            assert clips[i].1 == expected[i].1
+            assert clips[i].2 == expected[i].2
+            assert clips[i].3 == expected[i].3
+            assert clips[i].4 == expected[i].4
+            assert clips[i].5 == expected[i].5
+            assert clips[i].6 == expected[i].6
+        }
+
+        // Warnings name each simplified or skipped feature and unresolved clip.
+        let missing_path = std.path.join(
+            std.path.join(base.clone(), "media".clone()),
+            "missing.wav".clone(),
+        )
+        let expected_warnings: Vec<str> = Vec.new()
+        expected_warnings.push("transition on slot 'V1' is not supported; replaced with a hard cut at cut point 4 of 10 edit units".clone())
+        expected_warnings.push("effect 'Soft Blur' on slot 'V1' is not supported; its input segment was imported without the effect".clone())
+        expected_warnings.push("effect 'Video Dissolve' on slot 'V4' is not supported (2 input segments) and was skipped".clone())
+        expected_warnings.push("effect 'Test Timewarp' on slot 'V4' is not supported (time warp) and was skipped".clone())
+        expected_warnings.push("clip 'missing-dialog': media file '${missing_path}' was not found and no bin source matches; skipped")
+        expected_warnings.push("clip 'remote-shot': media URL 'https://example.com/remote.mov' is not a local file and was skipped".clone())
+        assert imported.warnings.len() == expected_warnings.len()
+        for i in 0..imported.warnings.len() {
+            assert imported.warnings[i] == expected_warnings[i]
+        }
+    }
+}
+
+test "independent_fixture_reimport_with_existing_clips_is_refused" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let bytes = read_fixture()
+        let base = fixture_base()
+        let project = fixture_project()
+        let imported = expect_import(import_aaf(project.clone(), bytes.view_of(), Option.Some(base.clone())))
+        for i in 0..imported.operations.len() {
+            match imported.operations[i].clone() {
+                widevideo.core.Operation.AddTrack(track) => {
+                    project.sequence.tracks.push(track.clone())
+                },
+                widevideo.core.Operation.AddSource(source) => project.bin.push(source.clone()),
+                widevideo.core.Operation.AddClip { track_id, clip } => {
+                    for ti in 0..project.sequence.tracks.len() {
+                        if project.sequence.tracks[ti].id == track_id {
+                            project.sequence.tracks[ti].clips.push(clip.clone())
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+        let err = import_err(import_aaf(project.clone(), bytes.view_of(), Option.Some(base.clone())))
+        assert std.text.contains(err.clone(), "overlaps existing clip".clone())
+    }
+}

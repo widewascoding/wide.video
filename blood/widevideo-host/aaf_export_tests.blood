@@ -1,0 +1,364 @@
+namespace widevideo.host.aaf_export
+
+// Ports of the aaf/export.rs unit tests.
+
+fn make_clip(
+    id: str,
+    source_id: str,
+    start: i64,
+    duration: i64,
+    source_in: i64,
+) -> widevideo.core.Clip {
+    widevideo.core.Clip {
+        id: id.clone(),
+        source_id: Option.Some(source_id.clone()),
+        resource: Option.None,
+        start: widevideo.core.Frame.new(start),
+        duration: widevideo.core.Frame.new(duration),
+        source_in: widevideo.core.Frame.new(source_in),
+        speed: 1.0,
+        effects: Vec.new(),
+        label: Option.None,
+        color: Option.None,
+    }
+}
+
+fn test_project() -> widevideo.core.Project {
+    let bin: Vec<widevideo.core.Source> = Vec.new()
+    bin.push(widevideo.core.Source {
+        id: "s-a".clone(),
+        service: "avformat-novalidate".clone(),
+        resource: "/media/Shots/A001_C003.mov".clone(),
+        length: Option.Some(widevideo.core.Frame.new(500)),
+        caption: Option.Some("Opening shot".clone()),
+        hash: Option.None,
+        extra: Map.new(),
+        title: Option.None,
+    })
+    bin.push(widevideo.core.Source {
+        id: "s-b".clone(),
+        service: "avformat-novalidate".clone(),
+        resource: r#"C:\media\b-roll.wav"#.clone(),
+        length: Option.Some(widevideo.core.Frame.new(500)),
+        caption: Option.None,
+        hash: Option.None,
+        extra: Map.new(),
+        title: Option.None,
+    })
+
+    let video_clips: Vec<widevideo.core.Clip> = Vec.new()
+    video_clips.push(make_clip("v-clip".clone(), "s-a".clone(), 0, 75, 10))
+    video_clips.push(make_clip("v-clip2".clone(), "s-a".clone(), 100, 50, 200))
+    let audio_clips: Vec<widevideo.core.Clip> = Vec.new()
+    audio_clips.push(make_clip("a-clip".clone(), "s-b".clone(), 25, 50, 5))
+
+    let tracks: Vec<widevideo.core.Track> = Vec.new()
+    tracks.push(widevideo.core.Track {
+        id: "v1".clone(),
+        kind: widevideo.core.TrackKind.Video,
+        name: "V1".clone(),
+        muted: false,
+        hidden: false,
+        locked: false,
+        height: 67,
+        clips: video_clips.clone(),
+        effects: Vec.new(),
+    })
+    tracks.push(widevideo.core.Track {
+        id: "a1".clone(),
+        kind: widevideo.core.TrackKind.Audio,
+        name: "A1".clone(),
+        muted: false,
+        hidden: false,
+        locked: false,
+        height: 67,
+        clips: audio_clips.clone(),
+        effects: Vec.new(),
+    })
+    widevideo.core.Project {
+        id: "p-aaf".clone(),
+        name: "AAF Test: Cut & Colour".clone(),
+        profile: widevideo.core.Profile {
+            width: 1920,
+            height: 1080,
+            frame_rate: widevideo.core.FrameRate { num: 25, den: 1 },
+            progressive: true,
+            sample_aspect_num: 1,
+            sample_aspect_den: 1,
+            display_aspect_num: 16,
+            display_aspect_den: 9,
+            colorspace: 709,
+            description: Option.None,
+        },
+        sequence: widevideo.core.Sequence {
+            id: "seq".clone(),
+            tracks: tracks.clone(),
+            transitions: Vec.new(),
+        },
+        revision: 0,
+        zone: Option.None,
+        settings: Map.new(),
+        bin: bin.clone(),
+        markers: Vec.new(),
+        marker_categories: Vec.new(),
+        guides: Vec.new(),
+        track_mix: Map.new(),
+    }
+}
+
+fn expect_export(r: Result<AafResult, str>) -> AafResult {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            assert false
+            AafResult {
+                aaf: Vec.new(),
+                title: "".clone(),
+                frame_rate: widevideo.core.FrameRate { num: 1, den: 1 },
+                duration_frames: 0,
+                compositions: 0,
+                masters: 0,
+                clips: 0,
+                tracks: 0,
+                warnings: Vec.new(),
+            }
+        },
+    }
+}
+
+fn export_err(r: Result<AafResult, str>) -> str {
+    match r {
+        .Ok(_) => {
+            assert false
+            "expected error".clone()
+        },
+        .Err(e) => e.clone(),
+    }
+}
+
+fn expect_import(r: Result<widevideo.host.aaf_import.AafImport, str>) -> widevideo.host.aaf_import.AafImport {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            assert false
+            widevideo.host.aaf_import.AafImport {
+                title: "".clone(),
+                fps: 0,
+                operations: Vec.new(),
+                clips: 0,
+                skipped: 0,
+                sources_created: 0,
+                tracks_created: 0,
+                warnings: Vec.new(),
+            }
+        },
+    }
+}
+
+fn starts_with_bytes(data: Vec<u8>, prefix: Vec<u8>) -> bool {
+    if data.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if data[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+test "export_writes_a_readable_structured_storage_file" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let project = test_project()
+        let result = expect_export(export_aaf(project.clone(), Option.None))
+        assert result.title == "AAF Test: Cut & Colour"
+        assert result.duration_frames == 150
+        assert result.clips == 3
+        assert result.tracks == 2
+        assert result.masters == 2
+        let magic: Vec<u8> = Vec.new()
+        magic.push(0xd0u8)
+        magic.push(0xcfu8)
+        magic.push(0x11u8)
+        magic.push(0xe0u8)
+        assert starts_with_bytes(result.aaf.clone(), magic.clone())
+
+        let root = match widevideo.host.aaf_store.read_file(result.aaf.view_of()) {
+            .Ok(o) => o.clone(),
+            .Err(_) => {
+                assert false
+                widevideo.host.aaf_store.Obj.new("".clone()).value()?
+            },
+        }
+        let header = match widevideo.host.aaf_store.Obj.strong(root.clone(), widevideo.host.aaf_store.PID_ROOT_HEADER) {
+            Option.Some(h) => h.clone(),
+            Option.None => {
+                assert false
+                widevideo.host.aaf_store.Obj.new("".clone()).value()?
+            },
+        }
+        assert widevideo.host.aaf_store.Obj.class_name(header.clone()) == Option.Some("Header".clone())
+        let content = match widevideo.host.aaf_store.Obj.strong(header.clone(), widevideo.host.aaf_store.PID_CONTENT) {
+            Option.Some(c) => c.clone(),
+            Option.None => {
+                assert false
+                widevideo.host.aaf_store.Obj.new("".clone()).value()?
+            },
+        }
+        let mobs = widevideo.host.aaf_store.Obj.objs(content.clone(), widevideo.host.aaf_store.PID_MOBS)
+        assert mobs.len() == 7
+        let any_comp: bool = false
+        let master_count: u64 = 0
+        let source_count: u64 = 0
+        for i in 0..mobs.len() {
+            let mob = mobs[i].clone()
+            if widevideo.host.aaf_store.Obj.is_a(mob.clone(), "CompositionMob".clone()) {
+                any_comp = true
+            }
+            if widevideo.host.aaf_store.Obj.is_a(mob.clone(), "MasterMob".clone()) {
+                master_count += 1
+            }
+            if widevideo.host.aaf_store.Obj.is_a(mob.clone(), "SourceMob".clone()) {
+                source_count += 1
+            }
+        }
+        assert any_comp
+        assert master_count == 2
+        assert source_count == 4
+    }
+}
+
+test "exported_timeline_imports_back_into_operations" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let project = test_project()
+        let exported = expect_export(export_aaf(project.clone(), Option.None))
+        let empty = widevideo.core.Project.empty("Empty".clone(), project.profile.clone())
+        let target = empty.clone()
+        target.bin = project.bin.clone()
+        let imported = expect_import(widevideo.host.aaf_import.import_aaf(
+            target.clone(),
+            exported.aaf.view_of(),
+            Option.None,
+        ))
+        assert imported.title == "AAF Test: Cut & Colour"
+        assert imported.fps == 25
+        assert imported.clips == 3
+        assert imported.skipped == 0
+        assert imported.tracks_created == 2
+
+        let clips: Vec<(str, widevideo.core.Clip)> = Vec.new()
+        for i in 0..imported.operations.len() {
+            match imported.operations[i].clone() {
+                widevideo.core.Operation.AddClip { track_id, clip } => {
+                    clips.push((track_id.clone(), clip.clone()))
+                },
+                _ => (),
+            }
+        }
+        clips.sort_by { a, b =>
+            let c1 = cmp_u64(a.1.start.raw.to_u64(), b.1.start.raw.to_u64())
+            if c1 != std.Ordering.Equal {
+                c1
+            } else {
+                std.text.cmp(a.1.id.clone(), b.1.id.clone())
+            }
+        }
+        assert clips.len() == 3
+        let timings: Vec<(i64, i64, i64)> = Vec.new()
+        for i in 0..clips.len() {
+            let clip = clips[i].1.clone()
+            timings.push((clip.start.raw, clip.duration.raw, clip.source_in.raw))
+        }
+        let expected: Vec<(i64, i64, i64)> = Vec.new()
+        expected.push((0, 75, 10))
+        expected.push((25, 50, 5))
+        expected.push((100, 50, 200))
+        assert timings == expected
+
+        let tracks: Vec<widevideo.core.TrackKind> = Vec.new()
+        for i in 0..imported.operations.len() {
+            match imported.operations[i].clone() {
+                widevideo.core.Operation.AddTrack(track) => tracks.push(track.kind),
+                _ => (),
+            }
+        }
+        let expected_kinds: Vec<widevideo.core.TrackKind> = Vec.new()
+        expected_kinds.push(widevideo.core.TrackKind.Video)
+        expected_kinds.push(widevideo.core.TrackKind.Audio)
+        assert tracks == expected_kinds
+    }
+}
+
+test "export_refuses_unsupported_timeline_features_with_clear_errors" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let with_transition = test_project()
+        with_transition.sequence.transitions.push(widevideo.core.Transition {
+            id: "t1".clone(),
+            service: "luma".clone(),
+            to_track: "v1".clone(),
+            from_track: Option.Some("v1".clone()),
+            params: Map.new(),
+            disabled: false,
+        })
+        let err = export_err(export_aaf(with_transition.clone(), Option.None))
+        assert std.text.contains(err.clone(), "does not support timeline transitions".clone())
+
+        let with_speed = test_project()
+        with_speed.sequence.tracks[0].clips[0].speed = 2.0
+        let err = export_err(export_aaf(with_speed.clone(), Option.None))
+        assert std.text.contains(err.clone(), "does not support speed changes".clone())
+
+        let with_clip_effect = test_project()
+        with_clip_effect.sequence.tracks[0].clips[0].effects.push(widevideo.core.Effect {
+            id: "fx1".clone(),
+            service: "brightness".clone(),
+            params: Map.new(),
+            keyframe_param: Option.None,
+            keyframes: Vec.new(),
+            disabled: false,
+            in_range: Option.None,
+        })
+        let err = export_err(export_aaf(with_clip_effect.clone(), Option.None))
+        assert std.text.contains(err.clone(), "does not support clip effects".clone())
+
+        let with_track_effect = test_project()
+        with_track_effect.sequence.tracks[1].effects.push(widevideo.core.Effect {
+            id: "fx2".clone(),
+            service: "volume".clone(),
+            params: Map.new(),
+            keyframe_param: Option.None,
+            keyframes: Vec.new(),
+            disabled: false,
+            in_range: Option.None,
+        })
+        let err = export_err(export_aaf(with_track_effect.clone(), Option.None))
+        assert std.text.contains(err.clone(), "does not support track effects".clone())
+
+        let with_title = test_project()
+        with_title.bin.push(widevideo.core.Source {
+            id: "s-title".clone(),
+            service: "kdenlivetitle".clone(),
+            resource: "".clone(),
+            length: Option.None,
+            caption: Option.None,
+            hash: Option.None,
+            extra: Map.new(),
+            title: Option.None,
+        })
+        with_title.sequence.tracks[0].clips[0].source_id = Option.Some("s-title".clone())
+        let err = export_err(export_aaf(with_title.clone(), Option.None))
+        assert std.text.contains(err.clone(), "does not support title/generator".clone())
+
+        let with_mix = test_project()
+        with_mix.track_mix.insert("a1".clone(), widevideo.core.TrackMix {
+            gain_db: -3.0,
+            pan: 0.0,
+        })
+        let err = export_err(export_aaf(with_mix.clone(), Option.None))
+        assert std.text.contains(err.clone(), "does not support audio track mixing".clone())
+    }
+}

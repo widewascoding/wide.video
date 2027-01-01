@@ -1,0 +1,817 @@
+namespace widevideo.host.aaf_export
+
+// AAF Edit Protocol timeline export.
+// Port of crates/widevideo-host/src/aaf/export.rs.
+
+/// AAF Edit Protocol operational pattern (0d011201-...-0105).
+pub const AAF_EDIT_PROTOCOL: str = "0d011201-0100-0000-060e-2b3404010105"
+/// Usage_TopLevel from the baseline UsageType external enumeration.
+pub const AAF_USAGE_TOP_LEVEL: str = "0d010102-0101-0700-060e-2b3404010101"
+
+/// Result of exporting a project timeline as an AAF file.
+@derive(Eq)
+pub struct AafResult {
+    pub aaf: Vec<u8>
+    pub title: str
+    pub frame_rate: widevideo.core.FrameRate
+    pub duration_frames: i64
+    pub compositions: u64
+    pub masters: u64
+    pub clips: u64
+    pub tracks: u64
+    pub warnings: Vec<str>
+}
+
+fn cmp_i64(a: i64, b: i64) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+fn cmp_u8(a: u8, b: u8) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+fn is_control_char(cp: u32) -> bool {
+    cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)
+}
+
+fn clean_title(raw: str) -> str {
+    let line = ""
+    for ch in raw.clone().chars() {
+        if is_control_char(ch) {
+            std.text.push_scalar(mut line, 32)
+        } else {
+            std.text.push_scalar(mut line, ch)
+        }
+    }
+    let pieces = std.text.split_whitespace(line.clone())
+    let joined = ""
+    for i in 0..pieces.len() {
+        if i > 0 {
+            std.text.push(mut joined, " ".clone())
+        }
+        std.text.push(mut joined, pieces[i].clone())
+    }
+    let trimmed = ""
+    let count: u64 = 0
+    for ch in joined.clone().chars() {
+        if count >= 120 {
+            break
+        }
+        std.text.push_scalar(mut trimmed, ch)
+        count += 1
+    }
+    if trimmed.len() == 0 {
+        "Untitled".clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
+fn base_name(resource: str) -> Option<str> {
+    let segment = ""
+    for ch in resource.clone().chars() {
+        if ch == 47 || ch == 92 {
+            segment = "".clone()
+        } else {
+            std.text.push_scalar(mut segment, ch)
+        }
+    }
+    let trimmed = std.text.trim(segment.clone())
+    if trimmed.len() == 0 {
+        Option.None
+    } else {
+        Option.Some(trimmed.clone())
+    }
+}
+
+fn media_name(source: Option<widevideo.core.Source>, resource: str) -> str {
+    let candidate: Option<str> = match source {
+        Option.Some(src) => match src.caption {
+            Option.Some(cap) => {
+                let t = std.text.trim(cap.clone())
+                if t.len() > 0 {
+                    Option.Some(cap.clone())
+                } else {
+                    Option.None
+                }
+            },
+            Option.None => Option.None,
+        },
+        Option.None => Option.None,
+    }
+    let name: Option<str> = match candidate {
+        Option.Some(name) => Option.Some(name.clone()),
+        Option.None => base_name(resource.clone()),
+    }
+    match name {
+        Option.Some(raw) => clean_title(raw.clone()),
+        Option.None => "Media".clone(),
+    }
+}
+
+/// True for a direct clip resource that names a generator instead of a file.
+fn is_generator_resource(resource: str) -> bool {
+    let trimmed = std.text.trim(resource.clone())
+    let lower = std.text.lower(trimmed.clone())
+    lower.len() == 0
+        || std.text.starts_with(lower.clone(), "<".clone())
+        || std.text.starts_with(lower.clone(), "#".clone())
+        || lower == "black"
+        || lower == "white"
+        || lower == "color"
+        || lower == "colour"
+}
+
+/// Port of fcpxml::is_generator_source.
+fn is_generator_source(source: widevideo.core.Source) -> bool {
+    let resource = std.text.trim(source.resource.clone())
+    let lower = std.text.lower(resource.clone())
+    if resource.len() == 0 {
+        return true
+    }
+    if std.text.starts_with(resource.clone(), "<".clone()) || std.text.starts_with(resource.clone(), "#".clone()) {
+        return true
+    }
+    if lower == "black" || lower == "white" || lower == "color" || lower == "colour" {
+        return true
+    }
+    let service = source.service.clone()
+    service == "blipflash"
+        || service == "color"
+        || service == "colour"
+        || service == "kdenlivetitle"
+        || service == "pango"
+        || service == "qtext"
+        || service == "qimage"
+}
+
+struct PlannedClip {
+    clip_id: str
+    resource: str
+    start: i64
+    duration: i64
+    source_in: i64
+}
+
+struct PlannedTrack {
+    name: str
+    kind: widevideo.core.TrackKind
+    channel: u64
+    clips: Vec<PlannedClip>
+}
+
+struct MediaMob {
+    resource: str
+    kind: widevideo.core.TrackKind
+    name: str
+    length_frames: i64
+    master: Vec<u8>
+    file: Vec<u8>
+    physical: Vec<u8>
+}
+
+fn media_kind_code(kind: widevideo.core.TrackKind) -> u8 {
+    let code: u8 = if kind == widevideo.core.TrackKind.Video { 0 } else { 1 }
+    code
+}
+
+fn find_media(media: Vec<MediaMob>, resource: str, kind_code: u8) -> Option<u64> {
+    for i in 0..media.len() {
+        if media[i].resource == resource && media_kind_code(media[i].kind) == kind_code {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+fn find_source(project: widevideo.core.Project, id: str) -> Option<widevideo.core.Source> {
+    for i in 0..project.bin.len() {
+        if project.bin[i].id == id {
+            return Option.Some(project.bin[i].clone())
+        }
+    }
+    Option.None
+}
+
+fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+fn max_u32(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+fn data_def_ref(kind: widevideo.core.TrackKind) -> Result<widevideo.host.aaf_store.Value, str> {
+    let auid = if kind == widevideo.core.TrackKind.Video {
+        widevideo.host.aaf_tables.DEF_DATADEF_PICTURE.clone()
+    } else {
+        widevideo.host.aaf_tables.DEF_DATADEF_SOUND.clone()
+    }
+    widevideo.host.aaf_util.weak_ref(
+        "DataDefinitionWeakReference".clone(),
+        widevideo.host.aaf_store.auid_of(auid),
+    )
+}
+
+fn timecode_def_ref() -> Result<widevideo.host.aaf_store.Value, str> {
+    widevideo.host.aaf_util.weak_ref(
+        "DataDefinitionWeakReference".clone(),
+        widevideo.host.aaf_store.auid_of(widevideo.host.aaf_tables.DEF_DATADEF_TIMECODE.clone()),
+    )
+}
+
+fn external_container_ref() -> Result<widevideo.host.aaf_store.Value, str> {
+    widevideo.host.aaf_util.weak_ref(
+        "ContainerDefinitionWeakReference".clone(),
+        widevideo.host.aaf_store.auid_of(widevideo.host.aaf_tables.DEF_CONTAINERDEF_EXTERNAL.clone()),
+    )
+}
+
+fn network_locator(url: str) -> Result<widevideo.host.aaf_store.Obj, str> {
+    let locator = widevideo.host.aaf_store.Obj.new("NetworkLocator".clone())?
+    widevideo.host.aaf_store.Obj.put_text(mut locator, widevideo.host.aaf_store.PID_URL_STRING, url.clone())
+    .Ok(locator.clone())
+}
+
+fn timeline_slot(
+    slot_id: u32,
+    name: Option<str>,
+    segment: widevideo.host.aaf_store.Obj,
+    edit_rate: (i64, i64),
+    track_number: u32,
+) -> Result<widevideo.host.aaf_store.Obj, str> {
+    let slot = widevideo.host.aaf_store.Obj.new("TimelineMobSlot".clone())?
+    widevideo.host.aaf_store.Obj.put_u32(mut slot, widevideo.host.aaf_store.PID_SLOT_ID, slot_id)
+    let trimmed: Option<str> = match name {
+        Option.Some(n) => {
+            let t = std.text.trim(n.clone())
+            if t.len() > 0 {
+                Option.Some(t.clone())
+            } else {
+                Option.None
+            }
+        },
+        Option.None => Option.None,
+    }
+    match trimmed {
+        Option.Some(n) => widevideo.host.aaf_store.Obj.put_text(mut slot, widevideo.host.aaf_store.PID_SLOT_NAME, n.clone()),
+        Option.None => (),
+    }
+    widevideo.host.aaf_store.Obj.put(mut slot, widevideo.host.aaf_store.PID_SEGMENT, widevideo.host.aaf_store.Value.Strong(segment.clone()))
+    widevideo.host.aaf_store.Obj.put_rational(mut slot, widevideo.host.aaf_store.PID_EDIT_RATE, edit_rate.0, edit_rate.1)
+    widevideo.host.aaf_store.Obj.put_i64(mut slot, widevideo.host.aaf_store.PID_ORIGIN, 0)
+    widevideo.host.aaf_store.Obj.put_u32(mut slot, widevideo.host.aaf_store.PID_PHYSICAL_TRACK_NUMBER, track_number)
+    .Ok(slot.clone())
+}
+
+fn filler(kind: widevideo.core.TrackKind, length_units: i64) -> Result<widevideo.host.aaf_store.Obj, str> {
+    let obj = widevideo.host.aaf_store.Obj.new("Filler".clone())?
+    widevideo.host.aaf_store.Obj.put(mut obj, widevideo.host.aaf_store.PID_DATA_DEFINITION, data_def_ref(kind)?)
+    widevideo.host.aaf_store.Obj.put_i64(mut obj, widevideo.host.aaf_store.PID_LENGTH, length_units)
+    .Ok(obj.clone())
+}
+
+fn source_clip(
+    kind: widevideo.core.TrackKind,
+    length_units: i64,
+    source_id: Vec<u8>,
+    source_slot_id: u32,
+    start_units: i64,
+) -> Result<widevideo.host.aaf_store.Obj, str> {
+    let clip = widevideo.host.aaf_store.Obj.new("SourceClip".clone())?
+    widevideo.host.aaf_store.Obj.put(mut clip, widevideo.host.aaf_store.PID_DATA_DEFINITION, data_def_ref(kind)?)
+    widevideo.host.aaf_store.Obj.put_i64(mut clip, widevideo.host.aaf_store.PID_LENGTH, length_units)
+    widevideo.host.aaf_store.Obj.put_data(mut clip, widevideo.host.aaf_store.PID_SOURCE_ID, widevideo.host.aaf_store.enc_mob_id(source_id.clone()))
+    widevideo.host.aaf_store.Obj.put_u32(mut clip, widevideo.host.aaf_store.PID_SOURCE_MOB_SLOT_ID, source_slot_id)
+    widevideo.host.aaf_store.Obj.put_i64(mut clip, widevideo.host.aaf_store.PID_START_TIME, start_units)
+    .Ok(clip.clone())
+}
+
+fn mob(
+    class: str,
+    id: Vec<u8>,
+    name: str,
+    slots: Vec<widevideo.host.aaf_store.Obj>,
+    timestamp: Vec<u8>,
+) -> Result<widevideo.host.aaf_store.Obj, str> {
+    let obj = widevideo.host.aaf_store.Obj.new(class.clone())?
+    widevideo.host.aaf_store.Obj.put_data(mut obj, widevideo.host.aaf_store.PID_MOB_ID, widevideo.host.aaf_store.enc_mob_id(id.clone()))
+    widevideo.host.aaf_store.Obj.put_text(mut obj, widevideo.host.aaf_store.PID_MOB_NAME, name.clone())
+    widevideo.host.aaf_store.Obj.put(mut obj, widevideo.host.aaf_store.PID_SLOTS, widevideo.host.aaf_store.Value.StrongVec(slots.clone()))
+    widevideo.host.aaf_store.Obj.put_data(mut obj, widevideo.host.aaf_store.PID_MOB_LAST_MODIFIED, timestamp.clone())
+    widevideo.host.aaf_store.Obj.put_data(mut obj, widevideo.host.aaf_store.PID_MOB_CREATION_TIME, timestamp.clone())
+    .Ok(obj.clone())
+}
+
+fn definition(class: str, auid: str, name: str) -> Result<widevideo.host.aaf_store.Obj, str> {
+    let obj = widevideo.host.aaf_store.Obj.new(class.clone())?
+    widevideo.host.aaf_store.Obj.put_auid(mut obj, widevideo.host.aaf_store.PID_IDENTIFICATION, widevideo.host.aaf_store.auid_of(auid.clone()))
+    widevideo.host.aaf_store.Obj.put_text(mut obj, widevideo.host.aaf_store.PID_NAME, name.clone())
+    .Ok(obj.clone())
+}
+
+fn video_descriptor(
+    project: widevideo.core.Project,
+    rate: widevideo.core.FrameRate,
+    length_frames: i64,
+    url: str,
+) -> Result<widevideo.host.aaf_store.Obj, str> {
+    let descriptor = widevideo.host.aaf_store.Obj.new("CDCIDescriptor".clone())?
+    widevideo.host.aaf_store.Obj.put_rational(mut descriptor, widevideo.host.aaf_store.PID_SAMPLE_RATE, rate.num.to_i64(), rate.den.to_i64())
+    widevideo.host.aaf_store.Obj.put_i64(mut descriptor, widevideo.host.aaf_store.PID_FILE_LENGTH, length_frames)
+    widevideo.host.aaf_store.Obj.put_u32(mut descriptor, widevideo.host.aaf_store.PID_STORED_HEIGHT, project.profile.height)
+    widevideo.host.aaf_store.Obj.put_u32(mut descriptor, widevideo.host.aaf_store.PID_STORED_WIDTH, project.profile.width)
+    let frame_layout: Vec<u8> = Vec.new()
+    frame_layout.push(0u8)
+    widevideo.host.aaf_store.Obj.put_data(mut descriptor, widevideo.host.aaf_store.PID_FRAME_LAYOUT, frame_layout.clone())
+    let line_map: Vec<u8> = Vec.with_capacity(8)
+    line_map.push_u32_le(0)
+    line_map.push_u32_le(0)
+    widevideo.host.aaf_store.Obj.put_data(mut descriptor, widevideo.host.aaf_store.PID_VIDEO_LINE_MAP, line_map.clone())
+    widevideo.host.aaf_store.Obj.put_rational(
+        mut descriptor,
+        widevideo.host.aaf_store.PID_IMAGE_ASPECT_RATIO,
+        max_u32(project.profile.display_aspect_num, 1).to_i64(),
+        max_u32(project.profile.display_aspect_den, 1).to_i64(),
+    )
+    widevideo.host.aaf_store.Obj.put_u32(mut descriptor, widevideo.host.aaf_store.PID_COMPONENT_WIDTH, 8)
+    widevideo.host.aaf_store.Obj.put_u32(mut descriptor, widevideo.host.aaf_store.PID_HORIZONTAL_SUBSAMPLING, 2)
+    widevideo.host.aaf_store.Obj.put(mut descriptor, widevideo.host.aaf_store.PID_CONTAINER_FORMAT, external_container_ref()?)
+    let locators: Vec<widevideo.host.aaf_store.Obj> = Vec.new()
+    locators.push(network_locator(url.clone())?)
+    widevideo.host.aaf_store.Obj.put(mut descriptor, widevideo.host.aaf_store.PID_LOCATOR, widevideo.host.aaf_store.Value.StrongVec(locators.clone()))
+    .Ok(descriptor.clone())
+}
+
+fn sound_descriptor(length_samples: i64, url: str) -> Result<widevideo.host.aaf_store.Obj, str> {
+    let descriptor = widevideo.host.aaf_store.Obj.new("SoundDescriptor".clone())?
+    widevideo.host.aaf_store.Obj.put_rational(mut descriptor, widevideo.host.aaf_store.PID_SAMPLE_RATE, widevideo.host.aaf_util.AAF_AUDIO_SAMPLE_RATE.to_i64(), 1)
+    widevideo.host.aaf_store.Obj.put_i64(mut descriptor, widevideo.host.aaf_store.PID_FILE_LENGTH, length_samples)
+    widevideo.host.aaf_store.Obj.put_rational(mut descriptor, widevideo.host.aaf_store.PID_AUDIO_SAMPLING_RATE, widevideo.host.aaf_util.AAF_AUDIO_SAMPLE_RATE.to_i64(), 1)
+    widevideo.host.aaf_store.Obj.put_u32(mut descriptor, widevideo.host.aaf_store.PID_CHANNELS, 1)
+    widevideo.host.aaf_store.Obj.put_u32(mut descriptor, widevideo.host.aaf_store.PID_QUANTIZATION_BITS, 24)
+    widevideo.host.aaf_store.Obj.put(mut descriptor, widevideo.host.aaf_store.PID_CONTAINER_FORMAT, external_container_ref()?)
+    let locators: Vec<widevideo.host.aaf_store.Obj> = Vec.new()
+    locators.push(network_locator(url.clone())?)
+    widevideo.host.aaf_store.Obj.put(mut descriptor, widevideo.host.aaf_store.PID_LOCATOR, widevideo.host.aaf_store.Value.StrongVec(locators.clone()))
+    .Ok(descriptor.clone())
+}
+
+fn planned_tracks_audio_count(tracks: Vec<PlannedTrack>) -> u64 {
+    let count: u64 = 0
+    for i in 0..tracks.len() {
+        if tracks[i].kind == widevideo.core.TrackKind.Audio {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Export the project timeline as an AAF Edit Protocol file.
+pub fn export_aaf(project: widevideo.core.Project, title: Option<str>) -> Result<AafResult, str> needs { std.sys.Clock } {
+    let rate = project.profile.frame_rate
+    if rate.num == 0 || rate.den == 0 {
+        return .Err("project frame rate is zero".clone())
+    }
+    if project.sequence.transitions.len() > 0 {
+        let n = project.sequence.transitions.len()
+        return .Err("AAF export does not support timeline transitions (${n} on the timeline)")
+    }
+    let mixes = project.track_mix.entries()
+    for i in 0..mixes.len() {
+        let mix_id = mixes[i].0.clone()
+        let mix = mixes[i].1.clone()
+        if !mix.is_default() {
+            return .Err("AAF export does not support audio track mixing (track '${mix_id}' has gain/pan settings)")
+        }
+    }
+    let raw_title = match title {
+        Option.Some(t) => t.clone(),
+        Option.None => project.name.clone(),
+    }
+    let title = clean_title(raw_title.clone())
+    let warnings: Vec<str> = Vec.new()
+    let planned_tracks: Vec<PlannedTrack> = Vec.new()
+    let media: Vec<MediaMob> = Vec.new()
+    let total_frames: i64 = 0
+    let clip_total: u64 = 0
+    let video_channel: u64 = 0
+    let video_used: bool = false
+    let audio_used: bool = false
+
+    for ti in 0..project.sequence.tracks.len() {
+        let track = project.sequence.tracks[ti].clone()
+        if track.effects.len() > 0 {
+            let n = track.effects.len()
+            return .Err("AAF export does not support track effects (track '${track.name}' has ${n} effect(s))")
+        }
+        if track.clips.is_empty() {
+            continue
+        }
+        let is_video = track.kind == widevideo.core.TrackKind.Video
+        let channel: u64 = if is_video {
+            video_used = true
+            video_channel += 1
+            video_channel
+        } else {
+            audio_used = true
+            1
+        }
+        if track.muted || track.hidden {
+            let state = if track.muted { "muted".clone() } else { "hidden".clone() }
+            warnings.push("track '${track.name}' is ${state} in the project; the AAF file carries its clips without mute/hide state")
+        }
+        let planned_clips: Vec<PlannedClip> = Vec.new()
+        for ci in 0..track.clips.len() {
+            let clip = track.clips[ci].clone()
+            let start = clip.start.raw
+            let duration = clip.duration.raw
+            let source_in = clip.source_in.raw
+            if start < 0 || duration <= 0 || source_in < 0 {
+                let end = start + duration
+                return .Err("clip '${clip.id}' has an invalid range [${start}, ${end}) or source in ${source_in}")
+            }
+            if clip.effects.len() > 0 {
+                let n = clip.effects.len()
+                return .Err("AAF export does not support clip effects (clip '${clip.id}' has ${n} effect(s))")
+            }
+            let speed_diff = clip.speed - 1.0
+            let abs_diff = if speed_diff < 0.0 { -speed_diff } else { speed_diff }
+            if abs_diff > 1e-9 {
+                return .Err("AAF export does not support speed changes (clip '${clip.id}' runs at ${clip.speed}x)")
+            }
+            let source: Option<widevideo.core.Source> = match clip.source_id {
+                Option.Some(id) => find_source(project.clone(), id.clone()),
+                Option.None => Option.None,
+            }
+            match source {
+                Option.Some(src) => {
+                    if is_generator_source(src.clone()) || src.is_title() {
+                        return .Err("AAF export does not support title/generator clip '${clip.id}' (source '${src.id}' has no media file)")
+                    }
+                },
+                Option.None => (),
+            }
+            let source_resource: Option<str> = match source {
+                Option.Some(src) => {
+                    let trimmed = std.text.trim(src.resource.clone())
+                    if trimmed.len() > 0 {
+                        Option.Some(trimmed.clone())
+                    } else {
+                        Option.None
+                    }
+                },
+                Option.None => Option.None,
+            }
+            let resource: str = match source_resource {
+                Option.Some(r) => r.clone(),
+                Option.None => {
+                    let clip_resource: Option<str> = match clip.resource {
+                        Option.Some(r) => {
+                            let t = std.text.trim(r.clone())
+                            if t.len() > 0 {
+                                Option.Some(t.clone())
+                            } else {
+                                Option.None
+                            }
+                        },
+                        Option.None => Option.None,
+                    }
+                    match clip_resource {
+                        Option.Some(r) => {
+                            if !is_generator_resource(r.clone()) {
+                                r.clone()
+                            } else {
+                                return .Err("AAF export does not support title/generator clip '${clip.id}' (it has no media file)")
+                            }
+                        },
+                        Option.None => {
+                            return .Err("AAF export does not support title/generator clip '${clip.id}' (it has no media file)")
+                        },
+                    }
+                },
+            }
+            let source_length: Option<i64> = match source {
+                Option.Some(src) => match src.length {
+                    Option.Some(frame) => {
+                        if frame.raw > 0 {
+                            Option.Some(frame.raw)
+                        } else {
+                            Option.None
+                        }
+                    },
+                    Option.None => Option.None,
+                },
+                Option.None => Option.None,
+            }
+            let needed = source_in + duration
+            let kind_code = media_kind_code(track.kind)
+            let media_kind = if is_video { "picture".clone() } else { "sound".clone() }
+            let existing = find_media(media.clone(), resource.clone(), kind_code)
+            let entry_index: u64 = match existing {
+                Option.Some(idx) => idx,
+                Option.None => {
+                    let initial_length = match source_length {
+                        Option.Some(len) => len,
+                        Option.None => needed,
+                    }
+                    let seed_base = "${project.id}/${media_kind}"
+                    media.push(MediaMob {
+                        resource: resource.clone(),
+                        kind: track.kind,
+                        name: media_name(source.clone(), resource.clone()),
+                        length_frames: initial_length,
+                        master: widevideo.host.aaf_util.mob_id("${seed_base}/master/${resource}"),
+                        file: widevideo.host.aaf_util.mob_id("${seed_base}/file/${resource}"),
+                        physical: widevideo.host.aaf_util.mob_id("${seed_base}/physical/${resource}"),
+                    })
+                    media.len() - 1
+                },
+            }
+            let src_len_zero = match source_length {
+                Option.Some(len) => len,
+                Option.None => 0,
+            }
+            media[entry_index].length_frames = max_i64(max_i64(media[entry_index].length_frames, src_len_zero), needed)
+            total_frames = max_i64(total_frames, start + duration)
+            clip_total += 1
+            planned_clips.push(PlannedClip {
+                clip_id: clip.id.clone(),
+                resource: resource.clone(),
+                start: start,
+                duration: duration,
+                source_in: source_in,
+            })
+        }
+        let fallback_name = if is_video {
+            "V${video_channel}"
+        } else {
+            let next_audio = planned_tracks_audio_count(planned_tracks.clone()) + 1
+            "A${next_audio}"
+        }
+        let trimmed_name = std.text.trim(track.name.clone())
+        let name = if trimmed_name.len() == 0 {
+            fallback_name.clone()
+        } else {
+            trimmed_name.clone()
+        }
+        planned_tracks.push(PlannedTrack {
+            name: name.clone(),
+            kind: track.kind,
+            channel: channel,
+            clips: planned_clips.clone(),
+        })
+    }
+
+    if project.markers.len() > 0 {
+        let n = project.markers.len()
+        warnings.push("${n} marker(s) are not exported; AAF export carries picture and sound only")
+    }
+    if project.guides.len() > 0 {
+        let n = project.guides.len()
+        warnings.push("${n} guide(s) are not exported; AAF export carries picture and sound only")
+    }
+
+    let raw_now = std.sys.Clock.wall().ns
+    let seconds: i64 = if raw_now > 0 { raw_now / 1000000000 } else { 0 }
+    let nanos: i64 = if raw_now > 0 { raw_now } else { 0 }
+    let timestamp_bytes = widevideo.host.aaf_store.enc_timestamp(widevideo.host.aaf_store.TimeStamp.from_unix_seconds(seconds))
+
+    media.sort_by { a, b =>
+        let first = std.text.cmp(a.resource.clone(), b.resource.clone())
+        if first == std.Ordering.Equal {
+            cmp_u8(media_kind_code(a.kind), media_kind_code(b.kind))
+        } else {
+            first
+        }
+    }
+
+    let media_objs: Vec<widevideo.host.aaf_store.Obj> = Vec.new()
+    let zero_id: Vec<u8> = Vec.filled(32, 0u8)
+    for i in 0..media.len() {
+        let info = media[i].clone()
+        let kind = info.kind
+        let is_video = kind == widevideo.core.TrackKind.Video
+        let edit_rate: (i64, i64) = if is_video {
+            (rate.num.to_i64(), rate.den.to_i64())
+        } else {
+            (widevideo.host.aaf_util.AAF_AUDIO_SAMPLE_RATE.to_i64(), 1)
+        }
+        let length_units = if is_video {
+            info.length_frames
+        } else {
+            widevideo.host.aaf_util.frame_to_samples(info.length_frames, rate)
+        }
+        let url = widevideo.host.aaf_util.path_to_url(info.resource.clone())
+        let file_name = match base_name(info.resource.clone()) {
+            Option.Some(n) => clean_title(n.clone()),
+            Option.None => info.name.clone(),
+        }
+        let import_descriptor = widevideo.host.aaf_store.Obj.new("ImportDescriptor".clone())?
+        let import_locators: Vec<widevideo.host.aaf_store.Obj> = Vec.new()
+        import_locators.push(network_locator(url.clone())?)
+        widevideo.host.aaf_store.Obj.put(mut import_descriptor, widevideo.host.aaf_store.PID_LOCATOR, widevideo.host.aaf_store.Value.StrongVec(import_locators.clone()))
+
+        let physical_slots: Vec<widevideo.host.aaf_store.Obj> = Vec.new()
+        physical_slots.push(timeline_slot(
+            1,
+            Option.None,
+            source_clip(kind, length_units, zero_id.clone(), 0, 0)?,
+            edit_rate,
+            1,
+        )?)
+        let physical_mob = mob("SourceMob".clone(), info.physical.clone(), file_name.clone(), physical_slots.clone(), timestamp_bytes.clone())?
+        widevideo.host.aaf_store.Obj.put(mut physical_mob, widevideo.host.aaf_store.PID_ESSENCE_DESCRIPTION, widevideo.host.aaf_store.Value.Strong(import_descriptor.clone()))
+        media_objs.push(physical_mob.clone())
+
+        let descriptor = if is_video {
+            video_descriptor(project.clone(), rate, length_units, url.clone())?
+        } else {
+            sound_descriptor(length_units, url.clone())?
+        }
+        let file_slots: Vec<widevideo.host.aaf_store.Obj> = Vec.new()
+        file_slots.push(timeline_slot(
+            1,
+            Option.None,
+            source_clip(kind, length_units, info.physical.clone(), 1, 0)?,
+            edit_rate,
+            1,
+        )?)
+        let file_mob = mob("SourceMob".clone(), info.file.clone(), info.name.clone(), file_slots.clone(), timestamp_bytes.clone())?
+        widevideo.host.aaf_store.Obj.put(mut file_mob, widevideo.host.aaf_store.PID_ESSENCE_DESCRIPTION, widevideo.host.aaf_store.Value.Strong(descriptor.clone()))
+        media_objs.push(file_mob.clone())
+
+        let master_slots: Vec<widevideo.host.aaf_store.Obj> = Vec.new()
+        master_slots.push(timeline_slot(
+            1,
+            Option.None,
+            source_clip(kind, length_units, info.file.clone(), 1, 0)?,
+            edit_rate,
+            1,
+        )?)
+        let master_mob = mob("MasterMob".clone(), info.master.clone(), info.name.clone(), master_slots.clone(), timestamp_bytes.clone())?
+        media_objs.push(master_mob.clone())
+    }
+
+    let composition_slots: Vec<widevideo.host.aaf_store.Obj> = Vec.new()
+    let timecode = widevideo.host.aaf_store.Obj.new("Timecode".clone())?
+    widevideo.host.aaf_store.Obj.put(mut timecode, widevideo.host.aaf_store.PID_DATA_DEFINITION, timecode_def_ref()?)
+    widevideo.host.aaf_store.Obj.put_i64(mut timecode, widevideo.host.aaf_store.PID_LENGTH, total_frames)
+    widevideo.host.aaf_store.Obj.put_i64(mut timecode, widevideo.host.aaf_store.PID_TC_START, 0)
+    let fps_u16 = widevideo.host.edl.nominal_frame_rate(rate).to_u16()
+    widevideo.host.aaf_store.Obj.put_data(mut timecode, widevideo.host.aaf_store.PID_TC_FPS, widevideo.host.aaf_store.enc_u16v(fps_u16))
+    widevideo.host.aaf_store.Obj.put_bool(mut timecode, widevideo.host.aaf_store.PID_TC_DROP, false)
+    composition_slots.push(timeline_slot(
+        1,
+        Option.Some("TC1".clone()),
+        timecode.clone(),
+        (rate.num.to_i64(), rate.den.to_i64()),
+        1,
+    )?)
+    let audio_slots: u64 = 0
+    for index in 0..planned_tracks.len() {
+        let planned = planned_tracks[index].clone()
+        let is_video = planned.kind == widevideo.core.TrackKind.Video
+        let unit_rate: (i64, i64) = if is_video {
+            (rate.num.to_i64(), rate.den.to_i64())
+        } else {
+            (widevideo.host.aaf_util.AAF_AUDIO_SAMPLE_RATE.to_i64(), 1)
+        }
+        let total_units = if is_video {
+            total_frames
+        } else {
+            widevideo.host.aaf_util.frame_to_samples(total_frames, rate)
+        }
+        let components: Vec<widevideo.host.aaf_store.Obj> = Vec.new()
+        let cursor: i64 = 0
+        let clips: Vec<PlannedClip> = planned.clips.clone()
+        clips.sort_by { a, b => cmp_i64(a.start, b.start) }
+        for ci in 0..clips.len() {
+            let clip = clips[ci].clone()
+            let start_units = if is_video {
+                clip.start
+            } else {
+                widevideo.host.aaf_util.frame_to_samples(clip.start, rate)
+            }
+            let end_units = if is_video {
+                clip.start + clip.duration
+            } else {
+                widevideo.host.aaf_util.frame_to_samples(clip.start + clip.duration, rate)
+            }
+            if start_units > cursor {
+                components.push(filler(planned.kind, start_units - cursor)?)
+            }
+            let length_units = end_units - start_units
+            if length_units <= 0 {
+                return .Err("clip '${clip.clip_id}' is shorter than one audio sample at 48 kHz")
+            }
+            let start_time_units = if is_video {
+                clip.source_in
+            } else {
+                widevideo.host.aaf_util.frame_to_samples(clip.source_in, rate)
+            }
+            let kind_code = media_kind_code(planned.kind)
+            let info_index = match find_media(media.clone(), clip.resource.clone(), kind_code) {
+                Option.Some(idx) => idx,
+                Option.None => return .Err("clip '${clip.clip_id}' has no media mob"),
+            }
+            let master_id = media[info_index].master.clone()
+            components.push(source_clip(planned.kind, length_units, master_id, 1, start_time_units)?)
+            cursor = end_units
+        }
+        if cursor < total_units {
+            components.push(filler(planned.kind, total_units - cursor)?)
+        }
+        let sequence = widevideo.host.aaf_store.Obj.new("Sequence".clone())?
+        widevideo.host.aaf_store.Obj.put(mut sequence, widevideo.host.aaf_store.PID_DATA_DEFINITION, data_def_ref(planned.kind)?)
+        widevideo.host.aaf_store.Obj.put_i64(mut sequence, widevideo.host.aaf_store.PID_LENGTH, total_units)
+        widevideo.host.aaf_store.Obj.put(mut sequence, widevideo.host.aaf_store.PID_COMPONENTS, widevideo.host.aaf_store.Value.StrongVec(components.clone()))
+        let track_number: u32 = if is_video {
+            planned.channel.to_u32()
+        } else {
+            audio_slots += 1
+            audio_slots.to_u32()
+        }
+        composition_slots.push(timeline_slot(
+            (index + 2).to_u32(),
+            Option.Some(planned.name.clone()),
+            sequence.clone(),
+            unit_rate,
+            track_number,
+        )?)
+    }
+
+    let composition_id = widevideo.host.aaf_util.mob_id("composition/${project.id}/${title}")
+    let composition = mob("CompositionMob".clone(), composition_id.clone(), title.clone(), composition_slots.clone(), timestamp_bytes.clone())?
+    widevideo.host.aaf_store.Obj.put_auid(mut composition, widevideo.host.aaf_store.PID_USAGE_CODE, widevideo.host.aaf_store.auid_of(AAF_USAGE_TOP_LEVEL.clone()))
+
+    let dictionary = widevideo.host.aaf_store.Obj.new("Dictionary".clone())?
+    let data_defs: Vec<widevideo.host.aaf_store.Obj> = Vec.new()
+    if video_used {
+        data_defs.push(definition("DataDefinition".clone(), widevideo.host.aaf_tables.DEF_DATADEF_PICTURE.clone(), "Picture".clone())?)
+    }
+    if audio_used {
+        data_defs.push(definition("DataDefinition".clone(), widevideo.host.aaf_tables.DEF_DATADEF_SOUND.clone(), "Sound".clone())?)
+    }
+    data_defs.push(definition("DataDefinition".clone(), widevideo.host.aaf_tables.DEF_DATADEF_TIMECODE.clone(), "Timecode".clone())?)
+    widevideo.host.aaf_store.Obj.put(mut dictionary, widevideo.host.aaf_store.PID_DATA_DEFINITIONS, widevideo.host.aaf_store.Value.StrongSet(data_defs.clone()))
+    if media.len() > 0 {
+        let container_defs: Vec<widevideo.host.aaf_store.Obj> = Vec.new()
+        container_defs.push(definition("ContainerDefinition".clone(), widevideo.host.aaf_tables.DEF_CONTAINERDEF_EXTERNAL.clone(), "External".clone())?)
+        widevideo.host.aaf_store.Obj.put(mut dictionary, widevideo.host.aaf_store.PID_CONTAINER_DEFINITIONS, widevideo.host.aaf_store.Value.StrongSet(container_defs.clone()))
+    }
+
+    let identification = widevideo.host.aaf_store.Obj.new("Identification".clone())?
+    widevideo.host.aaf_store.Obj.put_text(mut identification, widevideo.host.aaf_store.PID_COMPANY_NAME, "wide.video".clone())
+    widevideo.host.aaf_store.Obj.put_text(mut identification, widevideo.host.aaf_store.PID_PRODUCT_NAME, "wide.video".clone())
+    widevideo.host.aaf_store.Obj.put_text(mut identification, widevideo.host.aaf_store.PID_PRODUCT_VERSION_STRING, "0.2.0".clone())
+    widevideo.host.aaf_store.Obj.put_auid(mut identification, widevideo.host.aaf_store.PID_PRODUCT_ID, widevideo.host.aaf_util.hash16("wide.video/product".clone()))
+    widevideo.host.aaf_store.Obj.put_data(mut identification, widevideo.host.aaf_store.PID_DATE, timestamp_bytes.clone())
+    widevideo.host.aaf_store.Obj.put_auid(mut identification, widevideo.host.aaf_store.PID_GENERATION_AUID, widevideo.host.aaf_util.hash16("wide.video/generation/${project.id}/${title}/${nanos}"))
+    widevideo.host.aaf_store.Obj.put_text(mut identification, widevideo.host.aaf_store.PID_PLATFORM, "wide.video".clone())
+
+    let all_mobs: Vec<widevideo.host.aaf_store.Obj> = Vec.with_capacity(media_objs.len() + 1)
+    all_mobs.push(composition.clone())
+    for i in 0..media_objs.len() {
+        all_mobs.push(media_objs[i].clone())
+    }
+    let content = widevideo.host.aaf_store.Obj.new("ContentStorage".clone())?
+    widevideo.host.aaf_store.Obj.put(mut content, widevideo.host.aaf_store.PID_MOBS, widevideo.host.aaf_store.Value.StrongSet(all_mobs.clone()))
+
+    let header = widevideo.host.aaf_store.Obj.new("Header".clone())?
+    widevideo.host.aaf_store.Obj.put_data(mut header, widevideo.host.aaf_store.PID_BYTE_ORDER, widevideo.host.aaf_store.enc_u16v(0x4949))
+    widevideo.host.aaf_store.Obj.put_data(mut header, widevideo.host.aaf_store.PID_LAST_MODIFIED, timestamp_bytes.clone())
+    widevideo.host.aaf_store.Obj.put(mut header, widevideo.host.aaf_store.PID_CONTENT, widevideo.host.aaf_store.Value.Strong(content.clone()))
+    widevideo.host.aaf_store.Obj.put(mut header, widevideo.host.aaf_store.PID_DICTIONARY, widevideo.host.aaf_store.Value.Strong(dictionary.clone()))
+    widevideo.host.aaf_store.Obj.put_data(mut header, widevideo.host.aaf_store.PID_VERSION, widevideo.host.aaf_store.enc_version(1, 1))
+    let ident_list: Vec<widevideo.host.aaf_store.Obj> = Vec.new()
+    ident_list.push(identification.clone())
+    widevideo.host.aaf_store.Obj.put(mut header, widevideo.host.aaf_store.PID_IDENTIFICATION_LIST, widevideo.host.aaf_store.Value.StrongVec(ident_list.clone()))
+    widevideo.host.aaf_store.Obj.put_data(mut header, widevideo.host.aaf_store.PID_OBJECT_MODEL_VERSION, widevideo.host.aaf_store.enc_u32(1))
+    widevideo.host.aaf_store.Obj.put_auid(mut header, widevideo.host.aaf_store.PID_OPERATIONAL_PATTERN, widevideo.host.aaf_store.auid_of(AAF_EDIT_PROTOCOL.clone()))
+    let aaf = widevideo.host.aaf_store.write_file(header.clone())?
+
+    .Ok(AafResult {
+        aaf: aaf.clone(),
+        title: title.clone(),
+        frame_rate: rate,
+        duration_frames: total_frames,
+        compositions: 1,
+        masters: media.len(),
+        clips: clip_total,
+        tracks: planned_tracks.len(),
+        warnings: warnings.clone(),
+    })
+}

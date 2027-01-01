@@ -1,0 +1,1195 @@
+namespace widevideo.host.aaf_import
+
+// AAF Edit Protocol timeline import.
+// Port of crates/widevideo-host/src/aaf/import.rs.
+
+/// Prefix of bin source ids created for media files referenced by an AAF
+/// file that were not already in the bin.
+pub const AAF_IMPORT_SOURCE_PREFIX: str = "aaf-src-"
+/// Prefix of clip ids created by import_aaf.
+pub const AAF_IMPORT_CLIP_PREFIX: str = "aaf-"
+
+/// Result of importing an AAF composition into typed edit operations.
+@derive(Eq)
+pub struct AafImport {
+    pub title: str
+    pub fps: u32
+    pub operations: Vec<widevideo.core.Operation>
+    pub clips: u64
+    pub skipped: u64
+    pub sources_created: u64
+    pub tracks_created: u64
+    pub warnings: Vec<str>
+}
+
+fn cmp_i64(a: i64, b: i64) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+fn cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+fn clamp_i64(value: i64, lo: i64, hi: i64) -> i64 {
+    if value < lo { lo } else if value > hi { hi } else { value }
+}
+
+fn weak_key(obj: widevideo.host.aaf_store.Obj, pid_value: u16) -> Option<Vec<u8>> {
+    match widevideo.host.aaf_store.Obj.get(obj.clone(), pid_value) {
+        Option.Some(v) => match v {
+            widevideo.host.aaf_store.Value.Weak { path: _, key } => Option.Some(key.clone()),
+            _ => Option.None,
+        },
+        Option.None => Option.None,
+    }
+}
+
+fn weak_auid(obj: widevideo.host.aaf_store.Obj, pid_value: u16) -> Option<Vec<u8>> {
+    let key = match weak_key(obj.clone(), pid_value) {
+        Option.Some(k) => k.clone(),
+        Option.None => return Option.None,
+    }
+    if key.len() < 16 {
+        return Option.None
+    }
+    let out: Vec<u8> = Vec.with_capacity(16)
+    for i in 0..16 {
+        out.push(key[i])
+    }
+    Option.Some(out.clone())
+}
+
+/// The picture/sound/timecode kind named by a component's DataDefinition.
+fn data_def_kind(component: widevideo.host.aaf_store.Obj) -> Option<widevideo.core.TrackKind> {
+    let auid = match weak_auid(component.clone(), widevideo.host.aaf_store.PID_DATA_DEFINITION) {
+        Option.Some(a) => a.clone(),
+        Option.None => return Option.None,
+    }
+    if auid == widevideo.host.aaf_store.auid_of(widevideo.host.aaf_tables.DEF_DATADEF_PICTURE.clone()) {
+        Option.Some(widevideo.core.TrackKind.Video)
+    } else if auid == widevideo.host.aaf_store.auid_of(widevideo.host.aaf_tables.DEF_DATADEF_SOUND.clone()) {
+        Option.Some(widevideo.core.TrackKind.Audio)
+    } else {
+        Option.None
+    }
+}
+
+fn last_component(path: str) -> str {
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            cut = i + 1
+        }
+        i += 1
+    }
+    path[cut..path.len()].clone()
+}
+
+fn source_basename_lower(resource: str) -> str {
+    let trimmed = std.text.trim(resource.clone())
+    let base = last_component(trimmed.clone())
+    std.text.lower(base.clone())
+}
+
+fn non_empty_text(obj: widevideo.host.aaf_store.Obj, pid_value: u16) -> Option<str> {
+    match widevideo.host.aaf_store.Obj.text(obj.clone(), pid_value) {
+        Option.Some(text) => {
+            let t = std.text.trim(text.clone())
+            if t.len() > 0 {
+                Option.Some(t.clone())
+            } else {
+                Option.None
+            }
+        },
+        Option.None => Option.None,
+    }
+}
+
+fn is_zero_id(id: Vec<u8>) -> bool {
+    if id.len() != 32 {
+        return false
+    }
+    for i in 0..32 {
+        if id[i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn find_mob(mobs: Vec<(Vec<u8>, widevideo.host.aaf_store.Obj)>, id: Vec<u8>) -> Option<widevideo.host.aaf_store.Obj> {
+    for i in 0..mobs.len() {
+        if mobs[i].0 == id {
+            return Option.Some(mobs[i].1.clone())
+        }
+    }
+    Option.None
+}
+
+/// Find the NetworkLocator URL and mob name behind a SourceID by walking the
+/// mob graph.
+fn source_media(
+    mobs: Vec<(Vec<u8>, widevideo.host.aaf_store.Obj)>,
+    source_id: Vec<u8>,
+    slot_id: u32,
+) -> (Option<str>, Option<str>) {
+    let current = source_id.clone()
+    let current_slot: u32 = if slot_id > 1 { slot_id } else { 1 }
+    let name: Option<str> = Option.None
+    let round: u64 = 0
+    while round < 8 {
+        if is_zero_id(current.clone()) {
+            break
+        }
+        let mob = match find_mob(mobs.clone(), current.clone()) {
+            Option.Some(m) => m.clone(),
+            Option.None => break,
+        }
+        if name.is_none() {
+            name = non_empty_text(mob.clone(), widevideo.host.aaf_store.PID_MOB_NAME)
+        }
+        match widevideo.host.aaf_store.Obj.strong(mob.clone(), widevideo.host.aaf_store.PID_ESSENCE_DESCRIPTION) {
+            Option.Some(descriptor) => {
+                let locators = widevideo.host.aaf_store.Obj.objs(descriptor.clone(), widevideo.host.aaf_store.PID_LOCATOR)
+                let found: Option<str> = Option.None
+                for li in 0..locators.len() {
+                    if found.is_none() && widevideo.host.aaf_store.Obj.is_a(locators[li].clone(), "NetworkLocator".clone()) {
+                        match non_empty_text(locators[li].clone(), widevideo.host.aaf_store.PID_URL_STRING) {
+                            Option.Some(url) => found = Option.Some(url.clone()),
+                            Option.None => (),
+                        }
+                    }
+                }
+                match found {
+                    Option.Some(url) => return (Option.Some(url.clone()), name.clone()),
+                    Option.None => (),
+                }
+            },
+            Option.None => (),
+        }
+        let slots = widevideo.host.aaf_store.Obj.objs(mob.clone(), widevideo.host.aaf_store.PID_SLOTS)
+        if slots.is_empty() {
+            break
+        }
+        let matched: Option<widevideo.host.aaf_store.Obj> = Option.None
+        for si in 0..slots.len() {
+            if matched.is_none() {
+                match widevideo.host.aaf_store.Obj.u32(slots[si].clone(), widevideo.host.aaf_store.PID_SLOT_ID) {
+                    Option.Some(slot_num) => {
+                        if slot_num == current_slot {
+                            matched = Option.Some(slots[si].clone())
+                        }
+                    },
+                    Option.None => (),
+                }
+            }
+        }
+        let slot = match matched {
+            Option.Some(s) => s.clone(),
+            Option.None => slots[0].clone(),
+        }
+        let segment = match widevideo.host.aaf_store.Obj.strong(slot.clone(), widevideo.host.aaf_store.PID_SEGMENT) {
+            Option.Some(s) => s.clone(),
+            Option.None => break,
+        }
+        let next = match widevideo.host.aaf_store.Obj.mob_id(segment.clone(), widevideo.host.aaf_store.PID_SOURCE_ID) {
+            Option.Some(n) => n.clone(),
+            Option.None => break,
+        }
+        current = next
+        let raw_next_slot = match widevideo.host.aaf_store.Obj.u32(segment.clone(), widevideo.host.aaf_store.PID_SOURCE_MOB_SLOT_ID) {
+            Option.Some(v) => v,
+            Option.None => 1,
+        }
+        current_slot = if raw_next_slot > 1 { raw_next_slot } else { 1 }
+        round += 1
+    }
+    (Option.None, name.clone())
+}
+
+struct RawSlot {
+    kind: widevideo.core.TrackKind
+    slot_name: Option<str>
+    clips: Vec<RawClip>
+}
+
+struct RawClip {
+    start: i64
+    duration: i64
+    source_in: i64
+    source_id: Vec<u8>
+    source_slot: u32
+    source_name: Option<str>
+}
+
+struct UnitClip {
+    start_units: i64
+    length_units: i64
+    source_in_units: i64
+    source_id: Vec<u8>
+    source_slot: u32
+    source_name: Option<str>
+}
+
+struct OpInfo {
+    name: str
+    time_warp: bool
+}
+
+struct SlotWalker {
+    kind: widevideo.core.TrackKind
+    mobs: Vec<(Vec<u8>, widevideo.host.aaf_store.Obj)>
+    op_index: Vec<(Vec<u8>, OpInfo)>
+    slot_label: str
+    clips: Vec<UnitClip>
+    cursor: i64
+}
+
+/// Map each OperationDefinition's Identification AUID to its name and
+/// time-warp flag.
+fn operation_index(header: widevideo.host.aaf_store.Obj) -> Vec<(Vec<u8>, OpInfo)> {
+    let index: Vec<(Vec<u8>, OpInfo)> = Vec.new()
+    let dictionary = match widevideo.host.aaf_store.Obj.strong(header.clone(), widevideo.host.aaf_store.PID_DICTIONARY) {
+        Option.Some(d) => d.clone(),
+        Option.None => return index.clone(),
+    }
+    let defs = widevideo.host.aaf_store.Obj.objs(dictionary.clone(), widevideo.host.aaf_store.PID_OPERATION_DEFINITIONS)
+    for i in 0..defs.len() {
+        let def = defs[i].clone()
+        let data = match widevideo.host.aaf_store.Obj.data(def.clone(), widevideo.host.aaf_store.PID_IDENTIFICATION) {
+            Option.Some(d) => d.clone(),
+            Option.None => continue,
+        }
+        if data.len() < 16 {
+            continue
+        }
+        let key: Vec<u8> = Vec.with_capacity(16)
+        for k in 0..16 {
+            key.push(data[k])
+        }
+        let name = match non_empty_text(def.clone(), widevideo.host.aaf_store.PID_NAME) {
+            Option.Some(n) => n.clone(),
+            Option.None => "unknown operation".clone(),
+        }
+        let time_warp = match widevideo.host.aaf_store.Obj.u8(def.clone(), widevideo.host.aaf_store.PID_OPDEF_IS_TIME_WARP) {
+            Option.Some(v) => v != 0u8,
+            Option.None => false,
+        }
+        index.push((key.clone(), OpInfo { name: name.clone(), time_warp: time_warp }))
+    }
+    index.clone()
+}
+
+fn walker_operation_info(walker: SlotWalker, component: widevideo.host.aaf_store.Obj) -> OpInfo {
+    let key = match weak_key(component.clone(), widevideo.host.aaf_store.PID_OPERATION) {
+        Option.Some(k) => k.clone(),
+        Option.None => return OpInfo { name: "unknown operation".clone(), time_warp: false },
+    }
+    if key.len() < 16 {
+        return OpInfo { name: "unknown operation".clone(), time_warp: false }
+    }
+    let auid: Vec<u8> = Vec.with_capacity(16)
+    for i in 0..16 {
+        auid.push(key[i])
+    }
+    for i in 0..walker.op_index.len() {
+        if walker.op_index[i].0 == auid {
+            return walker.op_index[i].1.clone()
+        }
+    }
+    OpInfo { name: "unknown operation".clone(), time_warp: false }
+}
+
+fn trim_last_clip(mut walker: SlotWalker, cut_units: i64) {
+    if walker.clips.is_empty() {
+        return
+    }
+    let idx = walker.clips.len() - 1
+    let last = walker.clips[idx].clone()
+    if last.start_units + last.length_units <= cut_units {
+        return
+    }
+    let new_length = cut_units - last.start_units
+    if new_length <= 0 {
+        match walker.clips.try_pop() {
+            Option.Some(_) => (),
+            Option.None => (),
+        }
+    } else {
+        walker.clips[idx].length_units = new_length
+    }
+}
+
+fn flatten_transition(
+    mut walker: SlotWalker,
+    component: widevideo.host.aaf_store.Obj,
+    mut pending: i64,
+    mut warnings: Vec<str>,
+    mut skipped: u64,
+) {
+    let raw_length = match widevideo.host.aaf_store.Obj.i64(component.clone(), widevideo.host.aaf_store.PID_LENGTH) {
+        Option.Some(v) => v,
+        Option.None => 0,
+    }
+    let length = if raw_length > 0 { raw_length } else { 0 }
+    let raw_cut = match widevideo.host.aaf_store.Obj.i64(component.clone(), widevideo.host.aaf_store.PID_CUT_POINT) {
+        Option.Some(v) => v,
+        Option.None => 0,
+    }
+    let cut_point = clamp_i64(raw_cut, 0, length)
+    if length > 0 {
+        let raw_cut_pos = walker.cursor - length + cut_point
+        let cut = if raw_cut_pos > 0 { raw_cut_pos } else { 0 }
+        let mut_ends: bool = false
+        if !walker.clips.is_empty() {
+            let last = walker.clips[walker.clips.len() - 1].clone()
+            mut_ends = last.start_units + last.length_units == walker.cursor
+        }
+        if mut_ends {
+            trim_last_clip(mut walker, cut)
+        }
+        walker.cursor = cut
+        pending += cut_point
+    }
+    skipped += 1
+    let label = walker.slot_label.clone()
+    warnings.push("transition on slot '${label}' is not supported; replaced with a hard cut at cut point ${cut_point} of ${length} edit units")
+}
+
+fn walk_sequence(
+    mut walker: SlotWalker,
+    sequence: widevideo.host.aaf_store.Obj,
+    head_trim: i64,
+    mut warnings: Vec<str>,
+    mut skipped: u64,
+) {
+    let pending: i64 = if head_trim > 0 { head_trim } else { 0 }
+    let components = widevideo.host.aaf_store.Obj.objs(sequence.clone(), widevideo.host.aaf_store.PID_COMPONENTS)
+    for i in 0..components.len() {
+        let component = components[i].clone()
+        if widevideo.host.aaf_store.Obj.is_a(component.clone(), "Transition".clone()) {
+            flatten_transition(mut walker, component.clone(), mut pending, mut warnings, mut skipped)
+            continue
+        }
+        let trim = pending
+        pending = 0
+        walk_segment(mut walker, component.clone(), trim, mut warnings, mut skipped)
+    }
+}
+
+fn walk_source_clip(
+    mut walker: SlotWalker,
+    component: widevideo.host.aaf_store.Obj,
+    head_trim: i64,
+    mut warnings: Vec<str>,
+    mut skipped: u64,
+) {
+    let raw_length = match widevideo.host.aaf_store.Obj.i64(component.clone(), widevideo.host.aaf_store.PID_LENGTH) {
+        Option.Some(v) => v,
+        Option.None => 0,
+    }
+    let length = if raw_length > 0 { raw_length } else { 0 }
+    let trim = clamp_i64(head_trim, 0, length)
+    let effective = length - trim
+    let start_units = walker.cursor
+    walker.cursor += effective
+    if effective <= 0 {
+        if length == 0 {
+            let label = walker.slot_label.clone()
+            warnings.push("a zero-length clip on slot '${label}' was ignored")
+        }
+        return
+    }
+    let unit_kind = match data_def_kind(component.clone()) {
+        Option.Some(k) => k,
+        Option.None => walker.kind,
+    }
+    if unit_kind != walker.kind {
+        skipped += 1
+        warnings.push("a clip whose data definition does not match its track slot was skipped")
+        return
+    }
+    let raw_start = match widevideo.host.aaf_store.Obj.i64(component.clone(), widevideo.host.aaf_store.PID_START_TIME) {
+        Option.Some(v) => v,
+        Option.None => 0,
+    }
+    let clamped = if raw_start > 0 { raw_start } else { 0 }
+    let max_i64_value: i64 = 9223372036854775807
+    let source_in_units = if clamped > max_i64_value - trim { max_i64_value } else { clamped + trim }
+    let source_id = match widevideo.host.aaf_store.Obj.mob_id(component.clone(), widevideo.host.aaf_store.PID_SOURCE_ID) {
+        Option.Some(v) => v.clone(),
+        Option.None => Vec.filled(32, 0u8),
+    }
+    let source_slot = match widevideo.host.aaf_store.Obj.u32(component.clone(), widevideo.host.aaf_store.PID_SOURCE_MOB_SLOT_ID) {
+        Option.Some(v) => v,
+        Option.None => 1,
+    }
+    let pair = source_media(walker.mobs.clone(), source_id.clone(), source_slot)
+    let source_name = pair.1.clone()
+    walker.clips.push(UnitClip {
+        start_units: start_units,
+        length_units: effective,
+        source_in_units: source_in_units,
+        source_id: source_id.clone(),
+        source_slot: source_slot,
+        source_name: source_name.clone(),
+    })
+}
+
+fn walk_operation_group(
+    mut walker: SlotWalker,
+    component: widevideo.host.aaf_store.Obj,
+    head_trim: i64,
+    mut warnings: Vec<str>,
+    mut skipped: u64,
+) {
+    let raw_length = match widevideo.host.aaf_store.Obj.i64(component.clone(), widevideo.host.aaf_store.PID_LENGTH) {
+        Option.Some(v) => v,
+        Option.None => 0,
+    }
+    let length = if raw_length > 0 { raw_length } else { 0 }
+    let trim = clamp_i64(head_trim, 0, length)
+    let effective = length - trim
+    let info = walker_operation_info(walker.clone(), component.clone())
+    let inputs = widevideo.host.aaf_store.Obj.objs(component.clone(), widevideo.host.aaf_store.PID_INPUT_SEGMENTS)
+    if inputs.len() == 1 && !info.time_warp {
+        let input = inputs[0].clone()
+        let input_length = match widevideo.host.aaf_store.Obj.i64(input.clone(), widevideo.host.aaf_store.PID_LENGTH) {
+            Option.Some(v) => v,
+            Option.None => -1,
+        }
+        if input_length == length {
+            skipped += 1
+            let label = walker.slot_label.clone()
+            warnings.push("effect '${info.name}' on slot '${label}' is not supported; its input segment was imported without the effect")
+            walk_segment(mut walker, input.clone(), trim, mut warnings, mut skipped)
+            return
+        }
+    }
+    let reason = if inputs.len() != 1 {
+        "${inputs.len()} input segments"
+    } else if info.time_warp {
+        "time warp".clone()
+    } else {
+        "input length differs from effect length".clone()
+    }
+    skipped += 1
+    let label = walker.slot_label.clone()
+    warnings.push("effect '${info.name}' on slot '${label}' is not supported (${reason}) and was skipped")
+    walker.cursor += effective
+}
+
+fn walk_segment(
+    mut walker: SlotWalker,
+    component: widevideo.host.aaf_store.Obj,
+    head_trim: i64,
+    mut warnings: Vec<str>,
+    mut skipped: u64,
+) {
+    if widevideo.host.aaf_store.Obj.is_a(component.clone(), "Filler".clone()) {
+        let raw_length = match widevideo.host.aaf_store.Obj.i64(component.clone(), widevideo.host.aaf_store.PID_LENGTH) {
+            Option.Some(v) => v,
+            Option.None => 0,
+        }
+        let length = if raw_length > 0 { raw_length } else { 0 }
+        let trim = clamp_i64(head_trim, 0, length)
+        walker.cursor += length - trim
+        return
+    }
+    if widevideo.host.aaf_store.Obj.is_a(component.clone(), "SourceClip".clone()) {
+        walk_source_clip(mut walker, component.clone(), head_trim, mut warnings, mut skipped)
+        return
+    }
+    if widevideo.host.aaf_store.Obj.is_a(component.clone(), "Sequence".clone()) {
+        walk_sequence(mut walker, component.clone(), head_trim, mut warnings, mut skipped)
+        return
+    }
+    if widevideo.host.aaf_store.Obj.is_a(component.clone(), "OperationGroup".clone()) {
+        walk_operation_group(mut walker, component.clone(), head_trim, mut warnings, mut skipped)
+        return
+    }
+    let raw_length = match widevideo.host.aaf_store.Obj.i64(component.clone(), widevideo.host.aaf_store.PID_LENGTH) {
+        Option.Some(v) => v,
+        Option.None => 0,
+    }
+    let length = if raw_length > 0 { raw_length } else { 0 }
+    let trim = clamp_i64(head_trim, 0, length)
+    walker.cursor += length - trim
+    skipped += 1
+    let class = match widevideo.host.aaf_store.Obj.class_name(component.clone()) {
+        Option.Some(c) => c.clone(),
+        Option.None => "Unknown".clone(),
+    }
+    warnings.push("component ${class} is not supported and was skipped")
+}
+
+fn finish_walker(
+    walker: SlotWalker,
+    edit_rate: (i64, i64),
+    project_rate: widevideo.core.FrameRate,
+    mut warnings: Vec<str>,
+    mut skipped: u64,
+) -> Vec<RawClip> {
+    let out: Vec<RawClip> = Vec.new()
+    for i in 0..walker.clips.len() {
+        let unit = walker.clips[i].clone()
+        let start = match widevideo.host.aaf_util.units_to_frames(unit.start_units, edit_rate, project_rate) {
+            Option.Some(v) => v,
+            Option.None => {
+                skipped += 1
+                warnings.push("a clip has an invalid edit rate and was skipped")
+                continue
+            },
+        }
+        let end = match widevideo.host.aaf_util.units_to_frames(unit.start_units + unit.length_units, edit_rate, project_rate) {
+            Option.Some(v) => v,
+            Option.None => {
+                skipped += 1
+                warnings.push("a clip has an invalid edit rate and was skipped")
+                continue
+            },
+        }
+        let duration = end - start
+        if duration <= 0 {
+            warnings.push("a zero-length clip on slot '${walker.slot_label}' was ignored")
+            continue
+        }
+        let source_in = match widevideo.host.aaf_util.units_to_frames(unit.source_in_units, edit_rate, project_rate) {
+            Option.Some(v) => v,
+            Option.None => {
+                skipped += 1
+                warnings.push("a clip has an invalid source in point and was skipped")
+                continue
+            },
+        }
+        out.push(RawClip {
+            start: start,
+            duration: duration,
+            source_in: source_in,
+            source_id: unit.source_id.clone(),
+            source_slot: unit.source_slot,
+            source_name: unit.source_name.clone(),
+        })
+    }
+    out.clone()
+}
+
+struct Ready {
+    raw: RawClip
+    kind: widevideo.core.TrackKind
+    channel_index: u64
+    source_id: str
+    track_id: str
+    order: u64
+}
+
+fn join_warnings(warnings: Vec<str>) -> str {
+    let joined = ""
+    for i in 0..warnings.len() {
+        if i > 0 {
+            joined.push("; ")
+        }
+        joined.push(warnings[i].clone())
+    }
+    joined.clone()
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path.clone())?)
+    } catch {
+        _ => .None,
+    }
+    match st {
+        Option.Some(s) => match s.kind {
+            .File => true,
+            _ => false,
+        },
+        Option.None => false,
+    }
+}
+
+fn is_absolute_path(path: str) -> bool {
+    if path.len() == 0 {
+        return false
+    }
+    let first = path.byte(0)
+    if first == 47 || first == 92 {
+        return true
+    }
+    if path.len() >= 3 && path.byte(1) == 58 && (path.byte(2) == 92 || path.byte(2) == 47) {
+        return true
+    }
+    false
+}
+
+fn file_name_opt(path: str) -> Option<str> {
+    let name = last_component(path.clone())
+    if name.len() == 0 || name == "." || name == ".." {
+        return Option.None
+    }
+    Option.Some(name.clone())
+}
+
+fn source_id_taken(project: widevideo.core.Project, new_sources: Vec<widevideo.core.Source>, id: str) -> bool {
+    for i in 0..project.bin.len() {
+        if project.bin[i].id == id {
+            return true
+        }
+    }
+    for i in 0..new_sources.len() {
+        if new_sources[i].id == id {
+            return true
+        }
+    }
+    false
+}
+
+fn find_bin_match(
+    project: widevideo.core.Project,
+    new_sources: Vec<widevideo.core.Source>,
+    candidate_paths: Vec<str>,
+    basenames: Vec<str>,
+) -> Option<str> {
+    for i in 0..project.bin.len() {
+        let src = project.bin[i].clone()
+        let resource = std.text.trim(src.resource.clone())
+        if resource.len() > 0 {
+            let resource_lower = std.text.lower(widevideo.host.edl.normalise_resource(resource.clone()))
+            let mut_matches: bool = false
+            for ci in 0..candidate_paths.len() {
+                if candidate_paths[ci] == resource_lower {
+                    mut_matches = true
+                }
+            }
+            let base_lower = source_basename_lower(resource.clone())
+            for bi in 0..basenames.len() {
+                if basenames[bi] == base_lower {
+                    mut_matches = true
+                }
+            }
+            if mut_matches {
+                return Option.Some(src.id.clone())
+            }
+        }
+    }
+    for i in 0..new_sources.len() {
+        let src = new_sources[i].clone()
+        let resource = std.text.trim(src.resource.clone())
+        if resource.len() > 0 {
+            let resource_lower = std.text.lower(widevideo.host.edl.normalise_resource(resource.clone()))
+            let mut_matches: bool = false
+            for ci in 0..candidate_paths.len() {
+                if candidate_paths[ci] == resource_lower {
+                    mut_matches = true
+                }
+            }
+            let base_lower = source_basename_lower(resource.clone())
+            for bi in 0..basenames.len() {
+                if basenames[bi] == base_lower {
+                    mut_matches = true
+                }
+            }
+            if mut_matches {
+                return Option.Some(src.id.clone())
+            }
+        }
+    }
+    Option.None
+}
+
+fn resolve_media_source(
+    project: widevideo.core.Project,
+    mut new_sources: Vec<widevideo.core.Source>,
+    mut next_source: u64,
+    url: Option<str>,
+    mob_name: str,
+    needed_frames: i64,
+    base_dir: Option<str>,
+    mut warnings: Vec<str>,
+) -> Option<str> needs { std.sys.Fs } {
+    let searched: Option<str> = Option.None
+    let display_path: Option<str> = Option.None
+    match url {
+        Option.Some(url_value) => {
+            let path = match widevideo.host.aaf_util.url_to_path(url_value.clone()) {
+                Option.Some(p) => p.clone(),
+                Option.None => {
+                    warnings.push("clip '${mob_name}': media URL '${url_value}' is not a local file and was skipped")
+                    return Option.None
+                },
+            }
+            let candidate_paths: Vec<str> = Vec.new()
+            candidate_paths.push(std.text.lower(widevideo.host.edl.normalise_resource(url_value.clone())))
+            candidate_paths.push(std.text.lower(widevideo.host.edl.normalise_resource(path.clone())))
+            let basenames: Vec<str> = Vec.new()
+            let first_base = source_basename_lower(path.clone())
+            if first_base.len() > 0 {
+                basenames.push(first_base.clone())
+            }
+            if !std.text.starts_with(url_value.clone(), "file:".clone()) {
+                let second_base = source_basename_lower(url_value.clone())
+                if second_base.len() > 0 {
+                    basenames.push(second_base.clone())
+                }
+            }
+            match find_bin_match(project.clone(), new_sources.clone(), candidate_paths.clone(), basenames.clone()) {
+                Option.Some(id) => return Option.Some(id.clone()),
+                Option.None => (),
+            }
+            let raw = std.path.normalize(path.clone())
+            let candidate = if is_absolute_path(raw.clone()) {
+                raw.clone()
+            } else {
+                match base_dir {
+                    Option.Some(dir) => std.path.join(dir.clone(), raw.clone()),
+                    Option.None => raw.clone(),
+                }
+            }
+            searched = Option.Some(candidate.clone())
+            let existing: Option<str> = if is_file(raw.clone()) {
+                Option.Some(raw.clone())
+            } else if is_file(candidate.clone()) {
+                Option.Some(candidate.clone())
+            } else {
+                Option.None
+            }
+            match existing {
+                Option.Some(found_path) => {
+                    let stored = found_path.clone()
+                    let id = "aaf-src-${next_source}"
+                    while source_id_taken(project.clone(), new_sources.clone(), id.clone()) {
+                        next_source += 1
+                        id = "aaf-src-${next_source}"
+                    }
+                    next_source += 1
+                    let trimmed_mob = std.text.trim(mob_name.clone())
+                    let caption: Option<str> = if trimmed_mob.len() > 0 {
+                        Option.Some(mob_name.clone())
+                    } else {
+                        file_name_opt(found_path.clone())
+                    }
+                    let length = if needed_frames > 1 { needed_frames } else { 1 }
+                    new_sources.push(widevideo.core.Source {
+                        id: id.clone(),
+                        service: "avformat-novalidate".clone(),
+                        resource: stored.clone(),
+                        length: Option.Some(widevideo.core.Frame.new(length)),
+                        caption: caption.clone(),
+                        hash: Option.None,
+                        extra: Map.new(),
+                        title: Option.None,
+                    })
+                    return Option.Some(id.clone())
+                },
+                Option.None => (),
+            }
+            display_path = Option.Some(path.clone())
+        },
+        Option.None => (),
+    }
+    let trimmed_mob_name = std.text.trim(mob_name.clone())
+    if trimmed_mob_name.len() > 0 {
+        for i in 0..project.bin.len() {
+            if widevideo.host.edl.matches_clip_name(project.bin[i].clone(), mob_name.clone()) {
+                return Option.Some(project.bin[i].id.clone())
+            }
+        }
+        for i in 0..new_sources.len() {
+            if widevideo.host.edl.matches_clip_name(new_sources[i].clone(), mob_name.clone()) {
+                return Option.Some(new_sources[i].id.clone())
+            }
+        }
+    }
+    let where_text = match searched {
+        Option.Some(p) => "media file '${p}'",
+        Option.None => match display_path {
+            Option.Some(p) => "media file '${p}'",
+            Option.None => "the source media".clone(),
+        },
+    }
+    warnings.push("clip '${mob_name}': ${where_text} was not found and no bin source matches; skipped")
+    Option.None
+}
+
+fn pad3(n: u64) -> str {
+    let digits = "${n}"
+    let out = ""
+    let pad: u64 = if digits.len() < 3 { 3 - digits.len() } else { 0 }
+    let i: u64 = 0
+    while i < pad {
+        out.push("0")
+        i += 1
+    }
+    out.push(digits.clone())
+    out.clone()
+}
+
+/// Import the first (preferring top-level) composition in an AAF file as typed
+/// operations for project.
+pub fn import_aaf(
+    project: widevideo.core.Project,
+    bytes: [u8],
+    base_dir: Option<str>,
+) -> Result<AafImport, str> needs { std.sys.Fs } {
+    let root = match widevideo.host.aaf_store.read_file(bytes) {
+        .Ok(o) => o.clone(),
+        .Err(err) => return .Err("not a valid AAF file: ${err}"),
+    }
+    let header = match widevideo.host.aaf_store.Obj.strong(root.clone(), widevideo.host.aaf_store.PID_ROOT_HEADER) {
+        Option.Some(h) => h.clone(),
+        Option.None => return .Err("not a valid AAF file: no Header object".clone()),
+    }
+    let header_class = match widevideo.host.aaf_store.Obj.class_name(header.clone()) {
+        Option.Some(c) => c.clone(),
+        Option.None => "".clone(),
+    }
+    if header_class != "Header" {
+        return .Err("not a valid AAF file: root has no Header".clone())
+    }
+    let content = match widevideo.host.aaf_store.Obj.strong(header.clone(), widevideo.host.aaf_store.PID_CONTENT) {
+        Option.Some(c) => c.clone(),
+        Option.None => return .Err("not a valid AAF file: Header has no ContentStorage".clone()),
+    }
+
+    let mobs: Vec<(Vec<u8>, widevideo.host.aaf_store.Obj)> = Vec.new()
+    let compositions: Vec<widevideo.host.aaf_store.Obj> = Vec.new()
+    let content_mobs = widevideo.host.aaf_store.Obj.objs(content.clone(), widevideo.host.aaf_store.PID_MOBS)
+    for i in 0..content_mobs.len() {
+        let mob = content_mobs[i].clone()
+        match widevideo.host.aaf_store.Obj.mob_id(mob.clone(), widevideo.host.aaf_store.PID_MOB_ID) {
+            Option.Some(id) => mobs.push((id.clone(), mob.clone())),
+            Option.None => (),
+        }
+        if widevideo.host.aaf_store.Obj.is_a(mob.clone(), "CompositionMob".clone()) {
+            compositions.push(mob.clone())
+        }
+    }
+    let warnings: Vec<str> = Vec.new()
+    let top_level = widevideo.host.aaf_store.auid_of(widevideo.host.aaf_export.AAF_USAGE_TOP_LEVEL.clone())
+    let chosen: Option<widevideo.host.aaf_store.Obj> = Option.None
+    for i in 0..compositions.len() {
+        match widevideo.host.aaf_store.Obj.auid(compositions[i].clone(), widevideo.host.aaf_store.PID_USAGE_CODE) {
+            Option.Some(a) => if a == top_level {
+                chosen = Option.Some(compositions[i].clone())
+                break
+            },
+            Option.None => (),
+        }
+    }
+    let composition = match chosen {
+        Option.Some(c) => c.clone(),
+        Option.None => {
+            if compositions.len() == 0 {
+                return .Err("AAF file contains no CompositionMob to import".clone())
+            }
+            compositions[0].clone()
+        },
+    }
+    if compositions.len() > 1 {
+        let n = compositions.len()
+        warnings.push("AAF file contains ${n} compositions; only one was imported")
+    }
+    let title = match non_empty_text(composition.clone(), widevideo.host.aaf_store.PID_MOB_NAME) {
+        Option.Some(t) => t.clone(),
+        Option.None => "Imported AAF".clone(),
+    }
+    let project_fps = widevideo.host.edl.nominal_frame_rate(project.profile.frame_rate)
+    let project_rate = (project.profile.frame_rate.num.to_i64(), project.profile.frame_rate.den.to_i64())
+
+    let raw_slots: Vec<RawSlot> = Vec.new()
+    let skipped: u64 = 0
+    let op_index = operation_index(header.clone())
+    let comp_slots = widevideo.host.aaf_store.Obj.objs(composition.clone(), widevideo.host.aaf_store.PID_SLOTS)
+    for si in 0..comp_slots.len() {
+        let slot = comp_slots[si].clone()
+        let segment = match widevideo.host.aaf_store.Obj.strong(slot.clone(), widevideo.host.aaf_store.PID_SEGMENT) {
+            Option.Some(s) => s.clone(),
+            Option.None => continue,
+        }
+        if widevideo.host.aaf_store.Obj.is_a(segment.clone(), "Timecode".clone()) {
+            continue
+        }
+        let mut_kind: Option<widevideo.core.TrackKind> = data_def_kind(segment.clone())
+        if mut_kind.is_none() {
+            match widevideo.host.aaf_store.Obj.strong(segment.clone(), widevideo.host.aaf_store.PID_SEGMENT) {
+                Option.Some(inner) => mut_kind = data_def_kind(inner.clone()),
+                Option.None => (),
+            }
+        }
+        if mut_kind.is_none() {
+            mut_kind = data_def_kind(segment.clone())
+        }
+        let kind = match mut_kind {
+            Option.Some(k) => k,
+            Option.None => {
+                let slot_id = match widevideo.host.aaf_store.Obj.u32(slot.clone(), widevideo.host.aaf_store.PID_SLOT_ID) {
+                    Option.Some(v) => v,
+                    Option.None => 0u32,
+                }
+                warnings.push("mob slot ${slot_id} has no picture or sound data definition and was skipped")
+                continue
+            },
+        }
+        let default_rate: (i64, i64) = if kind == widevideo.core.TrackKind.Video {
+            project_rate
+        } else {
+            (widevideo.host.aaf_util.AAF_AUDIO_SAMPLE_RATE.to_i64(), 1)
+        }
+        let edit_rate = match widevideo.host.aaf_store.Obj.rational(slot.clone(), widevideo.host.aaf_store.PID_EDIT_RATE) {
+            Option.Some(r) => if r.0 > 0 && r.1 > 0 { r } else { default_rate },
+            Option.None => default_rate,
+        }
+        let slot_name = non_empty_text(slot.clone(), widevideo.host.aaf_store.PID_SLOT_NAME)
+        let slot_label = match slot_name {
+            Option.Some(n) => n.clone(),
+            Option.None => "?".clone(),
+        }
+        let walker = SlotWalker {
+            kind: kind,
+            mobs: mobs.clone(),
+            op_index: op_index.clone(),
+            slot_label: slot_label.clone(),
+            clips: Vec.new(),
+            cursor: 0,
+        }
+        let mut_walker = walker.clone()
+        if widevideo.host.aaf_store.Obj.is_a(segment.clone(), "Sequence".clone()) {
+            walk_sequence(mut mut_walker, segment.clone(), 0, mut warnings, mut skipped)
+        } else if widevideo.host.aaf_store.Obj.is_a(segment.clone(), "SourceClip".clone())
+            || widevideo.host.aaf_store.Obj.is_a(segment.clone(), "Filler".clone())
+            || widevideo.host.aaf_store.Obj.is_a(segment.clone(), "OperationGroup".clone())
+            || widevideo.host.aaf_store.Obj.is_a(segment.clone(), "Transition".clone())
+        {
+            walk_segment(mut mut_walker, segment.clone(), 0, mut warnings, mut skipped)
+        } else {
+            skipped += 1
+            let class = match widevideo.host.aaf_store.Obj.class_name(segment.clone()) {
+                Option.Some(c) => c.clone(),
+                Option.None => "Unknown".clone(),
+            }
+            warnings.push("mob slot segment ${class} is not a Sequence and was skipped")
+        }
+        let clips = finish_walker(mut_walker.clone(), edit_rate, project.profile.frame_rate, mut warnings, mut skipped)
+        if clips.is_empty() {
+            continue
+        }
+        raw_slots.push(RawSlot {
+            kind: kind,
+            slot_name: slot_name.clone(),
+            clips: clips.clone(),
+        })
+    }
+
+    if raw_slots.is_empty() {
+        if warnings.is_empty() {
+            return .Err("AAF composition has no picture or sound clips".clone())
+        }
+        let joined = join_warnings(warnings.clone())
+        return .Err("AAF file has no importable clips: ${joined}")
+    }
+
+    let new_sources: Vec<widevideo.core.Source> = Vec.new()
+    let next_source: u64 = 1
+    let ready: Vec<Ready> = Vec.new()
+    let video_channel: u64 = 0
+    let audio_channel: u64 = 0
+    let order: u64 = 0
+    for si in 0..raw_slots.len() {
+        let slot = raw_slots[si].clone()
+        let channel_index: u64 = if slot.kind == widevideo.core.TrackKind.Video {
+            video_channel += 1
+            video_channel
+        } else {
+            audio_channel += 1
+            audio_channel
+        }
+        for ci in 0..slot.clips.len() {
+            let raw = slot.clips[ci].clone()
+            order += 1
+            let pair = source_media(mobs.clone(), raw.source_id.clone(), raw.source_slot)
+            let url = pair.0.clone()
+            let mob_name = pair.1.clone()
+            let display_name = match raw.source_name {
+                Option.Some(n) => n.clone(),
+                Option.None => match mob_name {
+                    Option.Some(n) => n.clone(),
+                    Option.None => match slot.slot_name {
+                        Option.Some(n) => n.clone(),
+                        Option.None => "clip ${order}",
+                    },
+                },
+            }
+            let needed_frames = raw.source_in + raw.duration
+            let resolved = resolve_media_source(
+                project.clone(),
+                mut new_sources,
+                mut next_source,
+                url.clone(),
+                display_name.clone(),
+                needed_frames,
+                base_dir.clone(),
+                mut warnings,
+            )
+            match resolved {
+                Option.Some(source_id) => ready.push(Ready {
+                    raw: raw.clone(),
+                    kind: slot.kind,
+                    channel_index: channel_index,
+                    source_id: source_id.clone(),
+                    track_id: "".clone(),
+                    order: order,
+                }),
+                Option.None => skipped += 1,
+            }
+        }
+    }
+    if ready.is_empty() {
+        let joined = join_warnings(warnings.clone())
+        return .Err("AAF file has no importable clips: ${joined}")
+    }
+
+    let video_ids: Vec<str> = Vec.new()
+    let audio_ids: Vec<str> = Vec.new()
+    let used_ids: Set<str> = Set.new()
+    for i in 0..project.sequence.tracks.len() {
+        let track = project.sequence.tracks[i].clone()
+        if track.kind == widevideo.core.TrackKind.Video {
+            video_ids.push(track.id.clone())
+        } else {
+            audio_ids.push(track.id.clone())
+        }
+        used_ids.insert(track.id.clone())
+    }
+    let new_tracks: Vec<widevideo.core.Track> = Vec.new()
+    for i in 0..ready.len() {
+        let kind = ready[i].kind
+        let channel_index = ready[i].channel_index
+        let track_id = widevideo.host.edl.ensure_channel_track(
+            kind,
+            channel_index,
+            mut video_ids,
+            mut audio_ids,
+            mut used_ids,
+            mut new_tracks,
+        )
+        ready[i].track_id = track_id.clone()
+    }
+
+    let existing: Vec<(str, i64, i64, str)> = Vec.new()
+    for ti in 0..project.sequence.tracks.len() {
+        let track = project.sequence.tracks[ti].clone()
+        for ci in 0..track.clips.len() {
+            let clip = track.clips[ci].clone()
+            existing.push((track.id.clone(), clip.start.raw, clip.start.raw + clip.duration.raw, clip.id.clone()))
+        }
+    }
+    let placed: Vec<(str, i64, i64, str)> = Vec.new()
+    for i in 0..ready.len() {
+        let start = ready[i].raw.start
+        let end = start + ready[i].raw.duration
+        let display = match ready[i].raw.source_name {
+            Option.Some(n) => n.clone(),
+            Option.None => "clip".clone(),
+        }
+        for e in 0..existing.len() {
+            let clip_id = existing[e].3.clone()
+            let clip_start = existing[e].1
+            let clip_end = existing[e].2
+            let track_id = existing[e].0.clone()
+            if track_id == ready[i].track_id && start < clip_end && clip_start < end {
+                let target_track = ready[i].track_id.clone()
+                return .Err("AAF clip '${display}' [${start} , ${end}) overlaps existing clip '${clip_id}' [${clip_start} , ${clip_end}) on track '${target_track}'")
+            }
+        }
+        for p in 0..placed.len() {
+            let other_name = placed[p].3.clone()
+            let other_start = placed[p].1
+            let other_end = placed[p].2
+            let track_id = placed[p].0.clone()
+            if track_id == ready[i].track_id && start < other_end && other_start < end {
+                let target_track = ready[i].track_id.clone()
+                return .Err("AAF clip '${display}' [${start} , ${end}) overlaps clip '${other_name}' [${other_start} , ${other_end}) on track '${target_track}'")
+            }
+        }
+        placed.push((ready[i].track_id.clone(), start, end, display.clone()))
+    }
+
+    let operations: Vec<widevideo.core.Operation> = Vec.new()
+    for i in 0..new_tracks.len() {
+        operations.push(widevideo.core.Operation.AddTrack(new_tracks[i].clone()))
+    }
+    for i in 0..new_sources.len() {
+        operations.push(widevideo.core.Operation.AddSource(new_sources[i].clone()))
+    }
+    ready.sort_by { a, b =>
+        let first = cmp_u64(a.order, b.order)
+        let result: std.Ordering = first
+        let a_audio = a.kind == widevideo.core.TrackKind.Audio
+        let b_audio = b.kind == widevideo.core.TrackKind.Audio
+        if a_audio != b_audio {
+            result = if a_audio { std.Ordering.Greater } else { std.Ordering.Less }
+        } else {
+            let c1 = cmp_u64(a.channel_index, b.channel_index)
+            if c1 != std.Ordering.Equal {
+                result = c1
+            } else {
+                let c2 = cmp_i64(a.raw.start, b.raw.start)
+                if c2 != std.Ordering.Equal {
+                    result = c2
+                } else {
+                    result = cmp_u64(a.order, b.order)
+                }
+            }
+        }
+        result
+    }
+    let clip_ids: Set<str> = Set.new()
+    for ti in 0..project.sequence.tracks.len() {
+        let track = project.sequence.tracks[ti].clone()
+        for ci in 0..track.clips.len() {
+            clip_ids.insert(track.clips[ci].id.clone())
+        }
+    }
+    for i in 0..ready.len() {
+        let entry = ready[i].clone()
+        let number = i + 1
+        let num_text = pad3(number)
+        let id = "aaf-${num_text}"
+        let suffix: u64 = 2
+        while clip_ids.contains_str(id.clone()) {
+            id = "aaf-${num_text}-${suffix}"
+            suffix += 1
+        }
+        clip_ids.insert(id.clone())
+        let clip = widevideo.core.Clip {
+            id: id.clone(),
+            source_id: Option.Some(entry.source_id.clone()),
+            resource: Option.None,
+            start: widevideo.core.Frame.new(entry.raw.start),
+            duration: widevideo.core.Frame.new(entry.raw.duration),
+            source_in: widevideo.core.Frame.new(entry.raw.source_in),
+            speed: 1.0,
+            effects: Vec.new(),
+            label: entry.raw.source_name.clone(),
+            color: Option.None,
+        }
+        operations.push(widevideo.core.Operation.AddClip {
+            track_id: entry.track_id.clone(),
+            clip: clip.clone(),
+        })
+    }
+
+    .Ok(AafImport {
+        title: title.clone(),
+        fps: project_fps,
+        operations: operations.clone(),
+        clips: ready.len(),
+        skipped: skipped,
+        sources_created: new_sources.len(),
+        tracks_created: new_tracks.len(),
+        warnings: warnings.clone(),
+    })
+}
