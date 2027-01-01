@@ -1,0 +1,1131 @@
+namespace widevideo.host.fcpxml_import
+
+// FCPXML 1.10 import. Port of crates/widevideo-host/src/fcpxml_import.rs.
+
+pub const FCPXML_IMPORT_SOURCE_PREFIX: str = "fcpxml-src-"
+pub const FCPXML_IMPORT_CLIP_PREFIX: str = "fcpxml-"
+
+@derive(Eq)
+pub struct FcpxmlImport {
+    pub title: str
+    pub fps: u32
+    pub operations: Vec<widevideo.core.Operation>
+    pub clips: u64
+    pub skipped: u64
+    pub sources_created: u64
+    pub tracks_created: u64
+    pub warnings: Vec<str>
+}
+
+struct AssetDef {
+    name: Option<str>
+    src: Option<str>
+    duration: Option<str>
+}
+
+struct RawClip {
+    label: Option<str>
+    asset_ref: str
+    lane: i32
+    start: i64
+    duration: i64
+    source_in: i64
+    order: u64
+}
+
+struct OrderCounter {
+    next: u64
+}
+
+struct SourceCounter {
+    next: u64
+}
+
+struct Ready {
+    raw: RawClip
+    kind: widevideo.core.TrackKind
+    channel_index: u64
+    source_id: str
+    track_id: str
+}
+
+fn cmp_i64(a: i64, b: i64) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+fn cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+fn split_once_opt(s: str, sep: str) -> Option<std.text.Pair> {
+    let out: Option<std.text.Pair> = try {
+        Option.Some(std.text.split_once(s.clone(), sep.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    out
+}
+
+fn parse_i64_opt(s: str) -> Option<i64> {
+    let out: Option<i64> = try {
+        Option.Some(std.num.parse_i64(s.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    out
+}
+
+fn parse_i32_opt(s: str) -> Option<i32> {
+    let out: Option<i32> = try {
+        Option.Some(std.num.parse_i32(s.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    out
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    if byte >= 48 && byte <= 57 {
+        Option.Some(byte - 48)
+    } else if byte >= 97 && byte <= 102 {
+        Option.Some(byte - 97 + 10)
+    } else if byte >= 65 && byte <= 70 {
+        Option.Some(byte - 65 + 10)
+    } else {
+        Option.None
+    }
+}
+
+fn percent_decode(input: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    let index: u64 = 0
+    while index < input.len() {
+        let matched = false
+        if input.byte(index) == 37 && index + 2 < input.len() {
+            match hex_value(input.byte(index + 1)) {
+                Option.Some(high) => match hex_value(input.byte(index + 2)) {
+                    Option.Some(low) => {
+                        out.push(high * 16 + low)
+                        index += 3
+                        matched = true
+                    },
+                    Option.None => (),
+                },
+                Option.None => (),
+            }
+        }
+        if !matched {
+            out.push(input.byte(index))
+            index += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn file_url_to_path(src: str) -> Option<str> {
+    let raw = std.text.trim(src.clone())
+    if raw.len() == 0 {
+        return Option.None
+    }
+    if !std.text.starts_with(raw.clone(), "file://".clone()) {
+        return Option.Some(percent_decode(raw.clone()))
+    }
+    let after_scheme = raw[7..raw.len()].clone()
+    let after_localhost = if std.text.starts_with(after_scheme.clone(), "localhost".clone()) {
+        after_scheme[9..after_scheme.len()].clone()
+    } else {
+        after_scheme.clone()
+    }
+    let decoded = percent_decode(after_localhost.clone())
+    if decoded.len() >= 3 && decoded.byte(0) == 47 && is_ascii_alpha(decoded.byte(1)) && decoded.byte(2) == 58 {
+        return Option.Some(decoded[1..decoded.len()].clone())
+    }
+    if !std.text.starts_with(decoded.clone(), "/".clone()) && std.text.contains(decoded.clone(), "/".clone()) {
+        return Option.Some("\\\\${std.text.replace(decoded.clone(), "/".clone(), "\\".clone())}")
+    }
+    Option.Some(decoded.clone())
+}
+
+fn parse_frame_duration(text: str) -> Result<(i64, i64), str> {
+    let trimmed = std.text.trim(text.clone())
+    if !std.text.ends_with(trimmed.clone(), "s".clone()) {
+        return .Err("frameDuration '${trimmed}' must end with 's'")
+    }
+    let body = trimmed[0..trimmed.len() - 1].clone()
+    let num: i64 = 0
+    let den: i64 = 1
+    match split_once_opt(body.clone(), "/".clone()) {
+        Option.Some(pair) => {
+            match parse_i64_opt(std.text.trim(pair.before.clone())) {
+                Option.Some(v) => num = v,
+                Option.None => return .Err("invalid frameDuration '${trimmed}'"),
+            }
+            match parse_i64_opt(std.text.trim(pair.after.clone())) {
+                Option.Some(v) => den = v,
+                Option.None => return .Err("invalid frameDuration '${trimmed}'"),
+            }
+        },
+        Option.None => {
+            match parse_i64_opt(std.text.trim(body.clone())) {
+                Option.Some(v) => num = v,
+                Option.None => return .Err("invalid frameDuration '${trimmed}'"),
+            }
+        },
+    }
+    if num <= 0 || den <= 0 {
+        return .Err("frameDuration '${trimmed}' must be positive")
+    }
+    .Ok((num, den))
+}
+
+fn parse_time_frames(text: str, frame_duration: (i64, i64)) -> Result<i64, str> {
+    let trimmed = std.text.trim(text.clone())
+    if trimmed.len() == 0 {
+        return .Err("empty time value")
+    }
+    if !std.text.ends_with(trimmed.clone(), "s".clone()) {
+        return .Err("time value '${trimmed}' must end with 's'")
+    }
+    let body = trimmed[0..trimmed.len() - 1].clone()
+    let num: i64 = 0
+    let den: i64 = 1
+    match split_once_opt(body.clone(), "/".clone()) {
+        Option.Some(pair) => {
+            match parse_i64_opt(std.text.trim(pair.before.clone())) {
+                Option.Some(v) => num = v,
+                Option.None => return .Err("invalid time value '${trimmed}'"),
+            }
+            match parse_i64_opt(std.text.trim(pair.after.clone())) {
+                Option.Some(v) => den = v,
+                Option.None => return .Err("invalid time value '${trimmed}'"),
+            }
+        },
+        Option.None => {
+            match parse_i64_opt(std.text.trim(body.clone())) {
+                Option.Some(v) => num = v,
+                Option.None => return .Err("invalid time value '${trimmed}'"),
+            }
+        },
+    }
+    if den <= 0 || frame_duration.0 <= 0 || frame_duration.1 <= 0 {
+        return .Err("invalid time value '${trimmed}'")
+    }
+    if num < 0 {
+        return .Err("negative time value '${trimmed}' is not supported")
+    }
+    let computed: Option<i64> = try {
+        let numerator = num.checked_mul(frame_duration.1)?
+        let denominator = den.checked_mul(frame_duration.0)?
+        let doubled_num = numerator.checked_mul(2)?
+        let doubled_den = denominator.checked_mul(2)?
+        let total = doubled_num.checked_add(denominator)?
+        .Some(total / doubled_den)
+    } catch {
+        _ => Option.None,
+    }
+    match computed {
+        Option.Some(frames) => .Ok(frames),
+        Option.None => .Err("time value '${trimmed}' is too large"),
+    }
+}
+
+fn nominal_fps(frame_duration: (i64, i64)) -> u32 {
+    let fps = std.f64.round(frame_duration.1.to_f64() / frame_duration.0.to_f64())
+    let clamped = std.f64.clamp(fps, 1.0, 240.0)
+    clamped.to_u32()
+}
+
+fn last_component(path: str) -> str {
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            cut = i + 1
+        }
+        i += 1
+    }
+    path[cut..path.len()].clone()
+}
+
+fn file_name_opt(path: str) -> Option<str> {
+    let name = last_component(path.clone())
+    if name.len() == 0 || name == "." || name == ".." {
+        return Option.None
+    }
+    Option.Some(name.clone())
+}
+
+fn is_absolute_path(path: str) -> bool {
+    if path.len() == 0 {
+        return false
+    }
+    let first = path.byte(0)
+    if first == 47 || first == 92 {
+        return true
+    }
+    if path.len() >= 3 && path.byte(1) == 58 && (path.byte(2) == 92 || path.byte(2) == 47) {
+        return true
+    }
+    false
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path.clone())?)
+    } catch {
+        _ => .None,
+    }
+    match st {
+        Option.Some(s) => match s.kind {
+            .File => true,
+            _ => false,
+        },
+        Option.None => false,
+    }
+}
+
+fn source_id_taken(project: widevideo.core.Project, new_sources: Vec<widevideo.core.Source>, id: str) -> bool {
+    for i in 0..project.bin.len() {
+        if project.bin[i].id == id {
+            return true
+        }
+    }
+    for i in 0..new_sources.len() {
+        if new_sources[i].id == id {
+            return true
+        }
+    }
+    false
+}
+
+fn source_basename_lower(resource: str) -> str {
+    let trimmed = std.text.trim(resource.clone())
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 47 || b == 92 {
+            cut = i + 1
+        }
+        i += 1
+    }
+    std.text.lower(trimmed[cut..trimmed.len()].clone())
+}
+
+fn resource_matches(resource: str, candidate_paths: Vec<str>, basenames: Vec<str>) -> bool {
+    let resource_lower = std.text.lower(widevideo.host.edl.normalise_resource(resource.clone()))
+    for i in 0..candidate_paths.len() {
+        if candidate_paths[i] == resource_lower {
+            return true
+        }
+    }
+    let base = source_basename_lower(resource.clone())
+    for i in 0..basenames.len() {
+        if basenames[i] == base {
+            return true
+        }
+    }
+    false
+}
+
+fn raw_display(raw: RawClip) -> str {
+    match raw.label {
+        Option.Some(label) => label.clone(),
+        Option.None => raw.asset_ref.clone(),
+    }
+}
+
+fn parse_clip_node(
+    node: widevideo.project.XmlElement,
+    parent_start: i64,
+    frame_duration: (i64, i64),
+    mut counter: OrderCounter,
+    forced_lane: Option<i32>,
+) -> Result<RawClip, str> {
+    let asset_ref_opt: Option<str> = match node.attr("ref".clone()) {
+        Option.Some(raw) => {
+            let t = std.text.trim(raw.clone())
+            if t.len() > 0 {
+                Option.Some(t.clone())
+            } else {
+                Option.None
+            }
+        },
+        Option.None => Option.None,
+    }
+    let asset_ref = match asset_ref_opt {
+        Option.Some(v) => v.clone(),
+        Option.None => return .Err("clip has no 'ref' asset"),
+    }
+    let lane: i32 = match forced_lane {
+        Option.Some(l) => l,
+        Option.None => match node.attr("lane".clone()) {
+            Option.Some(raw) => match parse_i32_opt(std.text.trim(raw.clone())) {
+                Option.Some(v) => v,
+                Option.None => return .Err("clip has an invalid lane '${raw}'"),
+            },
+            Option.None => 0,
+        },
+    }
+    let offset: i64 = match node.attr("offset".clone()) {
+        Option.Some(raw) => match parse_time_frames(raw.clone(), frame_duration) {
+            .Ok(v) => v,
+            .Err(err) => return .Err(err.clone()),
+        },
+        Option.None => 0,
+    }
+    let start_opt: Option<i64> = try {
+        let sum = parent_start.checked_add(offset)?
+        if sum < 0 {
+            Option.None
+        } else {
+            Option.Some(sum)
+        }
+    } catch {
+        _ => Option.None,
+    }
+    let start = match start_opt {
+        Option.Some(v) => v,
+        Option.None => return .Err("clip offset is out of range"),
+    }
+    let duration_raw = match node.attr("duration".clone()) {
+        Option.Some(raw) => raw.clone(),
+        Option.None => return .Err("clip is missing its 'duration' attribute"),
+    }
+    let duration = match parse_time_frames(duration_raw.clone(), frame_duration) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err.clone()),
+    }
+    if duration <= 0 {
+        return .Err("clip has zero duration")
+    }
+    let source_in: i64 = match node.attr("start".clone()) {
+        Option.Some(raw) => match parse_time_frames(raw.clone(), frame_duration) {
+            .Ok(v) => v,
+            .Err(err) => return .Err(err.clone()),
+        },
+        Option.None => 0,
+    }
+    let label: Option<str> = match node.attr("name".clone()) {
+        Option.Some(raw) => {
+            let t = std.text.trim(raw.clone())
+            if t.len() > 0 {
+                Option.Some(t.clone())
+            } else {
+                Option.None
+            }
+        },
+        Option.None => Option.None,
+    }
+    let order_value = counter.next
+    counter.next += 1
+    .Ok(RawClip {
+        label: label.clone(),
+        asset_ref: asset_ref.clone(),
+        lane: lane,
+        start: start,
+        duration: duration,
+        source_in: source_in,
+        order: order_value,
+    })
+}
+
+fn resolve_asset_source(
+    project: widevideo.core.Project,
+    mut new_sources: Vec<widevideo.core.Source>,
+    mut counter: SourceCounter,
+    asset: AssetDef,
+    needed_frames: i64,
+    asset_frames: Option<i64>,
+    base_dir: Option<str>,
+    mut warnings: Vec<str>,
+    display: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let src_opt: Option<str> = match asset.src.clone() {
+        Option.Some(raw) => {
+            let t = std.text.trim(raw.clone())
+            if t.len() > 0 {
+                Option.Some(t.clone())
+            } else {
+                Option.None
+            }
+        },
+        Option.None => Option.None,
+    }
+    let searched: Option<str> = Option.None
+    match src_opt {
+        Option.Some(src) => {
+            let path = match file_url_to_path(src.clone()) {
+                Option.Some(p) => p.clone(),
+                Option.None => return Option.None,
+            }
+            let candidate_paths: Vec<str> = Vec.new()
+            candidate_paths.push(std.text.lower(widevideo.host.edl.normalise_resource(src.clone())))
+            candidate_paths.push(std.text.lower(widevideo.host.edl.normalise_resource(path.clone())))
+            let basenames: Vec<str> = Vec.new()
+            let path_base = source_basename_lower(path.clone())
+            if path_base.len() > 0 {
+                basenames.push(path_base.clone())
+            }
+            if !std.text.starts_with(src.clone(), "file:".clone()) {
+                let src_base = source_basename_lower(src.clone())
+                if src_base.len() > 0 {
+                    basenames.push(src_base.clone())
+                }
+            }
+            let found: Option<str> = Option.None
+            let b: u64 = 0
+            while b < project.bin.len() {
+                if found.is_none() {
+                    let res = std.text.trim(project.bin[b].resource.clone())
+                    if res.len() > 0 && resource_matches(res.clone(), candidate_paths.clone(), basenames.clone()) {
+                        found = Option.Some(project.bin[b].id.clone())
+                    }
+                }
+                b += 1
+            }
+            let n: u64 = 0
+            while n < new_sources.len() {
+                if found.is_none() {
+                    let res = std.text.trim(new_sources[n].resource.clone())
+                    if res.len() > 0 && resource_matches(res.clone(), candidate_paths.clone(), basenames.clone()) {
+                        found = Option.Some(new_sources[n].id.clone())
+                    }
+                }
+                n += 1
+            }
+            match found {
+                Option.Some(id) => return Option.Some(id.clone()),
+                Option.None => (),
+            }
+            let raw = path.clone()
+            let candidate = if is_absolute_path(raw.clone()) {
+                raw.clone()
+            } else {
+                match base_dir.clone() {
+                    Option.Some(dir) => std.path.join(dir.clone(), raw.clone()),
+                    Option.None => raw.clone(),
+                }
+            }
+            searched = Option.Some(candidate.clone())
+            let raw_exists = is_file(raw.clone())
+            let candidate_exists = is_file(candidate.clone())
+            let existing: Option<(str, str)> = if raw_exists {
+                Option.Some((raw.clone(), raw.clone()))
+            } else if candidate_exists {
+                Option.Some((candidate.clone(), candidate.clone()))
+            } else {
+                Option.None
+            }
+            match existing {
+                Option.Some(pair) => {
+                    let found_path = pair.0.clone()
+                    let stored = pair.1.clone()
+                    let id = "${FCPXML_IMPORT_SOURCE_PREFIX}${counter.next}"
+                    while source_id_taken(project.clone(), new_sources.clone(), id.clone()) {
+                        counter.next += 1
+                        let next_id = "${FCPXML_IMPORT_SOURCE_PREFIX}${counter.next}"
+                        id = next_id.clone()
+                    }
+                    counter.next += 1
+                    let caption: Option<str> = match asset.name.clone() {
+                        Option.Some(name) => {
+                            let t = std.text.trim(name.clone())
+                            if t.len() > 0 {
+                                Option.Some(name.clone())
+                            } else {
+                                file_name_opt(found_path.clone())
+                            }
+                        },
+                        Option.None => file_name_opt(found_path.clone()),
+                    }
+                    let asset_frames_value = match asset_frames {
+                        Option.Some(v) => v,
+                        Option.None => 0,
+                    }
+                    let length = needed_frames
+                    if asset_frames_value > length {
+                        length = asset_frames_value
+                    }
+                    if length < 1 {
+                        length = 1
+                    }
+                    new_sources.push(widevideo.core.Source {
+                        id: id.clone(),
+                        service: "avformat-novalidate".clone(),
+                        resource: stored.clone(),
+                        length: Option.Some(widevideo.core.Frame.new(length)),
+                        caption: caption.clone(),
+                        hash: Option.None,
+                        extra: Map.new(),
+                        title: Option.None,
+                    })
+                    return Option.Some(id.clone())
+                },
+                Option.None => (),
+            }
+        },
+        Option.None => (),
+    }
+    match asset.name.clone() {
+        Option.Some(name) => {
+            let t = std.text.trim(name.clone())
+            if t.len() > 0 {
+                let b: u64 = 0
+                while b < project.bin.len() {
+                    if widevideo.host.edl.matches_clip_name(project.bin[b].clone(), name.clone()) {
+                        return Option.Some(project.bin[b].id.clone())
+                    }
+                    b += 1
+                }
+                let n: u64 = 0
+                while n < new_sources.len() {
+                    if widevideo.host.edl.matches_clip_name(new_sources[n].clone(), name.clone()) {
+                        return Option.Some(new_sources[n].id.clone())
+                    }
+                    n += 1
+                }
+            }
+        },
+        Option.None => (),
+    }
+    let where_: str = match searched {
+        Option.Some(p) => "media file '${p}'",
+        Option.None => "the asset media".clone(),
+    }
+    warnings.push("clip '${display}': ${where_} was not found and no bin source matches; skipped")
+    Option.None
+}
+
+fn format_put(mut formats: Vec<(str, (i64, i64))>, id: str, value: (i64, i64)) {
+    for i in 0..formats.len() {
+        if formats[i].0 == id {
+            formats[i] = (id.clone(), value)
+            return
+        }
+    }
+    formats.push((id.clone(), value))
+}
+
+fn format_get(formats: Vec<(str, (i64, i64))>, id: str) -> Option<(i64, i64)> {
+    for i in 0..formats.len() {
+        if formats[i].0 == id {
+            return Option.Some(formats[i].1)
+        }
+    }
+    Option.None
+}
+
+fn asset_put(mut assets: Vec<(str, AssetDef)>, id: str, def: AssetDef) {
+    for i in 0..assets.len() {
+        if assets[i].0 == id {
+            assets[i] = (id.clone(), def.clone())
+            return
+        }
+    }
+    assets.push((id.clone(), def.clone()))
+}
+
+fn asset_get(assets: Vec<(str, AssetDef)>, id: str) -> Option<AssetDef> {
+    for i in 0..assets.len() {
+        if assets[i].0 == id {
+            return Option.Some(assets[i].1.clone())
+        }
+    }
+    Option.None
+}
+
+fn collect_projects(node: widevideo.project.XmlElement, mut out: Vec<widevideo.project.XmlElement>) {
+    let children = node.child_elements()
+    for i in 0..children.len() {
+        let child = children[i].clone()
+        if child.name == "project" {
+            out.push(child.clone())
+        } else if child.name == "library" || child.name == "event" {
+            collect_projects(child.clone(), mut out)
+        }
+    }
+}
+
+fn trimmed_attr(node: widevideo.project.XmlElement, name: str) -> Option<str> {
+    match node.attr(name.clone()) {
+        Option.Some(raw) => {
+            let t = std.text.trim(raw.clone())
+            if t.len() > 0 {
+                Option.Some(t.clone())
+            } else {
+                Option.None
+            }
+        },
+        Option.None => Option.None,
+    }
+}
+
+fn push_zero_pad(mut out: str, value: u64, width: u64) {
+    let digits = "${value}"
+    let pad = if digits.len() < width { width - digits.len() } else { 0 }
+    let i: u64 = 0
+    while i < pad {
+        out.push("0")
+        i += 1
+    }
+    out.push(digits.clone())
+}
+
+fn connected_raw_clips(
+    item: widevideo.project.XmlElement,
+    parent_start: i64,
+    frame_duration: (i64, i64),
+    mut order: OrderCounter,
+    mut raw: Vec<RawClip>,
+    mut skipped: u64,
+    mut warnings: Vec<str>,
+) {
+    let children = item.child_elements()
+    for i in 0..children.len() {
+        let child = children[i].clone()
+        if child.name != "asset-clip" {
+            continue
+        }
+        if child.attr("lane".clone()).is_none() {
+            skipped += 1
+            warnings.push("a connected clip without a lane attribute was skipped")
+            continue
+        }
+        match parse_clip_node(child.clone(), parent_start, frame_duration, mut order, Option.None) {
+            .Ok(clip) => {
+                if clip.lane != 0 {
+                    raw.push(clip.clone())
+                } else {
+                    skipped += 1
+                    warnings.push("a connected clip with lane 0 was skipped")
+                }
+            },
+            .Err(err) => {
+                skipped += 1
+                warnings.push("a connected clip was skipped: ${err}")
+            },
+        }
+    }
+}
+
+pub fn import_fcpxml(
+    project: widevideo.core.Project,
+    text: str,
+    base_dir: Option<str>,
+) -> Result<FcpxmlImport, str> needs { std.sys.Fs } {
+    let stripped = if std.text.starts_with(text.clone(), "\u{feff}".clone()) {
+        text[3..text.len()].clone()
+    } else {
+        text.clone()
+    }
+    let doc = match widevideo.project.XmlDocument.parse(stripped.clone()) {
+        .Ok(d) => d.clone(),
+        .Err(err) => return .Err("not a valid FCPXML document: ${widevideo.project.ProjectError.message(err.clone())}"),
+    }
+    let root = doc.root.clone()
+    if root.name != "fcpxml" {
+        return .Err("not an FCPXML document: root element is <${root.name}>")
+    }
+
+    let formats: Vec<(str, (i64, i64))> = Vec.new()
+    let assets: Vec<(str, AssetDef)> = Vec.new()
+    let format_warnings: Vec<str> = Vec.new()
+    let resources_list = root.children_named("resources".clone())
+    if resources_list.len() > 0 {
+        let resource_children = resources_list[0].clone().child_elements()
+        for i in 0..resource_children.len() {
+            let node = resource_children[i].clone()
+            match trimmed_attr(node.clone(), "id".clone()) {
+                Option.Some(id) => {
+                    if node.name == "format" {
+                        match node.attr("frameDuration".clone()) {
+                            Option.Some(raw) => match parse_frame_duration(raw.clone()) {
+                                .Ok(duration) => format_put(mut formats, id.clone(), duration.clone()),
+                                .Err(err) => format_warnings.push("format '${id}': ${err}"),
+                            },
+                            Option.None => (),
+                        }
+                    } else if node.name == "asset" {
+                        let src_attr = trimmed_attr(node.clone(), "src".clone())
+                        let src: Option<str> = match src_attr {
+                            Option.Some(v) => Option.Some(v.clone()),
+                            Option.None => {
+                                let media_reps = node.children_named("media-rep".clone())
+                                let preferred: Option<widevideo.project.XmlElement> = Option.None
+                                let r: u64 = 0
+                                while r < media_reps.len() {
+                                    if preferred.is_none() {
+                                        match media_reps[r].attr("kind".clone()) {
+                                            Option.Some(k) => {
+                                                if k == "original-media" {
+                                                    preferred = Option.Some(media_reps[r].clone())
+                                                }
+                                            },
+                                            Option.None => (),
+                                        }
+                                    }
+                                    r += 1
+                                }
+                                if preferred.is_none() && media_reps.len() > 0 {
+                                    preferred = Option.Some(media_reps[0].clone())
+                                }
+                                match preferred {
+                                    Option.Some(rep) => trimmed_attr(rep.clone(), "src".clone()),
+                                    Option.None => Option.None,
+                                }
+                            },
+                        }
+                        asset_put(mut assets, id.clone(), AssetDef {
+                            name: trimmed_attr(node.clone(), "name".clone()),
+                            src: src.clone(),
+                            duration: trimmed_attr(node.clone(), "duration".clone()),
+                        })
+                    }
+                },
+                Option.None => (),
+            }
+        }
+    }
+
+    let projects: Vec<widevideo.project.XmlElement> = Vec.new()
+    collect_projects(root.clone(), mut projects)
+    if projects.len() == 0 {
+        return .Err("FCPXML contains no project to import (only library/event/project resources are read)")
+    }
+    let project_node = projects[0].clone()
+    let warnings = format_warnings.clone()
+    if projects.len() > 1 {
+        warnings.push("FCPXML contains ${projects.len()} projects; only the first one was imported")
+    }
+    let title = match trimmed_attr(project_node.clone(), "name".clone()) {
+        Option.Some(v) => v.clone(),
+        Option.None => "Imported FCPXML".clone(),
+    }
+    let sequence_list = project_node.children_named("sequence".clone())
+    if sequence_list.len() == 0 {
+        return .Err("FCPXML project '${title}' has no sequence")
+    }
+    let sequence = sequence_list[0].clone()
+    let spine_list = sequence.children_named("spine".clone())
+    if spine_list.len() == 0 {
+        return .Err("FCPXML project '${title}' has no spine")
+    }
+    let spine = spine_list[0].clone()
+
+    let project_fps = widevideo.host.edl.nominal_frame_rate(project.profile.frame_rate.clone())
+    let sequence_format: Option<(i64, i64)> = match trimmed_attr(sequence.clone(), "format".clone()) {
+        Option.Some(id) => format_get(formats.clone(), id.clone()),
+        Option.None => Option.None,
+    }
+    let frame_duration: (i64, i64) = match sequence_format {
+        Option.Some(d) => d,
+        Option.None => {
+            warnings.push("sequence format has no frameDuration; times were read at the project rate (${project_fps} fps)")
+            (1, project_fps.to_i64())
+        },
+    }
+    let fps = nominal_fps(frame_duration)
+    if fps != project_fps {
+        warnings.push("FCPXML sequence format is ${fps} fps but the project is ${project_fps} fps; clip frames were kept as written")
+    }
+
+    let raw: Vec<RawClip> = Vec.new()
+    let skipped: u64 = 0
+    let order = OrderCounter { next: 0 }
+    let cursor: i64 = 0
+    let spine_items = spine.child_elements()
+    for i in 0..spine_items.len() {
+        let item = spine_items[i].clone()
+        let tag = item.name.clone()
+        if tag == "asset-clip" {
+            let parsed = parse_clip_node(item.clone(), 0, frame_duration, mut order, Option.Some(0))
+            match parsed {
+                .Ok(spine_clip) => {
+                    let parent_start = spine_clip.start
+                    cursor = parent_start + spine_clip.duration
+                    raw.push(spine_clip.clone())
+                    connected_raw_clips(item.clone(), parent_start, frame_duration, mut order, mut raw, mut skipped, mut warnings)
+                },
+                .Err(err) => {
+                    skipped += 1
+                    let name = match item.attr("name".clone()) {
+                        Option.Some(n) => " '${n}'",
+                        Option.None => "".clone(),
+                    }
+                    warnings.push("spine clip${name} was skipped: ${err}")
+                },
+            }
+        } else if tag == "gap" {
+            let gap_start: i64 = match item.attr("offset".clone()) {
+                Option.Some(raw_offset) => match parse_time_frames(raw_offset.clone(), frame_duration) {
+                    .Ok(value) => value,
+                    .Err(err) => {
+                        warnings.push("gap item was ignored: ${err}")
+                        cursor
+                    },
+                },
+                Option.None => cursor,
+            }
+            let gap_duration: i64 = match item.attr("duration".clone()) {
+                Option.Some(raw_duration) => match parse_time_frames(raw_duration.clone(), frame_duration) {
+                    .Ok(value) => value,
+                    .Err(_) => 0,
+                },
+                Option.None => 0,
+            }
+            if gap_duration > 0 {
+                cursor = gap_start + gap_duration
+            }
+            connected_raw_clips(item.clone(), gap_start, frame_duration, mut order, mut raw, mut skipped, mut warnings)
+        } else {
+            skipped += 1
+            let name = match item.attr("name".clone()) {
+                Option.Some(n) => " '${n}'",
+                Option.None => "".clone(),
+            }
+            warnings.push("spine item <${tag}>${name} is not a media clip and was skipped")
+        }
+    }
+    if raw.len() == 0 {
+        if warnings.len() == 0 {
+            return .Err("FCPXML sequence has no media clips")
+        }
+        return .Err("FCPXML has no importable clips: ${std.text.join(warnings.clone(), "; ".clone())}")
+    }
+
+    let new_sources: Vec<widevideo.core.Source> = Vec.new()
+    let next_source = SourceCounter { next: 1 }
+    let ready: Vec<Ready> = Vec.new()
+    for raw_index in 0..raw.len() {
+        let clip = raw[raw_index].clone()
+        let asset = match asset_get(assets.clone(), clip.asset_ref.clone()) {
+            Option.Some(a) => a.clone(),
+            Option.None => {
+                skipped += 1
+                warnings.push("clip '${raw_display(clip.clone())}' references unknown asset '${clip.asset_ref}' and was skipped")
+                continue
+            },
+        }
+        let lane = clip.lane
+        let kind: widevideo.core.TrackKind = widevideo.core.TrackKind.Video
+        let channel_index: u64 = 0
+        let skip_lane = false
+        if lane == 0 {
+            kind = widevideo.core.TrackKind.Video
+            channel_index = 1
+        } else if lane > 0 {
+            if lane > 98 {
+                skipped += 1
+                warnings.push("clip '${raw_display(clip.clone())}' uses lane ${lane} which is outside 1..=98 and was skipped")
+                skip_lane = true
+            } else {
+                kind = widevideo.core.TrackKind.Video
+                channel_index = lane.to_u64() + 1
+            }
+        } else {
+            let channel = (-lane.to_i64()).to_u64()
+            if channel > 99 {
+                skipped += 1
+                warnings.push("clip '${raw_display(clip.clone())}' uses lane ${lane} which is outside -99..=-1 and was skipped")
+                skip_lane = true
+            } else {
+                kind = widevideo.core.TrackKind.Audio
+                channel_index = channel
+            }
+        }
+        if skip_lane {
+            continue
+        }
+        let asset_frames: Option<i64> = match asset.duration.clone() {
+            Option.Some(raw_duration) => match parse_time_frames(raw_duration.clone(), frame_duration) {
+                .Ok(value) => Option.Some(value),
+                .Err(_) => Option.None,
+            },
+            Option.None => Option.None,
+        }
+        let needed_frames = std.i64.saturating_add(clip.source_in, clip.duration)
+        let display = raw_display(clip.clone())
+        match resolve_asset_source(
+            project.clone(),
+            mut new_sources,
+            mut next_source,
+            asset.clone(),
+            needed_frames,
+            asset_frames.clone(),
+            base_dir.clone(),
+            mut warnings,
+            display.clone(),
+        ) {
+            Option.Some(source_id) => {
+                ready.push(Ready {
+                    raw: clip.clone(),
+                    kind: kind,
+                    channel_index: channel_index,
+                    source_id: source_id.clone(),
+                    track_id: "".clone(),
+                })
+            },
+            Option.None => {
+                skipped += 1
+            },
+        }
+    }
+    if ready.len() == 0 {
+        return .Err("FCPXML has no importable clips: ${std.text.join(warnings.clone(), "; ".clone())}")
+    }
+
+    let video_ids: Vec<str> = Vec.new()
+    let audio_ids: Vec<str> = Vec.new()
+    let used_ids: Set<str> = Set.new()
+    for track_index in 0..project.sequence.tracks.len() {
+        let track = project.sequence.tracks[track_index].clone()
+        if track.kind == widevideo.core.TrackKind.Video {
+            video_ids.push(track.id.clone())
+        } else {
+            audio_ids.push(track.id.clone())
+        }
+        used_ids.insert(track.id.clone())
+    }
+    let new_tracks: Vec<widevideo.core.Track> = Vec.new()
+    for ready_index in 0..ready.len() {
+        let entry = ready[ready_index].clone()
+        let track_id = widevideo.host.edl.ensure_channel_track(
+            entry.kind,
+            entry.channel_index,
+            mut video_ids,
+            mut audio_ids,
+            mut used_ids,
+            mut new_tracks,
+        )
+        let updated = ready[ready_index].clone()
+        updated.track_id = track_id.clone()
+        ready[ready_index] = updated.clone()
+    }
+
+    let existing: Vec<(str, i64, i64, str)> = Vec.new()
+    for track_index in 0..project.sequence.tracks.len() {
+        let track = project.sequence.tracks[track_index].clone()
+        for clip_index in 0..track.clips.len() {
+            let clip = track.clips[clip_index].clone()
+            existing.push((
+                track.id.clone(),
+                clip.start.raw,
+                clip.start.raw + clip.duration.raw,
+                clip.id.clone(),
+            ))
+        }
+    }
+    let placed: Vec<(str, i64, i64, str)> = Vec.new()
+    for ready_index in 0..ready.len() {
+        let entry = ready[ready_index].clone()
+        let start = entry.raw.start
+        let end = entry.raw.start + entry.raw.duration
+        let display = raw_display(entry.raw.clone())
+        for existing_index in 0..existing.len() {
+            let ex = existing[existing_index].clone()
+            if ex.0 == entry.track_id && start < ex.2 && ex.1 < end {
+                return .Err("FCPXML clip '${display}' [${start} , ${end}) overlaps existing clip '${ex.3}' [${ex.1} , ${ex.2}) on track '${entry.track_id}'")
+            }
+        }
+        for placed_index in 0..placed.len() {
+            let pl = placed[placed_index].clone()
+            if pl.0 == entry.track_id && start < pl.2 && pl.1 < end {
+                return .Err("FCPXML clip '${display}' [${start} , ${end}) overlaps clip '${pl.3}' [${pl.1} , ${pl.2}) on track '${entry.track_id}'")
+            }
+        }
+        placed.push((entry.track_id.clone(), start, end, display.clone()))
+    }
+
+    let operations: Vec<widevideo.core.Operation> = Vec.new()
+    for track_index in 0..new_tracks.len() {
+        operations.push(widevideo.core.Operation.AddTrack(new_tracks[track_index].clone()))
+    }
+    for source_index in 0..new_sources.len() {
+        operations.push(widevideo.core.Operation.AddSource(new_sources[source_index].clone()))
+    }
+    ready.sort_by { a, b =>
+        let ka: u64 = if a.kind == widevideo.core.TrackKind.Audio { 1 } else { 0 }
+        let kb: u64 = if b.kind == widevideo.core.TrackKind.Audio { 1 } else { 0 }
+        let c = cmp_u64(ka, kb)
+        if c != std.Ordering.Equal {
+            c
+        } else {
+            let c2 = cmp_u64(a.channel_index, b.channel_index)
+            if c2 != std.Ordering.Equal {
+                c2
+            } else {
+                let c3 = cmp_i64(a.raw.start, b.raw.start)
+                if c3 != std.Ordering.Equal {
+                    c3
+                } else {
+                    cmp_u64(a.raw.order, b.raw.order)
+                }
+            }
+        }
+    }
+    let clip_ids: Set<str> = Set.new()
+    for track_index in 0..project.sequence.tracks.len() {
+        let track = project.sequence.tracks[track_index].clone()
+        for clip_index in 0..track.clips.len() {
+            clip_ids.insert(track.clips[clip_index].id.clone())
+        }
+    }
+    for ready_index in 0..ready.len() {
+        let entry = ready[ready_index].clone()
+        let base_id = FCPXML_IMPORT_CLIP_PREFIX.clone()
+        push_zero_pad(mut base_id, ready_index + 1, 3)
+        let id = base_id.clone()
+        let suffix: u64 = 2
+        while clip_ids.contains_str(id.clone()) {
+            let candidate = "${base_id}-${suffix}"
+            id = candidate.clone()
+            suffix += 1
+        }
+        clip_ids.insert(id.clone())
+        let clip = widevideo.core.Clip {
+            id: id.clone(),
+            source_id: Option.Some(entry.source_id.clone()),
+            resource: Option.None,
+            start: widevideo.core.Frame.new(entry.raw.start),
+            duration: widevideo.core.Frame.new(entry.raw.duration),
+            source_in: widevideo.core.Frame.new(entry.raw.source_in),
+            speed: 1.0,
+            effects: Vec.new(),
+            label: entry.raw.label.clone(),
+            color: Option.None,
+        }
+        operations.push(widevideo.core.Operation.AddClip {
+            track_id: entry.track_id.clone(),
+            clip: clip.clone(),
+        })
+    }
+
+    .Ok(FcpxmlImport {
+        title: title.clone(),
+        fps: fps,
+        operations: operations.clone(),
+        clips: ready.len(),
+        skipped: skipped,
+        sources_created: new_sources.len(),
+        tracks_created: new_tracks.len(),
+        warnings: warnings.clone(),
+    })
+}
