@@ -1,0 +1,669 @@
+namespace widevideo.host.jobs
+
+// Ports of the jobs.rs unit tests.
+
+fn render_params(out: str, frames: i64, start: i64) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("out".clone(), std.json.Value.Str { value: out.clone() }))
+    entries.push(("frames".clone(), std.json.Value.from_i64(frames)))
+    entries.push(("start".clone(), std.json.Value.from_i64(start)))
+    widevideo.host.codec.json_obj(entries)
+}
+
+fn pinned_plan(crf: u32) -> PinnedRenderPlan {
+    PinnedRenderPlan {
+        out: "out.mp4".clone(),
+        format: "mp4".clone(),
+        preset_id: Option.None,
+        preset: "medium".clone(),
+        crf: crf,
+        no_audio: false,
+        start: 0,
+        frames: 2,
+        faststart: true,
+        draft_width: Option.None,
+        draft_height: Option.None,
+        proxies: false,
+    }
+}
+
+fn new_job(label: str) -> NewJob {
+    NewJob {
+        method: "render.start".clone(),
+        label: label.clone(),
+        params: render_params("out.mp4".clone(), 2, 0),
+        out: "out.mp4".clone(),
+        format: "mp4".clone(),
+        preset_id: Option.None,
+        start: 0,
+        frames: 2,
+        revision: Option.Some(0),
+        snapshot: Option.Some("render-snapshot-test.kdenlive".clone()),
+        plan: Option.Some(pinned_plan(20)),
+        profile: Option.Some(widevideo.core.Profile.hd_1080p25()),
+    }
+}
+
+fn unwrap_preset(id: str) -> RenderPreset {
+    match find_preset(id.clone()) {
+        Option.Some(p) => p.clone(),
+        Option.None => {
+            assert false
+            RenderPreset {
+                id: "".clone(),
+                name: "".clone(),
+                description: "".clone(),
+                format: "".clone(),
+                preset: "".clone(),
+                crf: 0,
+                audio: false,
+                extension: "".clone(),
+                faststart: false,
+            }
+        },
+    }
+}
+
+fn require_job(v: Option<RenderJob>) -> RenderJob {
+    match v {
+        Option.Some(j) => j.clone(),
+        Option.None => {
+            assert false
+            RenderJob {
+                id: "".clone(),
+                status: "".clone(),
+                method: "".clone(),
+                label: "".clone(),
+                params: std.json.Value.Null,
+                out: "".clone(),
+                format: "".clone(),
+                preset_id: Option.None,
+                start: 0,
+                frames: 0,
+                revision: Option.None,
+                snapshot: Option.None,
+                plan: Option.None,
+                profile: Option.None,
+                progress: Option.None,
+                cancel_requested: false,
+                created_at: 0,
+                started_at: Option.None,
+                finished_at: Option.None,
+                error: Option.None,
+                result: Option.None,
+            }
+        },
+    }
+}
+
+fn require_plan(v: Option<PinnedRenderPlan>) -> PinnedRenderPlan {
+    match v {
+        Option.Some(p) => p.clone(),
+        Option.None => {
+            assert false
+            pinned_plan(0)
+        },
+    }
+}
+
+fn require_value(v: Option<std.json.Value>) -> std.json.Value {
+    match v {
+        Option.Some(x) => x.clone(),
+        Option.None => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+fn require_items(v: Option<Vec<std.json.Value>>) -> Vec<std.json.Value> {
+    match v {
+        Option.Some(x) => x.clone(),
+        Option.None => {
+            assert false
+            Vec.new()
+        },
+    }
+}
+
+fn require_progress(v: Option<JobProgress>) -> JobProgress {
+    match v {
+        Option.Some(p) => p.clone(),
+        Option.None => {
+            assert false
+            JobProgress { frames_done: 0, frames_total: 0, percent: 0, updated_at: 0 }
+        },
+    }
+}
+
+fn require_str_opt(v: Option<str>) -> str {
+    match v {
+        Option.Some(s) => s.clone(),
+        Option.None => {
+            assert false
+            "".clone()
+        },
+    }
+}
+
+fn field_json(v: std.json.Value, key: str) -> std.json.Value {
+    require_value(json_get(v, key.clone()))
+}
+
+fn field_u64(v: std.json.Value, key: str) -> u64 {
+    match json_get(v, key.clone()) {
+        Option.Some(x) => match x.as_u64() {
+            Option.Some(n) => n,
+            Option.None => {
+                assert false
+                0
+            },
+        },
+        Option.None => {
+            assert false
+            0
+        },
+    }
+}
+
+fn field_str(v: std.json.Value, key: str) -> str {
+    match json_get(v, key.clone()) {
+        Option.Some(x) => match x.as_str() {
+            Option.Some(s) => s.clone(),
+            Option.None => {
+                assert false
+                "".clone()
+            },
+        },
+        Option.None => {
+            assert false
+            "".clone()
+        },
+    }
+}
+
+fn field_items(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    require_items(widevideo.host.codec.json_items(require_value(json_get(v, key.clone()))))
+}
+
+fn has_null_field(v: std.json.Value, key: str) -> bool {
+    match json_get(v, key.clone()) {
+        Option.Some(x) => x.is_null(),
+        Option.None => false,
+    }
+}
+
+fn job_ids(jobs: Vec<RenderJob>) -> Vec<str> {
+    let ids: Vec<str> = Vec.new()
+    for i in 0..jobs.len() {
+        ids.push(jobs[i].id.clone())
+    }
+    ids.clone()
+}
+
+fn assert_ok_unit(r: Result<(), widevideo.host.HostError>) {
+    match r {
+        .Ok(()) => (),
+        .Err(e) => {
+            assert false
+        },
+    }
+}
+
+fn set_field(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    out.push(key.clone(), value.clone())
+                } else {
+                    out.push(keys[i].clone(), values[i].clone())
+                }
+            }
+            out.finish()
+        },
+        other => other.clone(),
+    }
+}
+
+fn without_key(v: std.json.Value, key: str) -> std.json.Value {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                if keys[i] != key {
+                    out.push(keys[i].clone(), values[i].clone())
+                }
+            }
+            out.finish()
+        },
+        other => other.clone(),
+    }
+}
+
+fn replace_list_item(list: std.json.Value, index: u64, item: std.json.Value) -> std.json.Value {
+    match list {
+        std.json.Value.List { items } => {
+            let out: buf<std.json.Value> = std.buf.new()
+            for i in 0..items.len() {
+                if i == index {
+                    std.buf.push(mut out, item.clone())
+                } else {
+                    std.buf.push(mut out, items[i].clone())
+                }
+            }
+            std.json.Value.List { items: out }
+        },
+        other => other.clone(),
+    }
+}
+
+test "presets_are_unique_and_lookup_works" {
+    let all = presets()
+    let ids: Vec<str> = Vec.new()
+    for i in 0..all.len() {
+        ids.push(all[i].id.clone())
+    }
+    ids.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+    ids.dedup()
+    assert ids.len() == all.len()
+    let sequence = unwrap_preset("png_sequence".clone())
+    assert sequence.format == "png_sequence"
+    assert !sequence.audio
+    assert std.text.contains(sequence.extension.clone(), "%05d".clone())
+    let high = unwrap_preset("mp4_h264_high".clone())
+    assert high.crf == 20
+    assert high.audio
+    assert find_preset("nope".clone()).is_none()
+}
+
+test "queue_enqueue_cancel_claim_finish" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live } {
+        let t = std.test.TempDir.with_prefix("widevideo-jobs-lifecycle-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        assert list(dir.clone()).value()?.len() == 0
+        assert claim_next(dir.clone()).value()?.is_none()
+
+        let a = enqueue(dir.clone(), new_job("a".clone())).value()?
+        let b = enqueue(dir.clone(), new_job("b".clone())).value()?
+        let c = enqueue(dir.clone(), new_job("c".clone())).value()?
+        assert a.id == "job-1"
+        assert c.id == "job-3"
+        assert a.status == "queued"
+
+        let cancelled = cancel(dir.clone(), a.id.clone()).value()?
+        assert cancelled.status == "cancelled"
+        assert cancelled.finished_at.is_some()
+        assert cancel(dir.clone(), a.id.clone()).is_err()
+        assert cancel(dir.clone(), "job-404".clone()).is_err()
+
+        let first = require_job(claim_next(dir.clone()).value()?)
+        assert first.id == b.id
+        assert first.status == "running"
+        assert first.started_at.is_some()
+        assert !first.cancel_requested
+
+        let requested = cancel(dir.clone(), b.id.clone()).value()?
+        assert requested.cancel_requested
+        assert requested.status == "running"
+        assert cancel_requested(dir.clone(), b.id.clone())
+        assert get(dir.clone(), b.id.clone()).value()?.status == "running"
+        assert get(dir.clone(), b.id.clone()).value()?.cancel_requested
+
+        let done = finish(
+            dir.clone(),
+            b.id.clone(),
+            .Ok(render_params("out.mp4".clone(), 2, 0)),
+        ).value()?
+        assert done.status == "completed"
+        assert field_str(require_value(done.result.clone()), "out".clone()) == "out.mp4"
+        assert !cancel_requested(dir.clone(), b.id.clone())
+        assert require_progress(done.progress.clone()).percent == 100
+
+        let second = require_job(claim_next(dir.clone()).value()?)
+        assert second.id == c.id
+        let failed = finish(dir.clone(), c.id.clone(), .Err("boom".clone())).value()?
+        assert failed.status == "failed"
+        assert require_str_opt(failed.error.clone()) == "boom"
+
+        assert claim_next(dir.clone()).value()?.is_none()
+        let jobs = list(dir.clone()).value()?
+        let cts = counts(jobs.clone())
+        assert field_u64(cts.clone(), "queued".clone()) == 0
+        assert field_u64(cts.clone(), "running".clone()) == 0
+        assert field_u64(cts.clone(), "completed".clone()) == 1
+        assert field_u64(cts.clone(), "failed".clone()) == 1
+        assert field_u64(cts.clone(), "cancelled".clone()) == 1
+        assert field_u64(cts.clone(), "total".clone()) == 3
+    }
+}
+
+test "stale_running_job_is_failed_before_the_next_claim" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live } {
+        let t = std.test.TempDir.with_prefix("widevideo-jobs-stale-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let a = enqueue(dir.clone(), new_job("a".clone())).value()?
+        let b = enqueue(dir.clone(), new_job("b".clone())).value()?
+        let _ = require_job(claim_next(dir.clone()).value()?)
+        let listing = list(dir.clone()).value()?
+        assert listing[0].status == "running"
+
+        let next = require_job(claim_next(dir.clone()).value()?)
+        assert next.id == b.id
+        let jobs = list(dir.clone()).value()?
+        assert jobs[0].id == a.id
+        assert jobs[0].status == "failed"
+        assert std.text.contains(require_str_opt(jobs[0].error.clone()), "stopped".clone())
+        assert jobs[1].status == "running"
+    }
+}
+
+test "progress_and_running_cancel_request_lifecycle" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live } {
+        let t = std.test.TempDir.with_prefix("widevideo-jobs-progress-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let job = enqueue(dir.clone(), new_job("a".clone())).value()?
+        assert_ok_unit(update_progress(
+            dir.clone(),
+            job.id.clone(),
+            JobProgress { frames_done: 1, frames_total: 2, percent: 50, updated_at: 1 },
+        ))
+        assert get(dir.clone(), job.id.clone()).value()?.progress.is_none()
+
+        let running = require_job(claim_next(dir.clone()).value()?)
+        assert running.id == job.id
+        assert running.progress.is_none()
+        assert !cancel_requested(dir.clone(), job.id.clone())
+
+        assert_ok_unit(update_progress(
+            dir.clone(),
+            job.id.clone(),
+            JobProgress {
+                frames_done: 1,
+                frames_total: 2,
+                percent: 50,
+                updated_at: now_unix(),
+            },
+        ))
+        let progress = require_progress(get(dir.clone(), job.id.clone()).value()?.progress)
+        assert progress.percent == 50
+        assert progress.frames_done == 1
+        assert progress.frames_total == 2
+
+        assert !cancel_requested(dir.clone(), job.id.clone())
+        let requested = cancel(dir.clone(), job.id.clone()).value()?
+        assert requested.cancel_requested
+        assert file_exists(std.path.join(dir.clone(), "render-cancel-${job.id}.flag"))
+        assert cancel_requested(dir.clone(), job.id.clone())
+        let listed = list(dir.clone()).value()?
+        assert listed[0].cancel_requested
+        assert listed[0].status == "running"
+
+        let cancelled = require_job(mark_cancelled(dir.clone(), job.id.clone()).value()?)
+        assert cancelled.status == "cancelled"
+        assert cancelled.finished_at.is_some()
+        assert require_str_opt(cancelled.error.clone()) == "cancelled while rendering"
+        assert !cancel_requested(dir.clone(), job.id.clone())
+        assert mark_cancelled(dir.clone(), job.id.clone()).value()?.is_none()
+        assert cancel(dir.clone(), job.id.clone()).is_err()
+        let cts = counts(list(dir.clone()).value()?)
+        assert field_u64(cts.clone(), "cancelled".clone()) == 1
+        assert field_u64(cts.clone(), "running".clone()) == 0
+    }
+}
+
+test "legacy_queue_records_load_unchanged_and_new_jobs_record_the_revision" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live } {
+        let t = std.test.TempDir.with_prefix("widevideo-jobs-legacy-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let legacy_text = r#"{
+  "version": 1,
+  "next_id": 2,
+  "jobs": [
+    {
+      "id": "job-1",
+      "status": "queued",
+      "method": "render.start",
+      "label": "old.mp4 (0+2)",
+      "params": { "out": "old.mp4", "frames": 2, "start": 0 },
+      "out": "old.mp4",
+      "format": "mp4",
+      "preset_id": null,
+      "start": 0,
+      "frames": 2,
+      "created_at": 1700000000,
+      "started_at": null,
+      "finished_at": null,
+      "error": null,
+      "result": null
+    }
+  ]
+}"#
+        std.sys.Fs.write(
+            std.path.join(dir.clone(), QUEUE_FILE.clone()),
+            std.bytes.of_str(legacy_text.clone()),
+        )?
+        let legacy = list(dir.clone()).value()?
+        assert legacy.len() == 1
+        assert legacy[0].id == "job-1"
+        assert legacy[0].revision == Option.None
+        assert legacy[0].snapshot == Option.None
+        assert legacy[0].plan == Option.None
+        assert legacy[0].profile == Option.None
+        assert legacy[0].progress == Option.None
+        assert !legacy[0].cancel_requested
+
+        let fresh = new_job("new".clone())
+        fresh.revision = Option.Some(4)
+        fresh.snapshot = Option.Some("render-snapshot-r000004-x.kdenlive".clone())
+        fresh.plan = Option.Some(pinned_plan(18))
+        let new = enqueue(dir.clone(), fresh).value()?
+        assert new.id == "job-2"
+        assert new.revision == Option.Some(4)
+        assert new.snapshot == Option.Some("render-snapshot-r000004-x.kdenlive".clone())
+        assert new.plan == Option.Some(pinned_plan(18))
+        assert new.profile == Option.Some(widevideo.core.Profile.hd_1080p25())
+        let jobs = list(dir.clone()).value()?
+        assert jobs.len() == 2
+        assert jobs[0].id == "job-1"
+        assert jobs[0].revision == Option.None
+        assert jobs[0].plan == Option.None
+        assert jobs[0].profile == Option.None
+        let text = std.sys.Fs.read_text(queue_path(dir.clone()))?
+        let raw = std.json.Value.parse(text.clone())?
+        assert field_u64(raw.clone(), "version".clone()) == 4
+        let raw_jobs = field_items(raw.clone(), "jobs".clone())
+        assert has_null_field(raw_jobs[0].clone(), "revision".clone())
+        assert has_null_field(raw_jobs[0].clone(), "snapshot".clone())
+        assert has_null_field(raw_jobs[0].clone(), "plan".clone())
+        assert has_null_field(raw_jobs[0].clone(), "profile".clone())
+        assert field_u64(raw_jobs[1].clone(), "revision".clone()) == 4
+        assert field_str(raw_jobs[1].clone(), "snapshot".clone()) == "render-snapshot-r000004-x.kdenlive"
+        let plan_v = field_json(raw_jobs[1].clone(), "plan".clone())
+        assert field_u64(plan_v.clone(), "crf".clone()) == 18
+        assert field_u64(plan_v.clone(), "frames".clone()) == 2
+        let profile_v = field_json(raw_jobs[1].clone(), "profile".clone())
+        assert field_u64(profile_v.clone(), "width".clone()) == 1920
+        assert field_u64(profile_v.clone(), "height".clone()) == 1080
+
+        let raw_jobs2 = raw_jobs.clone()
+        let job1_v2 = without_key(raw_jobs2[1].clone(), "profile".clone())
+        let job1_v2b = without_key(job1_v2.clone(), "plan".clone())
+        let jobs_v2 = replace_list_item(
+            field_json(raw.clone(), "jobs".clone()),
+            1,
+            job1_v2b,
+        )
+        let raw_v2a = set_field(raw.clone(), "jobs".clone(), jobs_v2)
+        let raw_v2 = set_field(raw_v2a, "version".clone(), std.json.Value.from_u64(2))
+        let text_v2 = std.json.encode_pretty(raw_v2)
+        std.sys.Fs.write(
+            std.path.join(dir.clone(), QUEUE_FILE.clone()),
+            std.bytes.of_str(text_v2.clone()),
+        )?
+        let v2 = list(dir.clone()).value()?
+        assert v2[1].revision == Option.Some(4)
+        assert v2[1].snapshot == Option.Some("render-snapshot-r000004-x.kdenlive".clone())
+        assert v2[1].plan == Option.None
+        assert v2[1].profile == Option.None
+    }
+}
+
+test "corrupt_queue_file_is_reported" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live } {
+        let t = std.test.TempDir.with_prefix("widevideo-jobs-corrupt-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        std.sys.Fs.write(
+            std.path.join(dir.clone(), QUEUE_FILE.clone()),
+            std.bytes.of_str("{not json".clone()),
+        )?
+        match list(dir.clone()) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert std.text.contains(
+                    widevideo.host.HostError.message(e.clone()),
+                    "corrupt render queue".clone(),
+                )
+            },
+        }
+    }
+}
+
+test "duplicate_copies_the_snapshot_and_picks_a_unique_output" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live } {
+        let t = std.test.TempDir.with_prefix("widevideo-jobs-duplicate-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let first = new_job("out.mp4 (0+2)".clone())
+        first.params = render_params("out.mp4".clone(), 2, 0)
+        first.snapshot = Option.Some("render-snapshot-job-1.kdenlive".clone())
+        std.sys.Fs.write(
+            std.path.join(dir.clone(), "render-snapshot-job-1.kdenlive".clone()),
+            std.bytes.of_str("project".clone()),
+        )?
+        let original = enqueue(dir.clone(), first).value()?
+        std.sys.Fs.write(
+            std.path.join(dir.clone(), "out-copy.mp4".clone()),
+            std.bytes.of_str("taken".clone()),
+        )?
+
+        let copy = duplicate(dir.clone(), original.id.clone()).value()?
+        assert copy.id == "job-2"
+        assert copy.status == "queued"
+        assert copy.out == "out-copy-2.mp4"
+        assert field_str(copy.params.clone(), "out".clone()) == "out-copy-2.mp4"
+        assert require_plan(copy.plan.clone()).out == "out-copy-2.mp4"
+        assert copy.label == "out-copy-2.mp4 (0+2)"
+        assert copy.snapshot == Option.Some("render-snapshot-job-2.kdenlive".clone())
+        assert std.sys.Fs.read_text(
+            std.path.join(dir.clone(), "render-snapshot-job-2.kdenlive".clone()),
+        )? == "project"
+        assert copy.profile == Option.Some(widevideo.core.Profile.hd_1080p25())
+
+        let third = duplicate(dir.clone(), original.id.clone()).value()?
+        assert third.id == "job-3"
+        assert third.out == "out-copy-3.mp4"
+
+        let custom = new_job("My export".clone())
+        custom.label = "My export".clone()
+        custom.out = "custom.mp4".clone()
+        custom.params = render_params("custom.mp4".clone(), 2, 0)
+        custom.snapshot = Option.None
+        let custom_job = enqueue(dir.clone(), custom).value()?
+        let custom_copy = duplicate(dir.clone(), custom_job.id.clone()).value()?
+        assert custom_copy.label == "My export (copy)"
+        assert custom_copy.out == "custom-copy.mp4"
+        assert custom_copy.snapshot.is_none()
+
+        let _ = require_job(claim_next(dir.clone()).value()?)
+        assert duplicate(dir.clone(), original.id.clone()).is_err()
+    }
+}
+
+test "queued_jobs_can_be_reordered_and_edited" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live } {
+        let t = std.test.TempDir.with_prefix("widevideo-jobs-reorder-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let a = enqueue(dir.clone(), new_job("a".clone())).value()?
+        let b = enqueue(dir.clone(), new_job("b".clone())).value()?
+        let c = enqueue(dir.clone(), new_job("c".clone())).value()?
+
+        let moved = move_to(dir.clone(), c.id.clone(), 0).value()?
+        assert moved.id == c.id
+        let ids = job_ids(list(dir.clone()).value()?)
+        assert ids.len() == 3
+        assert ids[0] == c.id
+        assert ids[1] == a.id
+        assert ids[2] == b.id
+
+        let _ = move_to(dir.clone(), c.id.clone(), 99).value()?
+        let ids2 = job_ids(list(dir.clone()).value()?)
+        assert ids2.len() == 3
+        assert ids2[0] == a.id
+        assert ids2[1] == b.id
+        assert ids2[2] == c.id
+        assert move_to(dir.clone(), "job-404".clone(), 0).is_err()
+
+        std.sys.Fs.write(
+            std.path.join(dir.clone(), "old-snapshot.kdenlive".clone()),
+            std.bytes.of_str("old".clone()),
+        )?
+        let edit = new_job("edited".clone())
+        edit.label = "Edited export".clone()
+        edit.out = "edited.mp4".clone()
+        edit.params = render_params("edited.mp4".clone(), 4, 1)
+        edit.start = 1
+        edit.frames = 4
+        edit.revision = Option.Some(9)
+        edit.snapshot = Option.Some("new-snapshot.kdenlive".clone())
+        edit.plan = Option.Some(pinned_plan(16))
+        std.sys.Fs.write(
+            std.path.join(dir.clone(), "new-snapshot.kdenlive".clone()),
+            std.bytes.of_str("new".clone()),
+        )?
+        let q = load(dir.clone()).value()?
+        let qjobs = q.jobs.clone()
+        let j0 = qjobs[0].clone()
+        j0.snapshot = Option.Some("old-snapshot.kdenlive".clone())
+        qjobs[0] = j0.clone()
+        let edited_queue = QueueFile {
+            version: q.version,
+            next_id: q.next_id,
+            jobs: qjobs.clone(),
+        }
+        match save(dir.clone(), edited_queue) {
+            .Ok(()) => (),
+            .Err(_) => {
+                assert false
+            },
+        }
+        let updated = update_queued(dir.clone(), a.id.clone(), edit).value()?
+        assert updated.id == a.id
+        assert updated.label == "Edited export"
+        assert updated.out == "edited.mp4"
+        assert updated.frames == 4
+        assert updated.revision == Option.Some(9)
+        assert require_plan(updated.plan.clone()).crf == 16
+        assert updated.profile == Option.Some(widevideo.core.Profile.hd_1080p25())
+        assert !file_exists(std.path.join(dir.clone(), "old-snapshot.kdenlive".clone()))
+        assert file_exists(std.path.join(dir.clone(), "new-snapshot.kdenlive".clone()))
+        let ids3 = job_ids(list(dir.clone()).value()?)
+        assert ids3.len() == 3
+        assert ids3[0] == a.id
+        assert ids3[1] == b.id
+        assert ids3[2] == c.id
+
+        let _ = require_job(claim_next(dir.clone()).value()?)
+        assert move_to(dir.clone(), a.id.clone(), 2).is_err()
+        assert update_queued(dir.clone(), a.id.clone(), new_job("x".clone())).is_err()
+        let moved_b = move_to(dir.clone(), b.id.clone(), 1).value()?
+        assert moved_b.id == b.id
+    }
+}

@@ -1192,6 +1192,63 @@ pub fn operation_from_json(v: std.json.Value) -> Option<widevideo.core.Operation
     Option.None
 }
 
+pub fn profile_to_json(p: widevideo.core.Profile) -> std.json.Value {
+    let fr: Vec<(str, std.json.Value)> = Vec.new()
+    fr.push(("num".clone(), std.json.Value.from_u64(p.frame_rate.num.to_u64())))
+    fr.push(("den".clone(), std.json.Value.from_u64(p.frame_rate.den.to_u64())))
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("width".clone(), std.json.Value.from_u64(p.width.to_u64())))
+    entries.push(("height".clone(), std.json.Value.from_u64(p.height.to_u64())))
+    entries.push(("frame_rate".clone(), json_obj(fr)))
+    entries.push(("progressive".clone(), std.json.Value.Bool { value: p.progressive }))
+    entries.push(("sample_aspect_num".clone(), std.json.Value.from_u64(p.sample_aspect_num.to_u64())))
+    entries.push(("sample_aspect_den".clone(), std.json.Value.from_u64(p.sample_aspect_den.to_u64())))
+    entries.push(("display_aspect_num".clone(), std.json.Value.from_u64(p.display_aspect_num.to_u64())))
+    entries.push(("display_aspect_den".clone(), std.json.Value.from_u64(p.display_aspect_den.to_u64())))
+    entries.push(("colorspace".clone(), std.json.Value.from_u64(p.colorspace.to_u64())))
+    match p.description {
+        Option.Some(d) => entries.push(("description".clone(), std.json.Value.Str { value: d.clone() })),
+        Option.None => (),
+    }
+    json_obj(entries)
+}
+
+pub fn profile_from_json(v: std.json.Value) -> Option<widevideo.core.Profile> {
+    let width = json_get(v.clone(), "width".clone())?.as_u64()?
+    let height = json_get(v.clone(), "height".clone())?.as_u64()?
+    let fr_v = json_get(v.clone(), "frame_rate".clone())?
+    let num = json_get(fr_v.clone(), "num".clone())?.as_u64()?
+    let den = json_get(fr_v.clone(), "den".clone())?.as_u64()?
+    let progressive = json_get(v.clone(), "progressive".clone())?.as_bool()?
+    let san = json_get(v.clone(), "sample_aspect_num".clone())?.as_u64()?
+    let sad = json_get(v.clone(), "sample_aspect_den".clone())?.as_u64()?
+    let dan = json_get(v.clone(), "display_aspect_num".clone())?.as_u64()?
+    let dad = json_get(v.clone(), "display_aspect_den".clone())?.as_u64()?
+    let colorspace = json_get(v.clone(), "colorspace".clone())?.as_u64()?
+    let description: Option<str> = match json_get(v.clone(), "description".clone()) {
+        Option.Some(d) => {
+            if d.is_null() {
+                Option.None
+            } else {
+                Option.Some(d.as_str()?)
+            }
+        },
+        Option.None => Option.None,
+    }
+    Option.Some(widevideo.core.Profile {
+        width: width.to_u32(),
+        height: height.to_u32(),
+        frame_rate: widevideo.core.FrameRate { num: num.to_u32(), den: den.to_u32() },
+        progressive: progressive,
+        sample_aspect_num: san.to_u32(),
+        sample_aspect_den: sad.to_u32(),
+        display_aspect_num: dan.to_u32(),
+        display_aspect_den: dad.to_u32(),
+        colorspace: colorspace.to_u32(),
+        description: description,
+    })
+}
+
 pub fn sort_string_entries(entries: Vec<(str, std.json.Value)>) -> Vec<(str, std.json.Value)> {
     let out: Vec<(str, std.json.Value)> = entries.clone()
     let n = out.len()

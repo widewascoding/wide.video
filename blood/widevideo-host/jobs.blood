@@ -1,0 +1,1493 @@
+namespace widevideo.host.jobs
+
+// Render presets and the per-session render queue. Mirrors
+// crates/widevideo-host/src/jobs.rs.
+//
+// Blood has no Drop, so a WorkerGuard is released explicitly with
+// release_worker instead of on scope exit.
+
+pub const QUEUE_FILE: str = "render-queue.json"
+pub const WORKER_LOCK_FILE: str = "render-worker.lock"
+pub const WORKER_PID_FILE: str = "render-worker.pid"
+const STALE_ERROR: str = "render worker stopped before the job finished"
+pub const QUEUE_VERSION: u32 = 4
+
+@derive(Eq)
+pub struct RenderPreset {
+    id: str
+    name: str
+    description: str
+    format: str
+    preset: str
+    crf: u32
+    audio: bool
+    extension: str
+    faststart: bool
+}
+
+@derive(Eq)
+pub struct PinnedRenderPlan {
+    out: str
+    format: str
+    preset_id: Option<str> = .None
+    preset: str
+    crf: u32
+    no_audio: bool
+    start: i64
+    frames: i64
+    faststart: bool
+    draft_width: Option<u32> = .None
+    draft_height: Option<u32> = .None
+    proxies: bool = false
+}
+
+@derive(Eq)
+pub struct JobProgress {
+    frames_done: i64
+    frames_total: i64
+    percent: u32
+    updated_at: u64
+}
+
+pub struct RenderJob {
+    id: str
+    status: str
+    method: str
+    label: str
+    params: std.json.Value
+    out: str
+    format: str
+    preset_id: Option<str> = .None
+    start: i64
+    frames: i64
+    revision: Option<u64> = .None
+    snapshot: Option<str> = .None
+    plan: Option<PinnedRenderPlan> = .None
+    profile: Option<widevideo.core.Profile> = .None
+    progress: Option<JobProgress> = .None
+    cancel_requested: bool = false
+    created_at: u64
+    started_at: Option<u64> = .None
+    finished_at: Option<u64> = .None
+    error: Option<str> = .None
+    result: Option<std.json.Value> = .None
+}
+
+struct QueueFile {
+    version: u32
+    next_id: u64
+    jobs: Vec<RenderJob>
+}
+
+pub struct NewJob {
+    method: str
+    label: str
+    params: std.json.Value
+    out: str
+    format: str
+    preset_id: Option<str> = .None
+    start: i64
+    frames: i64
+    revision: Option<u64> = .None
+    snapshot: Option<str> = .None
+    plan: Option<PinnedRenderPlan> = .None
+    profile: Option<widevideo.core.Profile> = .None
+}
+
+pub struct WorkerGuard {
+    file: Option<std.sys.Fs.Lock>
+    pid_path: str
+}
+
+// ---------------------------------------------------------------------------
+// Presets.
+
+fn mp4_preset(id: str, name: str, description: str, preset: str, crf: u32) -> RenderPreset {
+    RenderPreset {
+        id: id.clone(),
+        name: name.clone(),
+        description: description.clone(),
+        format: "mp4".clone(),
+        preset: preset.clone(),
+        crf: crf,
+        audio: true,
+        extension: "mp4".clone(),
+        faststart: true,
+    }
+}
+
+pub fn presets() -> Vec<RenderPreset> {
+    let out: Vec<RenderPreset> = Vec.new()
+    out.push(mp4_preset(
+        "mp4_h264_master".clone(),
+        "H.264 Master (small files)".clone(),
+        "libx264 slow, CRF 18, AAC audio - archival quality MP4".clone(),
+        "slow".clone(),
+        18,
+    ))
+    out.push(mp4_preset(
+        "mp4_h264_high".clone(),
+        "H.264 High Quality".clone(),
+        "libx264 medium, CRF 20, AAC audio - default delivery MP4".clone(),
+        "medium".clone(),
+        20,
+    ))
+    out.push(mp4_preset(
+        "mp4_h264_web".clone(),
+        "H.264 Web / Social".clone(),
+        "libx264 fast, CRF 23, AAC audio - quick upload MP4".clone(),
+        "fast".clone(),
+        23,
+    ))
+    out.push(mp4_preset(
+        "mp4_h264_draft".clone(),
+        "H.264 Fast Draft".clone(),
+        "libx264 ultrafast, CRF 30 - fastest encode for review".clone(),
+        "ultrafast".clone(),
+        30,
+    ))
+    out.push(RenderPreset {
+        id: "png_sequence".clone(),
+        name: "PNG Image Sequence".clone(),
+        description: "Numbered PNG frames (frame-%05d.png) for compositing".clone(),
+        format: "png_sequence".clone(),
+        preset: "png".clone(),
+        crf: 0,
+        audio: false,
+        extension: "frame-%05d.png".clone(),
+        faststart: false,
+    })
+    out
+}
+
+pub fn find_preset(id: str) -> Option<RenderPreset> {
+    let all = presets()
+    for i in 0..all.len() {
+        if all[i].id == id {
+            return Option.Some(all[i].clone())
+        }
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Queue JSON codec (serde-compatible field names, order and explicit nulls).
+
+fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    widevideo.host.codec.json_get(v, key)
+}
+
+fn json_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+fn opt_u64_to_json(v: Option<u64>) -> std.json.Value {
+    match v {
+        Option.Some(x) => std.json.Value.from_u64(x),
+        Option.None => std.json.Value.Null,
+    }
+}
+
+fn opt_u32_to_json(v: Option<u32>) -> std.json.Value {
+    match v {
+        Option.Some(x) => std.json.Value.from_u64(x.to_u64()),
+        Option.None => std.json.Value.Null,
+    }
+}
+
+fn opt_value_to_json(v: Option<std.json.Value>) -> std.json.Value {
+    match v {
+        Option.Some(x) => x.clone(),
+        Option.None => std.json.Value.Null,
+    }
+}
+
+fn opt_u64_field(v: std.json.Value, key: str) -> Option<Option<u64>> {
+    match json_get(v, key) {
+        Option.Some(raw) => {
+            if raw.is_null() {
+                Option.Some(Option.None)
+            } else {
+                match raw.as_u64() {
+                    Option.Some(n) => Option.Some(Option.Some(n)),
+                    Option.None => Option.None,
+                }
+            }
+        },
+        Option.None => Option.Some(Option.None),
+    }
+}
+
+fn opt_str_field(v: std.json.Value, key: str) -> Option<Option<str>> {
+    match json_get(v, key) {
+        Option.Some(raw) => {
+            if raw.is_null() {
+                Option.Some(Option.None)
+            } else {
+                match raw.as_str() {
+                    Option.Some(s) => Option.Some(Option.Some(s.clone())),
+                    Option.None => Option.None,
+                }
+            }
+        },
+        Option.None => Option.Some(Option.None),
+    }
+}
+
+fn pinned_plan_to_json(p: PinnedRenderPlan) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("out".clone(), json_str(p.out.clone())))
+    entries.push(("format".clone(), json_str(p.format.clone())))
+    entries.push(("preset_id".clone(), widevideo.host.codec.opt_str_to_json(p.preset_id.clone())))
+    entries.push(("preset".clone(), json_str(p.preset.clone())))
+    entries.push(("crf".clone(), std.json.Value.from_u64(p.crf.to_u64())))
+    entries.push(("no_audio".clone(), std.json.Value.Bool { value: p.no_audio }))
+    entries.push(("start".clone(), std.json.Value.from_i64(p.start)))
+    entries.push(("frames".clone(), std.json.Value.from_i64(p.frames)))
+    entries.push(("faststart".clone(), std.json.Value.Bool { value: p.faststart }))
+    entries.push(("draft_width".clone(), opt_u32_to_json(p.draft_width)))
+    entries.push(("draft_height".clone(), opt_u32_to_json(p.draft_height)))
+    entries.push(("proxies".clone(), std.json.Value.Bool { value: p.proxies }))
+    widevideo.host.codec.json_obj(entries)
+}
+
+fn pinned_plan_from_json(v: std.json.Value) -> Option<PinnedRenderPlan> {
+    let out = json_get(v.clone(), "out".clone())?.as_str()?
+    let format = json_get(v.clone(), "format".clone())?.as_str()?
+    let preset_id = opt_str_field(v.clone(), "preset_id".clone())?
+    let preset = json_get(v.clone(), "preset".clone())?.as_str()?
+    let crf = json_get(v.clone(), "crf".clone())?.as_u64()?
+    let no_audio = json_get(v.clone(), "no_audio".clone())?.as_bool()?
+    let start = json_get(v.clone(), "start".clone())?.as_i64()?
+    let frames = json_get(v.clone(), "frames".clone())?.as_i64()?
+    let faststart = json_get(v.clone(), "faststart".clone())?.as_bool()?
+    let draft_width: Option<u32> = match opt_u64_field(v.clone(), "draft_width".clone())? {
+        Option.Some(n) => Option.Some(n.to_u32()),
+        Option.None => Option.None,
+    }
+    let draft_height: Option<u32> = match opt_u64_field(v.clone(), "draft_height".clone())? {
+        Option.Some(n) => Option.Some(n.to_u32()),
+        Option.None => Option.None,
+    }
+    let proxies = match json_get(v.clone(), "proxies".clone()) {
+        Option.Some(raw) => raw.as_bool()?,
+        Option.None => false,
+    }
+    Option.Some(PinnedRenderPlan {
+        out: out.clone(),
+        format: format.clone(),
+        preset_id: preset_id,
+        preset: preset.clone(),
+        crf: crf.to_u32(),
+        no_audio: no_audio,
+        start: start,
+        frames: frames,
+        faststart: faststart,
+        draft_width: draft_width,
+        draft_height: draft_height,
+        proxies: proxies,
+    })
+}
+
+fn job_progress_to_json(p: JobProgress) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("frames_done".clone(), std.json.Value.from_i64(p.frames_done)))
+    entries.push(("frames_total".clone(), std.json.Value.from_i64(p.frames_total)))
+    entries.push(("percent".clone(), std.json.Value.from_u64(p.percent.to_u64())))
+    entries.push(("updated_at".clone(), std.json.Value.from_u64(p.updated_at)))
+    widevideo.host.codec.json_obj(entries)
+}
+
+fn job_progress_from_json(v: std.json.Value) -> Option<JobProgress> {
+    let frames_done = json_get(v.clone(), "frames_done".clone())?.as_i64()?
+    let frames_total = json_get(v.clone(), "frames_total".clone())?.as_i64()?
+    let percent = json_get(v.clone(), "percent".clone())?.as_u64()?
+    let updated_at = json_get(v.clone(), "updated_at".clone())?.as_u64()?
+    Option.Some(JobProgress {
+        frames_done: frames_done,
+        frames_total: frames_total,
+        percent: percent.to_u32(),
+        updated_at: updated_at,
+    })
+}
+
+fn opt_plan_to_json(v: Option<PinnedRenderPlan>) -> std.json.Value {
+    match v {
+        Option.Some(p) => pinned_plan_to_json(p.clone()),
+        Option.None => std.json.Value.Null,
+    }
+}
+
+fn opt_profile_to_json(v: Option<widevideo.core.Profile>) -> std.json.Value {
+    match v {
+        Option.Some(p) => widevideo.host.codec.profile_to_json(p.clone()),
+        Option.None => std.json.Value.Null,
+    }
+}
+
+fn opt_progress_to_json(v: Option<JobProgress>) -> std.json.Value {
+    match v {
+        Option.Some(p) => job_progress_to_json(p.clone()),
+        Option.None => std.json.Value.Null,
+    }
+}
+
+fn render_job_to_json(job: RenderJob) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("id".clone(), json_str(job.id.clone())))
+    entries.push(("status".clone(), json_str(job.status.clone())))
+    entries.push(("method".clone(), json_str(job.method.clone())))
+    entries.push(("label".clone(), json_str(job.label.clone())))
+    entries.push(("params".clone(), job.params.clone()))
+    entries.push(("out".clone(), json_str(job.out.clone())))
+    entries.push(("format".clone(), json_str(job.format.clone())))
+    entries.push(("preset_id".clone(), widevideo.host.codec.opt_str_to_json(job.preset_id.clone())))
+    entries.push(("start".clone(), std.json.Value.from_i64(job.start)))
+    entries.push(("frames".clone(), std.json.Value.from_i64(job.frames)))
+    entries.push(("revision".clone(), opt_u64_to_json(job.revision)))
+    entries.push(("snapshot".clone(), widevideo.host.codec.opt_str_to_json(job.snapshot.clone())))
+    entries.push(("plan".clone(), opt_plan_to_json(job.plan.clone())))
+    entries.push(("profile".clone(), opt_profile_to_json(job.profile.clone())))
+    entries.push(("progress".clone(), opt_progress_to_json(job.progress.clone())))
+    entries.push(("cancel_requested".clone(), std.json.Value.Bool { value: job.cancel_requested }))
+    entries.push(("created_at".clone(), std.json.Value.from_u64(job.created_at)))
+    entries.push(("started_at".clone(), opt_u64_to_json(job.started_at)))
+    entries.push(("finished_at".clone(), opt_u64_to_json(job.finished_at)))
+    entries.push(("error".clone(), widevideo.host.codec.opt_str_to_json(job.error.clone())))
+    entries.push(("result".clone(), opt_value_to_json(job.result.clone())))
+    widevideo.host.codec.json_obj(entries)
+}
+
+fn render_job_from_json(v: std.json.Value) -> Option<RenderJob> {
+    let id = json_get(v.clone(), "id".clone())?.as_str()?
+    let status = json_get(v.clone(), "status".clone())?.as_str()?
+    let method = json_get(v.clone(), "method".clone())?.as_str()?
+    let label = json_get(v.clone(), "label".clone())?.as_str()?
+    let params = json_get(v.clone(), "params".clone())?
+    let out = json_get(v.clone(), "out".clone())?.as_str()?
+    let format = json_get(v.clone(), "format".clone())?.as_str()?
+    let preset_id = opt_str_field(v.clone(), "preset_id".clone())?
+    let start = json_get(v.clone(), "start".clone())?.as_i64()?
+    let frames = json_get(v.clone(), "frames".clone())?.as_i64()?
+    let revision = opt_u64_field(v.clone(), "revision".clone())?
+    let snapshot = opt_str_field(v.clone(), "snapshot".clone())?
+    let plan: Option<PinnedRenderPlan> = match json_get(v.clone(), "plan".clone()) {
+        Option.Some(raw) => {
+            if raw.is_null() {
+                Option.None
+            } else {
+                Option.Some(pinned_plan_from_json(raw.clone())?)
+            }
+        },
+        Option.None => Option.None,
+    }
+    let profile: Option<widevideo.core.Profile> = match json_get(v.clone(), "profile".clone()) {
+        Option.Some(raw) => {
+            if raw.is_null() {
+                Option.None
+            } else {
+                Option.Some(widevideo.host.codec.profile_from_json(raw.clone())?)
+            }
+        },
+        Option.None => Option.None,
+    }
+    let progress: Option<JobProgress> = match json_get(v.clone(), "progress".clone()) {
+        Option.Some(raw) => {
+            if raw.is_null() {
+                Option.None
+            } else {
+                Option.Some(job_progress_from_json(raw.clone())?)
+            }
+        },
+        Option.None => Option.None,
+    }
+    let cancel_requested = match json_get(v.clone(), "cancel_requested".clone()) {
+        Option.Some(raw) => raw.as_bool()?,
+        Option.None => false,
+    }
+    let created_at = json_get(v.clone(), "created_at".clone())?.as_u64()?
+    let started_at = opt_u64_field(v.clone(), "started_at".clone())?
+    let finished_at = opt_u64_field(v.clone(), "finished_at".clone())?
+    let error = opt_str_field(v.clone(), "error".clone())?
+    let result: Option<std.json.Value> = match json_get(v.clone(), "result".clone()) {
+        Option.Some(raw) => {
+            if raw.is_null() {
+                Option.None
+            } else {
+                Option.Some(raw.clone())
+            }
+        },
+        Option.None => Option.None,
+    }
+    Option.Some(RenderJob {
+        id: id.clone(),
+        status: status.clone(),
+        method: method.clone(),
+        label: label.clone(),
+        params: params,
+        out: out.clone(),
+        format: format.clone(),
+        preset_id: preset_id,
+        start: start,
+        frames: frames,
+        revision: revision,
+        snapshot: snapshot,
+        plan: plan,
+        profile: profile,
+        progress: progress,
+        cancel_requested: cancel_requested,
+        created_at: created_at,
+        started_at: started_at,
+        finished_at: finished_at,
+        error: error,
+        result: result,
+    })
+}
+
+fn queue_file_to_json(queue: QueueFile) -> std.json.Value {
+    let jobs_json: Vec<std.json.Value> = Vec.new()
+    for i in 0..queue.jobs.len() {
+        jobs_json.push(render_job_to_json(queue.jobs[i].clone()))
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("version".clone(), std.json.Value.from_u64(queue.version.to_u64())))
+    entries.push(("next_id".clone(), std.json.Value.from_u64(queue.next_id)))
+    entries.push(("jobs".clone(), widevideo.host.codec.json_list(jobs_json)))
+    widevideo.host.codec.json_obj(entries)
+}
+
+fn queue_file_from_json(v: std.json.Value) -> Option<QueueFile> {
+    let version = match json_get(v.clone(), "version".clone()) {
+        Option.Some(raw) => raw.as_u64()?.to_u32(),
+        Option.None => 0,
+    }
+    let next_id = match json_get(v.clone(), "next_id".clone()) {
+        Option.Some(raw) => raw.as_u64()?,
+        Option.None => 0,
+    }
+    let jobs: Vec<RenderJob> = Vec.new()
+    match json_get(v.clone(), "jobs".clone()) {
+        Option.Some(raw) => {
+            if !raw.is_null() {
+                let items = widevideo.host.codec.json_items(raw.clone())?
+                for i in 0..items.len() {
+                    jobs.push(render_job_from_json(items[i].clone())?)
+                }
+            }
+        },
+        Option.None => (),
+    }
+    Option.Some(QueueFile {
+        version: version,
+        next_id: next_id,
+        jobs: jobs,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem, path and string helpers.
+
+fn now_unix() -> u64 needs { std.sys.Clock } {
+    widevideo.host.journal.now_unix()
+}
+
+fn queue_path(dir: str) -> str {
+    std.path.join(dir.clone(), QUEUE_FILE.clone())
+}
+
+fn cancel_flag_path(dir: str, id: str) -> str {
+    std.path.join(dir.clone(), "render-cancel-${id}.flag")
+}
+
+fn is_absolute_path(path: str) -> bool {
+    if path.len() == 0 {
+        return false
+    }
+    let first = path.byte(0)
+    if first == 47 || first == 92 {
+        return true
+    }
+    if path.len() >= 3 && path.byte(1) == 58 && (path.byte(2) == 92 || path.byte(2) == 47) {
+        return true
+    }
+    false
+}
+
+fn last_component(path: str) -> str {
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            cut = i + 1
+        }
+        i += 1
+    }
+    path[cut..path.len()].clone()
+}
+
+fn file_name_opt(path: str) -> Option<str> {
+    let name = last_component(path.clone())
+    if name.len() == 0 {
+        return Option.None
+    }
+    if name == "." || name == ".." {
+        return Option.None
+    }
+    Option.Some(name.clone())
+}
+
+fn parent_path(path: str) -> str {
+    let cut: i64 = -1
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            cut = i.to_i64()
+        }
+        i += 1
+    }
+    if cut < 0 {
+        return ""
+    }
+    let end = cut.to_u64()
+    if end == 0 {
+        return path[0..1].clone()
+    }
+    if end == 2 && path.len() >= 2 && path.byte(1) == 58 {
+        return path[0..3].clone()
+    }
+    path[0..end].clone()
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let result: Result<bool, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.exists(path.clone())?)
+    } catch {
+        _ => .Ok(false),
+    }
+    match result {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path.clone())? } catch { _ => () }
+}
+
+fn plain_file_name(reference: str) -> bool {
+    if reference.len() == 0 {
+        return false
+    }
+    if is_absolute_path(reference.clone()) {
+        return false
+    }
+    let i: u64 = 0
+    while i < reference.len() {
+        let b = reference.byte(i)
+        if b == 47 || b == 92 {
+            return false
+        }
+        i += 1
+    }
+    if reference == "." || reference == ".." {
+        return false
+    }
+    true
+}
+
+fn remove_snapshot(dir: str, snapshot: Option<str>) needs { std.sys.Fs } {
+    match snapshot {
+        Option.Some(reference) => {
+            if std.text.trim(reference.clone()).len() == 0 {
+                return
+            }
+            if !plain_file_name(reference.clone()) {
+                return
+            }
+            remove_quiet(std.path.join(dir.clone(), reference.clone()))
+        },
+        Option.None => (),
+    }
+}
+
+fn remove_cancel_flag(dir: str, id: str) needs { std.sys.Fs } {
+    remove_quiet(cancel_flag_path(dir.clone(), id.clone()))
+}
+
+fn default_label(out: str, start: i64, frames: i64) -> str {
+    let name = match file_name_opt(out.clone()) {
+        Option.Some(n) => n.clone(),
+        Option.None => out.clone(),
+    }
+    "${name} (${start}+${frames})"
+}
+
+fn split_extension(file_name: str) -> (str, str) {
+    let dot: i64 = -1
+    let i: u64 = 0
+    while i < file_name.len() {
+        if file_name.byte(i) == 46 {
+            dot = i.to_i64()
+        }
+        i += 1
+    }
+    if dot > 0 {
+        let index = dot.to_u64()
+        return (file_name[0..index].clone(), file_name[index..file_name.len()].clone())
+    }
+    (file_name.clone(), "".clone())
+}
+
+fn copy_out_taken(dir: str, candidate: str, jobs: Vec<RenderJob>) -> bool needs { std.sys.Fs } {
+    if file_exists(candidate.clone()) {
+        return true
+    }
+    if !is_absolute_path(candidate.clone()) {
+        if file_exists(std.path.join(dir.clone(), candidate.clone())) {
+            return true
+        }
+    }
+    for i in 0..jobs.len() {
+        let job = jobs[i].clone()
+        if job.out == candidate {
+            return true
+        }
+        match json_get(job.params.clone(), "out".clone()) {
+            Option.Some(v) => {
+                match v.as_str() {
+                    Option.Some(s) => {
+                        if s == candidate {
+                            return true
+                        }
+                    },
+                    Option.None => (),
+                }
+            },
+            Option.None => (),
+        }
+        match job.plan.clone() {
+            Option.Some(plan) => {
+                if plan.out == candidate {
+                    return true
+                }
+            },
+            Option.None => (),
+        }
+    }
+    false
+}
+
+fn unique_copy_out(dir: str, out: str, jobs: Vec<RenderJob>) -> str needs { std.sys.Fs } {
+    let parent = parent_path(out.clone())
+    let file_name = match file_name_opt(out.clone()) {
+        Option.Some(n) => n.clone(),
+        Option.None => "render".clone(),
+    }
+    let parts = split_extension(file_name.clone())
+    let stem = parts.0.clone()
+    let extension = parts.1.clone()
+    let counter: u32 = 1
+    loop {
+        let suffix = if counter == 1 {
+            "-copy".clone()
+        } else {
+            "-copy-${counter}"
+        }
+        let candidate = std.path.join(parent.clone(), "${stem}${suffix}${extension}")
+        if !copy_out_taken(dir.clone(), candidate.clone(), jobs.clone()) {
+            return candidate
+        }
+        counter += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Worker slot.
+
+/// Release the worker slot claimed by `try_acquire_worker`.
+pub fn release_worker(move guard: WorkerGuard) needs { std.sys.Fs } {
+    let WorkerGuard { file: file_opt, pid_path: pid_path } = move guard
+    match move file_opt {
+        Option.Some(lock) => {
+            std.sys.Fs.Lock.release(move lock)
+            remove_quiet(pid_path.clone())
+        },
+        Option.None => (),
+    }
+}
+/// Try to become the active render worker. Returns Ok(None) when another
+/// worker currently holds the worker slot.
+pub fn try_acquire_worker(dir: str) -> Result<Option<WorkerGuard>, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Process } {
+    let path = std.path.join(dir.clone(), WORKER_LOCK_FILE.clone())
+    let opened: Result<(), widevideo.host.HostError> = try {
+        let fd = std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadWriteCreate)?
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        _ => .Err(widevideo.host.HostError.Io {
+            context: "failed to open blood/widevideo-host/jobs.blood",
+            source: "I/O error",
+        }),
+    }
+    match opened {
+        .Ok(()) => (),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let kind = std.sys.Fs.Lock.Kind.Exclusive
+    let locked: Result<Option<std.sys.Fs.Lock>, widevideo.host.HostError> = try {
+        .Ok(std.sys.Fs.try_lock_path(path.clone(), kind)?)
+    } catch {
+        _ => .Err(widevideo.host.HostError.Io {
+            context: "failed to lock blood/widevideo-host/jobs.blood",
+            source: "I/O error",
+        }),
+    }
+    match locked {
+        .Err(e) => .Err(e.clone()),
+        .Ok(Option.None) => .Ok(Option.None),
+        .Ok(Option.Some(lock)) => {
+            let pid_path = std.path.join(dir.clone(), WORKER_PID_FILE.clone())
+            let line = "${std.sys.Process.pid()}\n"
+            let _ = try {
+                std.sys.Fs.write(pid_path.clone(), std.bytes.of_str(line.clone()))?
+            } catch {
+                _ => ()
+            }
+            .Ok(Option.Some(WorkerGuard {
+                file: Option.Some(move lock),
+                pid_path: pid_path.clone(),
+            }))
+        },
+    }
+}
+
+/// Whether a live worker currently holds the session's worker slot.
+pub fn worker_active(dir: str) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(dir.clone(), WORKER_LOCK_FILE.clone())
+    if !file_exists(path.clone()) {
+        return false
+    }
+    let kind = std.sys.Fs.Lock.Kind.Exclusive
+    let locked: Result<Option<std.sys.Fs.Lock>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.try_lock_path(path.clone(), kind)?)
+    } catch {
+        _ => .Ok(Option.None),
+    }
+    match locked {
+        .Ok(Option.Some(lock)) => {
+            std.sys.Fs.Lock.release(move lock)
+            false
+        },
+        .Ok(Option.None) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Mark every running job in queue as failed, releasing snapshots and cancel
+/// markers. Returns the failed jobs and the updated queue.
+fn fail_running_jobs(
+    dir: str,
+    queue: QueueFile,
+) -> Result<(Vec<RenderJob>, QueueFile), widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock } {
+    let failed: Vec<RenderJob> = Vec.new()
+    let jobs: Vec<RenderJob> = queue.jobs.clone()
+    for i in 0..jobs.len() {
+        let job = jobs[i].clone()
+        if job.status == "running" {
+            let updated = job.clone()
+            updated.status = "failed".clone()
+            updated.error = Option.Some(STALE_ERROR.clone())
+            updated.finished_at = Option.Some(now_unix())
+            updated.progress = Option.None
+            updated.cancel_requested = false
+            remove_cancel_flag(dir.clone(), job.id.clone())
+            jobs[i] = updated.clone()
+            failed.push(updated.clone())
+        }
+    }
+    let next_queue = QueueFile {
+        version: queue.version,
+        next_id: queue.next_id,
+        jobs: jobs.clone(),
+    }
+    if failed.len() > 0 {
+        for i in 0..failed.len() {
+            remove_snapshot(dir.clone(), failed[i].snapshot.clone())
+        }
+        match save(dir.clone(), next_queue.clone()) {
+            .Ok(()) => (),
+            .Err(e) => return .Err(e.clone()),
+        }
+    }
+    .Ok((failed.clone(), next_queue.clone()))
+}
+
+/// Mark jobs left running by a dead worker as failed. No-op while a live
+/// worker is encoding.
+pub fn fail_stale_running(dir: str) -> Result<Vec<RenderJob>, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock } {
+    if worker_active(dir.clone()) {
+        return .Ok(Vec.new())
+    }
+    let queue = match load(dir.clone()) {
+        .Ok(q) => q.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    match fail_running_jobs(dir.clone(), queue) {
+        .Ok(pair) => .Ok(pair.0.clone()),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+fn load(dir: str) -> Result<QueueFile, widevideo.host.HostError> needs { std.sys.Fs } {
+    let path = queue_path(dir.clone())
+    try {
+        let text = std.sys.Fs.read_text(path.clone())?
+        let parsed = std.json.Value.parse(text.clone())?
+        match queue_file_from_json(parsed) {
+            Option.Some(q) => .Ok(q),
+            Option.None => .Err(widevideo.host.HostError.Session(
+                "corrupt render queue ${path}: invalid queue".clone(),
+            )),
+        }
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            match kind {
+                std.sys.IoKind.NotFound => .Ok(QueueFile {
+                    version: QUEUE_VERSION,
+                    next_id: 1,
+                    jobs: Vec.new(),
+                }),
+                _ => .Err(widevideo.host.HostError.Io {
+                    context: "failed to read render queue ${path}",
+                    source: "I/O error",
+                }),
+            }
+        },
+        _ => .Err(widevideo.host.HostError.Session(
+            "corrupt render queue ${path}: invalid JSON".clone(),
+        )),
+    }
+}
+
+fn save(dir: str, queue: QueueFile) -> Result<(), widevideo.host.HostError> needs { std.sys.Fs } {
+    let text = std.json.encode_pretty(queue_file_to_json(queue.clone()))
+    let tmp = std.path.join(dir.clone(), "render-queue.json.tmp")
+    let written: Result<(), widevideo.host.HostError> = try {
+        std.sys.Fs.write(tmp.clone(), std.bytes.of_str(text.clone()))?
+        .Ok(())
+    } catch {
+        _ => .Err(widevideo.host.HostError.Io {
+            context: "failed to write render queue".clone(),
+            source: "I/O error",
+        }),
+    }
+    match written {
+        .Ok(()) => (),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let target = queue_path(dir.clone())
+    try {
+        std.sys.Fs.rename(tmp.clone(), target.clone())?
+        .Ok(())
+    } catch {
+        _ => .Err(widevideo.host.HostError.Io {
+            context: "failed to replace render queue".clone(),
+            source: "I/O error",
+        }),
+    }
+}
+
+/// Read-only view of the queue. Running jobs whose cancel marker exists report
+/// cancel_requested even before the worker persisted the request.
+pub fn list(dir: str) -> Result<Vec<RenderJob>, widevideo.host.HostError> needs { std.sys.Fs } {
+    let queue = match load(dir.clone()) {
+        .Ok(q) => q.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let jobs: Vec<RenderJob> = queue.jobs.clone()
+    for i in 0..jobs.len() {
+        let job = jobs[i].clone()
+        if job.status == "running" && file_exists(cancel_flag_path(dir.clone(), job.id.clone())) {
+            let updated = job.clone()
+            updated.cancel_requested = true
+            jobs[i] = updated.clone()
+        }
+    }
+    .Ok(jobs.clone())
+}
+
+fn find_job_index(jobs: Vec<RenderJob>, id: str) -> Option<u64> {
+    for i in 0..jobs.len() {
+        if jobs[i].id == id {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+/// Look up a single job by id.
+pub fn get(dir: str, id: str) -> Result<RenderJob, widevideo.host.HostError> needs { std.sys.Fs } {
+    let jobs = match list(dir.clone()) {
+        .Ok(j) => j.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    match find_job_index(jobs.clone(), id.clone()) {
+        Option.Some(i) => .Ok(jobs[i].clone()),
+        Option.None => .Err(widevideo.host.HostError.Session(
+            "render job '${id}' not found".clone(),
+        )),
+    }
+}
+
+pub fn enqueue(dir: str, new: NewJob) -> Result<RenderJob, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock } {
+    let queue = match load(dir.clone()) {
+        .Ok(q) => q.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let next = if queue.next_id > 1 { queue.next_id } else { 1 }
+    let id = "job-${next}"
+    let job = RenderJob {
+        id: id.clone(),
+        status: "queued".clone(),
+        method: new.method.clone(),
+        label: new.label.clone(),
+        params: new.params.clone(),
+        out: new.out.clone(),
+        format: new.format.clone(),
+        preset_id: new.preset_id.clone(),
+        start: new.start,
+        frames: new.frames,
+        revision: new.revision,
+        snapshot: new.snapshot.clone(),
+        plan: new.plan.clone(),
+        profile: new.profile.clone(),
+        progress: Option.None,
+        cancel_requested: false,
+        created_at: now_unix(),
+        started_at: Option.None,
+        finished_at: Option.None,
+        error: Option.None,
+        result: Option.None,
+    }
+    let jobs: Vec<RenderJob> = queue.jobs.clone()
+    jobs.push(job.clone())
+    let updated = QueueFile {
+        version: QUEUE_VERSION,
+        next_id: next + 1,
+        jobs: jobs.clone(),
+    }
+    match save(dir.clone(), updated.clone()) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(e.clone()),
+    }
+    .Ok(job.clone())
+}
+
+/// Cancel a queued job, or request cancellation of a running job via a marker
+/// file. Already finished jobs are left untouched.
+pub fn cancel(dir: str, id: str) -> Result<RenderJob, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock } {
+    let queue = match load(dir.clone()) {
+        .Ok(q) => q.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let jobs: Vec<RenderJob> = queue.jobs.clone()
+    let index = match find_job_index(jobs.clone(), id.clone()) {
+        Option.Some(i) => i,
+        Option.None => return .Err(widevideo.host.HostError.Session(
+            "render job '${id}' not found".clone(),
+        )),
+    }
+    let job = jobs[index].clone()
+    if job.status == "queued" {
+        let updated = job.clone()
+        updated.status = "cancelled".clone()
+        updated.finished_at = Option.Some(now_unix())
+        updated.error = Option.Some("cancelled before rendering".clone())
+        jobs[index] = updated.clone()
+        let next_queue = QueueFile {
+            version: queue.version,
+            next_id: queue.next_id,
+            jobs: jobs.clone(),
+        }
+        match save(dir.clone(), next_queue.clone()) {
+            .Ok(()) => (),
+            .Err(e) => return .Err(e.clone()),
+        }
+        remove_snapshot(dir.clone(), updated.snapshot.clone())
+        return .Ok(updated.clone())
+    }
+    if job.status == "running" {
+        let flag = cancel_flag_path(dir.clone(), id.clone())
+        let marker = "${now_unix()}\n"
+        let written: Result<(), widevideo.host.HostError> = try {
+            std.sys.Fs.write(flag.clone(), std.bytes.of_str(marker.clone()))?
+            .Ok(())
+        } catch {
+            _ => .Err(widevideo.host.HostError.Io {
+                context: "failed to write render cancel marker".clone(),
+                source: "I/O error",
+            }),
+        }
+        match written {
+            .Ok(()) => (),
+            .Err(e) => return .Err(e.clone()),
+        }
+        let updated = job.clone()
+        updated.cancel_requested = true
+        return .Ok(updated.clone())
+    }
+    .Err(widevideo.host.HostError.Session(
+        "render job '${id}' is already ${job.status}".clone(),
+    ))
+}
+
+/// Whether cancellation of id has been requested (marker present).
+pub fn cancel_requested(dir: str, id: str) -> bool needs { std.sys.Fs } {
+    file_exists(cancel_flag_path(dir.clone(), id.clone()))
+}
+
+fn replace_param(params: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match params {
+        std.json.Value.Object { keys, values } => {
+            let out = std.json.object()
+            let found = false
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    out.push(key.clone(), value.clone())
+                    found = true
+                } else {
+                    out.push(keys[i].clone(), values[i].clone())
+                }
+            }
+            if !found {
+                out.push(key.clone(), value.clone())
+            }
+            out.finish()
+        },
+        other => other.clone(),
+    }
+}
+
+/// Duplicate a queued job as a new queued job at the end of the queue. The
+/// snapshot file is copied to a new plain name and the output path gets a
+/// unique -copy suffix.
+pub fn duplicate(dir: str, id: str) -> Result<RenderJob, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock } {
+    let queue = match load(dir.clone()) {
+        .Ok(q) => q.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let jobs: Vec<RenderJob> = queue.jobs.clone()
+    let source_index = match find_job_index(jobs.clone(), id.clone()) {
+        Option.Some(i) => i,
+        Option.None => return .Err(widevideo.host.HostError.Session(
+            "render job '${id}' not found".clone(),
+        )),
+    }
+    let source = jobs[source_index].clone()
+    if source.status != "queued" {
+        return .Err(widevideo.host.HostError.Session(
+            "render job '${id}' is ${source.status} and cannot be duplicated".clone(),
+        ))
+    }
+    let next = if queue.next_id > 1 { queue.next_id } else { 1 }
+    let new_id = "job-${next}"
+    let snapshot: Option<str> = match source.snapshot.clone() {
+        Option.Some(reference) => {
+            if !plain_file_name(reference.clone()) {
+                return .Err(widevideo.host.HostError.Session(
+                    "render job '${id}' snapshot reference '${reference}' is not a plain file name".clone(),
+                ))
+            }
+            let target_name = "render-snapshot-${new_id}.kdenlive"
+            let from_path = std.path.join(dir.clone(), reference.clone())
+            let to_path = std.path.join(dir.clone(), target_name.clone())
+            let copied: Result<(), widevideo.host.HostError> = try {
+                let bytes = std.sys.Fs.read(from_path.clone())?
+                std.sys.Fs.write(to_path.clone(), bytes)?
+                .Ok(())
+            } catch {
+                _ => .Err(widevideo.host.HostError.Io {
+                    context: "failed to copy project snapshot ${from_path}",
+                    source: "I/O error",
+                }),
+            }
+            match copied {
+                .Ok(()) => (),
+                .Err(e) => return .Err(e.clone()),
+            }
+            Option.Some(target_name.clone())
+        },
+        Option.None => Option.None,
+    }
+    let out = unique_copy_out(dir.clone(), source.out.clone(), jobs.clone())
+    let params = replace_param(source.params.clone(), "out".clone(), json_str(out.clone()))
+    let plan: Option<PinnedRenderPlan> = match source.plan.clone() {
+        Option.Some(p) => {
+            let updated = p.clone()
+            updated.out = out.clone()
+            Option.Some(updated.clone())
+        },
+        Option.None => Option.None,
+    }
+    let label = if source.label == default_label(source.out.clone(), source.start, source.frames) {
+        default_label(out.clone(), source.start, source.frames)
+    } else {
+        "${source.label} (copy)"
+    }
+    let job = RenderJob {
+        id: new_id.clone(),
+        status: "queued".clone(),
+        method: source.method.clone(),
+        label: label.clone(),
+        params: params,
+        out: out.clone(),
+        format: source.format.clone(),
+        preset_id: source.preset_id.clone(),
+        start: source.start,
+        frames: source.frames,
+        revision: source.revision,
+        snapshot: snapshot.clone(),
+        plan: plan,
+        profile: source.profile.clone(),
+        progress: Option.None,
+        cancel_requested: false,
+        created_at: now_unix(),
+        started_at: Option.None,
+        finished_at: Option.None,
+        error: Option.None,
+        result: Option.None,
+    }
+    jobs.push(job.clone())
+    let updated_queue = QueueFile {
+        version: QUEUE_VERSION,
+        next_id: next + 1,
+        jobs: jobs.clone(),
+    }
+    match save(dir.clone(), updated_queue.clone()) {
+        .Ok(()) => (),
+        .Err(e) => {
+            remove_snapshot(dir.clone(), job.snapshot.clone())
+            return .Err(e.clone())
+        },
+    }
+    .Ok(job.clone())
+}
+
+/// Move a queued job to to_index in the queue list. A target past the end
+/// clamps to the last position.
+pub fn move_to(dir: str, id: str, to_index: u64) -> Result<RenderJob, widevideo.host.HostError> needs { std.sys.Fs } {
+    let queue = match load(dir.clone()) {
+        .Ok(q) => q.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let jobs: Vec<RenderJob> = queue.jobs.clone()
+    let index = match find_job_index(jobs.clone(), id.clone()) {
+        Option.Some(i) => i,
+        Option.None => return .Err(widevideo.host.HostError.Session(
+            "render job '${id}' not found".clone(),
+        )),
+    }
+    let current = jobs[index].clone()
+    if current.status != "queued" {
+        return .Err(widevideo.host.HostError.Session(
+            "render job '${id}' is ${current.status} and cannot be reordered".clone(),
+        ))
+    }
+    let removed: Result<RenderJob, std.NotFound> = try {
+        .Ok(jobs.remove(index)?)
+    } catch {
+        _ => .Err(std.NotFound {})
+    }
+    let job = match removed {
+        .Ok(j) => j.clone(),
+        .Err(_) => return .Err(widevideo.host.HostError.Session(
+            "render job '${id}' not found".clone(),
+        )),
+    }
+    let target = if to_index < jobs.len() { to_index } else { jobs.len() }
+    let inserted: Result<(), std.NotFound> = try {
+        jobs.insert(target, job.clone())?
+        .Ok(())
+    } catch {
+        _ => .Err(std.NotFound {})
+    }
+    match inserted {
+        .Ok(()) => (),
+        .Err(_) => return .Err(widevideo.host.HostError.Session(
+            "render job '${id}' not found".clone(),
+        )),
+    }
+    let updated = QueueFile {
+        version: queue.version,
+        next_id: queue.next_id,
+        jobs: jobs.clone(),
+    }
+    match save(dir.clone(), updated.clone()) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(e.clone()),
+    }
+    .Ok(job.clone())
+}
+
+/// Replace the parameters of a queued job, keeping its id and position. The
+/// previous snapshot is removed once the updated job is saved.
+pub fn update_queued(dir: str, id: str, new: NewJob) -> Result<RenderJob, widevideo.host.HostError> needs { std.sys.Fs } {
+    let queue = match load(dir.clone()) {
+        .Ok(q) => q.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let jobs: Vec<RenderJob> = queue.jobs.clone()
+    let index = match find_job_index(jobs.clone(), id.clone()) {
+        Option.Some(i) => i,
+        Option.None => return .Err(widevideo.host.HostError.Session(
+            "render job '${id}' not found".clone(),
+        )),
+    }
+    let job = jobs[index].clone()
+    if job.status != "queued" {
+        return .Err(widevideo.host.HostError.Session(
+            "render job '${id}' is ${job.status} and cannot be edited".clone(),
+        ))
+    }
+    let old_snapshot = job.snapshot.clone()
+    let updated = RenderJob {
+        id: job.id.clone(),
+        status: "queued".clone(),
+        method: new.method.clone(),
+        label: new.label.clone(),
+        params: new.params.clone(),
+        out: new.out.clone(),
+        format: new.format.clone(),
+        preset_id: new.preset_id.clone(),
+        start: new.start,
+        frames: new.frames,
+        revision: new.revision,
+        snapshot: new.snapshot.clone(),
+        plan: new.plan.clone(),
+        profile: new.profile.clone(),
+        progress: Option.None,
+        cancel_requested: false,
+        created_at: job.created_at,
+        started_at: job.started_at,
+        finished_at: job.finished_at,
+        error: job.error.clone(),
+        result: job.result.clone(),
+    }
+    jobs[index] = updated.clone()
+    let next_queue = QueueFile {
+        version: queue.version,
+        next_id: queue.next_id,
+        jobs: jobs.clone(),
+    }
+    match save(dir.clone(), next_queue.clone()) {
+        .Ok(()) => (),
+        .Err(e) => {
+            remove_snapshot(dir.clone(), updated.snapshot.clone())
+            return .Err(e.clone())
+        },
+    }
+    if old_snapshot != updated.snapshot {
+        remove_snapshot(dir.clone(), old_snapshot.clone())
+    }
+    .Ok(updated.clone())
+}
+
+/// Record encode progress for a running job. Progress for a job that is no
+/// longer running is ignored.
+pub fn update_progress(dir: str, id: str, progress: JobProgress) -> Result<(), widevideo.host.HostError> needs { std.sys.Fs } {
+    let queue = match load(dir.clone()) {
+        .Ok(q) => q.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let jobs: Vec<RenderJob> = queue.jobs.clone()
+    let index = match find_job_index(jobs.clone(), id.clone()) {
+        Option.Some(i) => i,
+        Option.None => return .Ok(()),
+    }
+    let job = jobs[index].clone()
+    if job.status != "running" {
+        return .Ok(())
+    }
+    let updated = job.clone()
+    updated.progress = Option.Some(progress.clone())
+    jobs[index] = updated.clone()
+    let next_queue = QueueFile {
+        version: queue.version,
+        next_id: queue.next_id,
+        jobs: jobs.clone(),
+    }
+    match save(dir.clone(), next_queue.clone()) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+/// Mark a running job cancelled after its worker stopped melt. Returns
+/// Ok(None) if the job is no longer running.
+pub fn mark_cancelled(dir: str, id: str) -> Result<Option<RenderJob>, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock } {
+    let queue = match load(dir.clone()) {
+        .Ok(q) => q.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    remove_cancel_flag(dir.clone(), id.clone())
+    let jobs: Vec<RenderJob> = queue.jobs.clone()
+    let index = match find_job_index(jobs.clone(), id.clone()) {
+        Option.Some(i) => i,
+        Option.None => return .Ok(Option.None),
+    }
+    let job = jobs[index].clone()
+    if job.status != "running" {
+        return .Ok(Option.None)
+    }
+    let updated = job.clone()
+    updated.status = "cancelled".clone()
+    updated.cancel_requested = true
+    updated.finished_at = Option.Some(now_unix())
+    updated.error = Option.Some("cancelled while rendering".clone())
+    jobs[index] = updated.clone()
+    let next_queue = QueueFile {
+        version: queue.version,
+        next_id: queue.next_id,
+        jobs: jobs.clone(),
+    }
+    match save(dir.clone(), next_queue.clone()) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(e.clone()),
+    }
+    remove_snapshot(dir.clone(), updated.snapshot.clone())
+    .Ok(Option.Some(updated.clone()))
+}
+
+/// Claim the next queued job (marking it running and saving the queue).
+pub fn claim_next(dir: str) -> Result<Option<RenderJob>, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock } {
+    let queue = match load(dir.clone()) {
+        .Ok(q) => q.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let pair = match fail_running_jobs(dir.clone(), queue) {
+        .Ok(p) => p.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let cleaned = pair.1.clone()
+    let jobs: Vec<RenderJob> = cleaned.jobs.clone()
+    let found: Option<u64> = Option.None
+    for i in 0..jobs.len() {
+        let job = jobs[i].clone()
+        if job.status == "queued" && job.method != "render.enqueue" {
+            found = Option.Some(i)
+            break
+        }
+    }
+    let index = match found {
+        Option.Some(i) => i,
+        Option.None => return .Ok(Option.None),
+    }
+    let job = jobs[index].clone()
+    let updated = job.clone()
+    updated.status = "running".clone()
+    updated.started_at = Option.Some(now_unix())
+    updated.finished_at = Option.None
+    updated.error = Option.None
+    updated.progress = Option.None
+    updated.cancel_requested = false
+    remove_cancel_flag(dir.clone(), job.id.clone())
+    jobs[index] = updated.clone()
+    let next_queue = QueueFile {
+        version: cleaned.version,
+        next_id: cleaned.next_id,
+        jobs: jobs.clone(),
+    }
+    match save(dir.clone(), next_queue.clone()) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(e.clone()),
+    }
+    .Ok(Option.Some(updated.clone()))
+}
+
+pub fn finish(
+    dir: str,
+    id: str,
+    outcome: Result<std.json.Value, str>,
+) -> Result<RenderJob, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock } {
+    let queue = match load(dir.clone()) {
+        .Ok(q) => q.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    remove_cancel_flag(dir.clone(), id.clone())
+    let jobs: Vec<RenderJob> = queue.jobs.clone()
+    let index = match find_job_index(jobs.clone(), id.clone()) {
+        Option.Some(i) => i,
+        Option.None => return .Err(widevideo.host.HostError.Session(
+            "render job '${id}' not found".clone(),
+        )),
+    }
+    let job = jobs[index].clone()
+    let now = now_unix()
+    let updated = job.clone()
+    updated.finished_at = Option.Some(now)
+    match outcome {
+        .Ok(result) => {
+            updated.status = "completed".clone()
+            updated.result = Option.Some(result.clone())
+            updated.error = Option.None
+            let total = match job.progress.clone() {
+                Option.Some(p) => p.frames_total,
+                Option.None => job.frames,
+            }
+            updated.progress = Option.Some(JobProgress {
+                frames_done: total,
+                frames_total: total,
+                percent: 100,
+                updated_at: now,
+            })
+        },
+        .Err(error) => {
+            updated.status = "failed".clone()
+            updated.error = Option.Some(error.clone())
+        },
+    }
+    jobs[index] = updated.clone()
+    let next_queue = QueueFile {
+        version: queue.version,
+        next_id: queue.next_id,
+        jobs: jobs.clone(),
+    }
+    match save(dir.clone(), next_queue.clone()) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(e.clone()),
+    }
+    remove_snapshot(dir.clone(), updated.snapshot.clone())
+    .Ok(updated.clone())
+}
+
+pub fn counts(jobs: Vec<RenderJob>) -> std.json.Value {
+    let queued: u64 = 0
+    let running: u64 = 0
+    let completed: u64 = 0
+    let failed: u64 = 0
+    let cancelled: u64 = 0
+    for i in 0..jobs.len() {
+        let status = jobs[i].status.clone()
+        if status == "queued" {
+            queued += 1
+        } else if status == "running" {
+            running += 1
+        } else if status == "completed" {
+            completed += 1
+        } else if status == "failed" {
+            failed += 1
+        } else if status == "cancelled" {
+            cancelled += 1
+        }
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("cancelled".clone(), std.json.Value.from_u64(cancelled)))
+    entries.push(("completed".clone(), std.json.Value.from_u64(completed)))
+    entries.push(("failed".clone(), std.json.Value.from_u64(failed)))
+    entries.push(("queued".clone(), std.json.Value.from_u64(queued)))
+    entries.push(("running".clone(), std.json.Value.from_u64(running)))
+    entries.push(("total".clone(), std.json.Value.from_u64(jobs.len())))
+    widevideo.host.codec.json_obj(entries)
+}
