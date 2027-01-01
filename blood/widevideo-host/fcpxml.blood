@@ -1,0 +1,758 @@
+namespace widevideo.host.fcpxml
+
+// Final Cut Pro XML (FCPXML 1.10) export. Port of crates/widevideo-host/src/fcpxml.rs.
+
+pub const FCPXML_VERSION: str = "1.10"
+
+@derive(Eq)
+pub struct FcpxmlResult {
+    pub fcpxml: str
+    pub title: str
+    pub format: str
+    pub frame_rate: widevideo.core.FrameRate
+    pub duration_frames: i64
+    pub clips: u64
+    pub assets: u64
+    pub warnings: Vec<str>
+}
+
+struct ExportClip {
+    track_index: u64
+    track_id: str
+    source_index: u64
+    clip: widevideo.core.Clip
+    name: str
+}
+
+struct SpineItem {
+    start: i64
+    duration: i64
+    clip: Option<u64>
+    connected: Vec<u64>
+}
+
+fn char_is_control(ch: std.text.Char) -> bool {
+    ch < 0x20 || (ch >= 0x7f && ch <= 0x9f)
+}
+
+fn replace_controls(raw: str) -> str {
+    let out = ""
+    for ch in raw.chars() {
+        if char_is_control(ch) {
+            out.push(" ")
+        } else {
+            std.text.push_char(mut out, ch)
+        }
+    }
+    out
+}
+
+fn take_chars(text: str, max: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    for ch in text.chars() {
+        if count >= max {
+            break
+        }
+        std.text.push_char(mut out, ch)
+        count += 1
+    }
+    out
+}
+
+fn pad_digits(value: u64, width: u64) -> str {
+    let text = "${value}"
+    let out = ""
+    let pad = if text.len() < width { width - text.len() } else { 0 }
+    for _ in 0..pad {
+        out.push("0")
+    }
+    out.push(text.clone())
+    out
+}
+
+fn max_zero(value: i64) -> i64 {
+    if value > 0 { value } else { 0 }
+}
+
+fn cmp_i64(a: i64, b: i64) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+fn cmp_i32(a: i32, b: i32) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+fn clean_title(raw: str) -> str {
+    let line = replace_controls(raw.clone())
+    let words = std.text.split_whitespace(line.clone())
+    let joined = std.text.join(words.clone(), " ".clone())
+    let trimmed = take_chars(joined.clone(), 120)
+    if trimmed.len() == 0 {
+        "Untitled".clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
+fn escape_xml(raw: str) -> str {
+    let cleaned = ""
+    for ch in raw.chars() {
+        if !char_is_control(ch) || ch == 9 || ch == 10 {
+            std.text.push_char(mut cleaned, ch)
+        }
+    }
+    let step1 = std.text.replace(cleaned.clone(), "&".clone(), "&amp;".clone())
+    let step2 = std.text.replace(step1.clone(), "<".clone(), "&lt;".clone())
+    let step3 = std.text.replace(step2.clone(), ">".clone(), "&gt;".clone())
+    let step4 = std.text.replace(step3.clone(), "\"".clone(), "&quot;".clone())
+    std.text.replace(step4.clone(), "'".clone(), "&apos;".clone())
+}
+
+fn time_value(frames: i64, rate: widevideo.core.FrameRate) -> str {
+    if frames == 0 {
+        return "0s".clone()
+    }
+    let numerator = frames * rate.den.to_i64()
+    let denominator = rate.num.to_i64()
+    let negative = numerator < 0
+    let abs_num = if negative { -numerator } else { numerator }
+    let a = abs_num
+    let b = if denominator > 1 { denominator } else { 1 }
+    while b != 0 {
+        let r = a % b
+        a = b
+        b = r
+    }
+    let gcd = if a > 1 { a } else { 1 }
+    let num = abs_num / gcd
+    let den = denominator / gcd
+    let sign = if negative { "-" } else { "" }
+    if den == 1 {
+        "${sign}${num}s".clone()
+    } else {
+        "${sign}${num}/${den}s".clone()
+    }
+}
+
+fn format_name(rate: widevideo.core.FrameRate, width: u32, height: u32) -> str {
+    let _ = width
+    if rate.den == 1 {
+        "FFVideoFormat${height}p${rate.num}".clone()
+    } else {
+        let hundredths = (rate.num.to_u64() * 100 + rate.den.to_u64() / 2) / rate.den.to_u64()
+        "FFVideoFormat${height}p${pad_digits(hundredths, 4)}".clone()
+    }
+}
+
+fn file_url(resource: str) -> str {
+    let normalised = std.text.replace(resource.clone(), "\\".clone(), "/".clone())
+    if std.text.starts_with(normalised.clone(), "file:".clone()) {
+        return normalised.clone()
+    }
+    let encoded = ""
+    for ch in normalised.chars() {
+        if ch == 32 {
+            encoded.push("%20")
+        } else if ch == 37 {
+            encoded.push("%25")
+        } else if ch == 35 {
+            encoded.push("%23")
+        } else if ch == 63 {
+            encoded.push("%3F")
+        } else if ch == 34 {
+            encoded.push("%22")
+        } else {
+            std.text.push_char(mut encoded, ch)
+        }
+    }
+    if std.text.starts_with(encoded.clone(), "/".clone()) {
+        "file://${encoded}".clone()
+    } else {
+        "file:///${encoded}".clone()
+    }
+}
+
+fn base_name(resource: str) -> Option<str> {
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < resource.len() {
+        let b = resource.byte(i)
+        if b == 47 || b == 92 {
+            cut = i + 1
+        }
+        i += 1
+    }
+    let tail = resource[cut..resource.len()].clone()
+    if tail.len() == 0 {
+        Option.None
+    } else {
+        Option.Some(tail.clone())
+    }
+}
+
+fn clip_name(clip: widevideo.core.Clip, source_caption: Option<str>, resource: Option<str>) -> str {
+    let raw: str = match clip.label.clone() {
+        Option.Some(label) => label.clone(),
+        Option.None => match source_caption.clone() {
+            Option.Some(caption) => caption.clone(),
+            Option.None => match resource.clone() {
+                Option.Some(path) => match base_name(path.clone()) {
+                    Option.Some(name) => name.clone(),
+                    Option.None => clip.id.clone(),
+                },
+                Option.None => clip.id.clone(),
+            },
+        },
+    }
+    let cleaned = replace_controls(raw.clone())
+    let untrimmed = std.text.trim(cleaned.clone())
+    let trimmed = take_chars(untrimmed.clone(), 120)
+    if trimmed.len() == 0 {
+        clip.id.clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
+fn is_generator_source(source: widevideo.core.Source) -> bool {
+    let resource = std.text.trim(source.resource.clone())
+    let lower = std.text.ascii_lower_str(resource.clone())
+    if resource.len() == 0 {
+        return true
+    }
+    if std.text.starts_with(resource.clone(), "<".clone()) || std.text.starts_with(resource.clone(), "#".clone()) {
+        return true
+    }
+    if lower == "black" || lower == "white" || lower == "color" || lower == "colour" {
+        return true
+    }
+    let service = source.service.clone()
+    service == "blipflash"
+        || service == "color"
+        || service == "colour"
+        || service == "kdenlivetitle"
+        || service == "pango"
+        || service == "qtext"
+        || service == "qimage"
+}
+
+fn media_resource(clip: widevideo.core.Clip, source: Option<widevideo.core.Source>) -> Option<str> {
+    match source {
+        Option.Some(src) => {
+            if std.text.trim(src.resource.clone()).len() > 0 && !is_generator_source(src.clone()) {
+                Option.Some(src.resource.clone())
+            } else {
+                Option.None
+            }
+        },
+        Option.None => Option.None,
+    }
+}
+
+fn clip_name_like(source: widevideo.core.Source) -> str {
+    match source.caption.clone() {
+        Option.Some(caption) => {
+            if std.text.trim(caption.clone()).len() > 0 {
+                caption.clone()
+            } else {
+                match base_name(source.resource.clone()) {
+                    Option.Some(name) => name.clone(),
+                    Option.None => source.id.clone(),
+                }
+            }
+        },
+        Option.None => match base_name(source.resource.clone()) {
+            Option.Some(name) => name.clone(),
+            Option.None => source.id.clone(),
+        },
+    }
+}
+
+fn is_primary_index(track_index: u64, primary: Option<u64>) -> bool {
+    match primary {
+        Option.Some(index) => index == track_index,
+        Option.None => false,
+    }
+}
+
+fn lane_value(lanes: Vec<Option<i32>>, track_index: u64, fallback: i32) -> i32 {
+    match lanes[track_index].clone() {
+        Option.Some(lane) => lane,
+        Option.None => fallback,
+    }
+}
+
+fn connected_clip_xml(
+    entry: ExportClip,
+    asset_ids: Vec<Option<str>>,
+    lane: i32,
+    offset: i64,
+    rate: widevideo.core.FrameRate,
+    kind: widevideo.core.TrackKind,
+) -> str {
+    let asset_id: str = match asset_ids[entry.source_index].clone() {
+        Option.Some(id) => id.clone(),
+        Option.None => "r2".clone(),
+    }
+    let format_attr = match kind {
+        widevideo.core.TrackKind.Video => " format=\"r1\"",
+        widevideo.core.TrackKind.Audio => "",
+    }
+    let role_attr = match kind {
+        widevideo.core.TrackKind.Audio => " audioRole=\"dialogue\"",
+        widevideo.core.TrackKind.Video => "",
+    }
+    "                            <asset-clip ref=\"${asset_id}\" lane=\"${lane}\" offset=\"${time_value(offset, rate)}\" name=\"${escape_xml(entry.name.clone())}\" start=\"${time_value(max_zero(entry.clip.source_in.raw), rate)}\" duration=\"${time_value(entry.clip.duration.raw, rate)}\"${format_attr} tcFormat=\"NDF\"${role_attr}/>\n".clone()
+}
+
+pub fn export_fcpxml(project: widevideo.core.Project, title: Option<str>) -> Result<FcpxmlResult, str> {
+    let rate = project.profile.frame_rate
+    if rate.num == 0 || rate.den == 0 {
+        return .Err("project frame rate is zero".clone())
+    }
+    let title_text = match title.clone() {
+        Option.Some(override_title) => clean_title(override_title.clone()),
+        Option.None => clean_title(project.name.clone()),
+    }
+    let format_label = format_name(rate, project.profile.width, project.profile.height)
+
+    let warnings: Vec<str> = Vec.new()
+    let skipped_unsupported: u64 = 0
+    let speed_clips: u64 = 0
+    let effect_clips: u64 = 0
+    let transitions = project.sequence.transitions.len()
+
+    let clips: Vec<ExportClip> = Vec.new()
+    let total_frames: i64 = 0
+    let has_video: Vec<bool> = Vec.new()
+    let has_audio: Vec<bool> = Vec.new()
+    let asset_frames: Vec<i64> = Vec.new()
+    for _ in 0..project.bin.len() {
+        has_video.push(false)
+        has_audio.push(false)
+        asset_frames.push(0)
+    }
+    for track_index in 0..project.sequence.tracks.len() {
+        let track = project.sequence.tracks[track_index].clone()
+        for clip_index in 0..track.clips.len() {
+            let clip = track.clips[clip_index].clone()
+            let end = clip.start.raw + clip.duration.raw
+            if clip.start.raw < 0 || clip.duration.raw <= 0 {
+                return .Err("clip '${clip.id}' has an invalid range [${clip.start.raw}, ${end})".clone())
+            }
+            if end > total_frames {
+                total_frames = end
+            }
+            let source_pos: Option<u64> = match clip.source_id.clone() {
+                Option.Some(source_id) => {
+                    let found: Option<u64> = Option.None
+                    for si in 0..project.bin.len() {
+                        if project.bin[si].id == source_id {
+                            found = Option.Some(si)
+                            break
+                        }
+                    }
+                    found
+                },
+                Option.None => Option.None,
+            }
+            let source_index: u64 = match source_pos {
+                Option.Some(index) => index,
+                Option.None => {
+                    skipped_unsupported += 1
+                    warnings.push("clip '${clip.id}' on ${track.id} has no media source and was not exported".clone())
+                    continue
+                },
+            }
+            let source = project.bin[source_index].clone()
+            let resource_opt = media_resource(clip.clone(), Option.Some(source.clone()))
+            if resource_opt.is_none() {
+                skipped_unsupported += 1
+                warnings.push("clip '${clip.id}' on ${track.id} is a title or generator and was not exported (FCPXML export writes media-backed clips only)".clone())
+                continue
+            }
+            if std.f64.abs(clip.speed - 1.0) > 1e-9 {
+                speed_clips += 1
+            }
+            if clip.effects.len() > 0 {
+                effect_clips += clip.effects.len()
+            }
+            match track.kind {
+                widevideo.core.TrackKind.Video => {
+                    has_video[source_index] = true
+                },
+                widevideo.core.TrackKind.Audio => {
+                    has_audio[source_index] = true
+                },
+            }
+            let raw_speed = clip.speed
+            let clamped_speed = if raw_speed < 0.01 {
+                0.01
+            } else if raw_speed > 100.0 {
+                100.0
+            } else {
+                raw_speed
+            }
+            let consumed_f = std.f64.round(clip.duration.raw.to_f64() * clamped_speed)
+            let consumed = consumed_f.to_i64()
+            let consumed_max = if consumed < 1 { 1 } else { consumed }
+            let source_in = if clip.source_in.raw > 0 { clip.source_in.raw } else { 0 }
+            let candidate = source_in + consumed_max
+            if candidate > asset_frames[source_index] {
+                asset_frames[source_index] = candidate
+            }
+            let name = clip_name(clip.clone(), source.caption.clone(), resource_opt.clone())
+            clips.push(ExportClip {
+                track_index: track_index,
+                track_id: track.id.clone(),
+                source_index: source_index,
+                clip: clip.clone(),
+                name: name.clone(),
+            })
+        }
+    }
+
+    // Primary video track: most clips, ties to the first; fall back to the
+    // first video track so an audio-only timeline still gets a gap spine.
+    let primary: Option<u64> = Option.None
+    let primary_clips: u64 = 0
+    for index in 0..project.sequence.tracks.len() {
+        let track = project.sequence.tracks[index].clone()
+        if track.kind != widevideo.core.TrackKind.Video {
+            continue
+        }
+        let count: u64 = 0
+        for ci in 0..clips.len() {
+            if clips[ci].track_index == index {
+                count += 1
+            }
+        }
+        match primary.clone() {
+            Option.None => {
+                primary = Option.Some(index)
+                primary_clips = count
+            },
+            Option.Some(_) => {
+                if count > primary_clips {
+                    primary = Option.Some(index)
+                    primary_clips = count
+                }
+            },
+        }
+    }
+    let primary_index = primary.clone()
+
+    // Assign asset ids in bin order so the resources block is deterministic.
+    let asset_ids: Vec<Option<str>> = Vec.new()
+    for _ in 0..project.bin.len() {
+        asset_ids.push(Option.None)
+    }
+    let resource_xml = ""
+    resource_xml.push("        <format id=\"r1\" name=\"${escape_xml(format_label.clone())}\" frameDuration=\"${time_value(1, rate)}\" width=\"${project.profile.width}\" height=\"${project.profile.height}\"/>\n")
+    let next_resource: u64 = 2
+    let asset_count: u64 = 0
+    for index in 0..project.bin.len() {
+        let used = false
+        for ci in 0..clips.len() {
+            if clips[ci].source_index == index {
+                used = true
+                break
+            }
+        }
+        if !used {
+            continue
+        }
+        let source = project.bin[index].clone()
+        let resource = source.resource.clone()
+        let id = "r${next_resource}"
+        next_resource += 1
+        asset_ids[index] = Option.Some(id.clone())
+        asset_count += 1
+        let duration_frames = if asset_frames[index] > 1 { asset_frames[index] } else { 1 }
+        match source.length.clone() {
+            Option.Some(length) => {
+                if length.raw > 0 && length.raw > duration_frames {
+                    duration_frames = length.raw
+                }
+            },
+            Option.None => (),
+        }
+        let attrs = ""
+        attrs.push(" start=\"0s\" duration=\"${time_value(duration_frames, rate)}\"")
+        if has_video[index] {
+            attrs.push(" hasVideo=\"1\" format=\"r1\" videoSources=\"1\"")
+        }
+        if has_audio[index] {
+            attrs.push(" hasAudio=\"1\" audioSources=\"1\" audioChannels=\"2\" audioRate=\"48000\"")
+        }
+        resource_xml.push("        <asset id=\"${id}\" name=\"${escape_xml(clip_name_like(source.clone()))}\"${attrs}>\n            <media-rep kind=\"original-media\" src=\"${escape_xml(file_url(resource.clone()))}\"/>\n        </asset>\n")
+    }
+
+    // Build spine items (primary track in record order).
+    let primary_positions: Vec<u64> = Vec.new()
+    for ci in 0..clips.len() {
+        if is_primary_index(clips[ci].track_index, primary_index.clone()) {
+            primary_positions.push(ci)
+        }
+    }
+    primary_positions.sort_by { a, b =>
+        let first = cmp_i64(clips[a].clip.start.raw, clips[b].clip.start.raw)
+        if first == std.Ordering.Equal {
+            std.text.cmp(clips[a].clip.id.clone(), clips[b].clip.id.clone())
+        } else {
+            first
+        }
+    }
+    let spine: Vec<SpineItem> = Vec.new()
+    let cursor: i64 = 0
+    for pi in 0..primary_positions.len() {
+        let position = primary_positions[pi]
+        let start = clips[position].clip.start.raw
+        if start > cursor {
+            spine.push(SpineItem {
+                start: cursor,
+                duration: start - cursor,
+                clip: Option.None,
+                connected: Vec.new(),
+            })
+        }
+        let duration = clips[position].clip.duration.raw
+        spine.push(SpineItem {
+            start: start,
+            duration: duration,
+            clip: Option.Some(position),
+            connected: Vec.new(),
+        })
+        cursor = start + duration
+    }
+    if cursor < total_frames {
+        spine.push(SpineItem {
+            start: cursor,
+            duration: total_frames - cursor,
+            clip: Option.None,
+            connected: Vec.new(),
+        })
+    }
+
+    // Lane numbers: non-primary video tracks get 1.., audio tracks get -1..
+    let video_lane: i32 = 0
+    let audio_lane: i32 = 0
+    let track_lanes: Vec<Option<i32>> = Vec.new()
+    for _ in 0..project.sequence.tracks.len() {
+        track_lanes.push(Option.None)
+    }
+    for index in 0..project.sequence.tracks.len() {
+        let track = project.sequence.tracks[index].clone()
+        if is_primary_index(index, primary_index.clone()) {
+            track_lanes[index] = Option.Some(0)
+            continue
+        }
+        match track.kind {
+            widevideo.core.TrackKind.Video => {
+                video_lane += 1
+                track_lanes[index] = Option.Some(video_lane)
+            },
+            widevideo.core.TrackKind.Audio => {
+                audio_lane += 1
+                track_lanes[index] = Option.Some(-audio_lane)
+            },
+        }
+    }
+    let connected: Vec<u64> = Vec.new()
+    for ci in 0..clips.len() {
+        if !is_primary_index(clips[ci].track_index, primary_index.clone()) {
+            connected.push(ci)
+        }
+    }
+    connected.sort_by { a, b =>
+        let first = cmp_i64(clips[a].clip.start.raw, clips[b].clip.start.raw)
+        if first != std.Ordering.Equal {
+            first
+        } else {
+            let lane_a = lane_value(track_lanes.clone(), clips[a].track_index, 0)
+            let lane_b = lane_value(track_lanes.clone(), clips[b].track_index, 0)
+            let lane_cmp = cmp_i32(lane_a, lane_b)
+            if lane_cmp != std.Ordering.Equal {
+                lane_cmp
+            } else {
+                std.text.cmp(clips[a].clip.id.clone(), clips[b].clip.id.clone())
+            }
+        }
+    }
+    for ci in 0..connected.len() {
+        let position = connected[ci]
+        let start = clips[position].clip.start.raw
+        let target: Option<u64> = Option.None
+        for si in 0..spine.len() {
+            let item = spine[si].clone()
+            if start >= item.start && start < item.start + item.duration {
+                target = Option.Some(si)
+                break
+            }
+        }
+        match target {
+            Option.Some(si) => {
+                let item = spine[si].clone()
+                item.connected.push(position)
+                spine[si] = item.clone()
+            },
+            Option.None => {
+                warnings.push("clip '${clips[position].clip.id}' on ${clips[position].track_id} starts outside the exported spine range and was not exported".clone())
+            },
+        }
+    }
+
+    let spine_xml = ""
+    for si in 0..spine.len() {
+        let item = spine[si].clone()
+        match item.clip.clone() {
+            Option.Some(position) => {
+                let entry = clips[position].clone()
+                let source_index = entry.source_index
+                let asset_id: str = match asset_ids[source_index].clone() {
+                    Option.Some(id) => id.clone(),
+                    Option.None => "r2".clone(),
+                }
+                let clip = entry.clip.clone()
+                let attributes = "ref=\"${asset_id}\" offset=\"${time_value(item.start, rate)}\" name=\"${escape_xml(entry.name.clone())}\" start=\"${time_value(max_zero(clip.source_in.raw), rate)}\" duration=\"${time_value(clip.duration.raw, rate)}\" format=\"r1\" tcFormat=\"NDF\""
+                spine_xml.push("                        <asset-clip ${attributes}")
+                if item.connected.len() == 0 {
+                    spine_xml.push("/>\n")
+                } else {
+                    spine_xml.push(">\n")
+                    for cj in 0..item.connected.len() {
+                        let child_position = item.connected[cj]
+                        let child = clips[child_position].clone()
+                        let child_track = project.sequence.tracks[child.track_index].clone()
+                        let lane = lane_value(track_lanes.clone(), child.track_index, 1)
+                        let child_xml = connected_clip_xml(
+                            clips[child_position].clone(),
+                            asset_ids.clone(),
+                            lane,
+                            child.clip.start.raw - item.start,
+                            rate,
+                            child_track.kind,
+                        )
+                        spine_xml.push(child_xml.clone())
+                    }
+                    spine_xml.push("                        </asset-clip>\n")
+                }
+            },
+            Option.None => {
+                if item.connected.len() == 0 {
+                    spine_xml.push("                        <gap offset=\"${time_value(item.start, rate)}\" duration=\"${time_value(item.duration, rate)}\"/>\n")
+                } else {
+                    spine_xml.push("                        <gap offset=\"${time_value(item.start, rate)}\" duration=\"${time_value(item.duration, rate)}\">\n")
+                    for cj in 0..item.connected.len() {
+                        let child_position = item.connected[cj]
+                        let child = clips[child_position].clone()
+                        let child_track = project.sequence.tracks[child.track_index].clone()
+                        let lane = lane_value(track_lanes.clone(), child.track_index, 1)
+                        let child_xml = connected_clip_xml(
+                            clips[child_position].clone(),
+                            asset_ids.clone(),
+                            lane,
+                            child.clip.start.raw - item.start,
+                            rate,
+                            child_track.kind,
+                        )
+                        spine_xml.push(child_xml.clone())
+                    }
+                    spine_xml.push("                        </gap>\n")
+                }
+            },
+        }
+    }
+    if spine.len() == 0 {
+        let gap_duration = if total_frames > 1 { total_frames } else { 1 }
+        spine_xml.push("                        <gap offset=\"0s\" duration=\"${time_value(gap_duration, rate)}\"/>\n")
+    }
+
+    // Summarise what the exporter could not carry.
+    let notes: Vec<str> = Vec.new()
+    if transitions > 0 {
+        notes.push("${transitions} transition(s) were not exported: FCPXML export writes hard cuts only".clone())
+    }
+    if effect_clips > 0 {
+        notes.push("${effect_clips} clip effect(s) (grades, LUTs, motion, other filters) were not exported".clone())
+    }
+    if speed_clips > 0 {
+        notes.push("${speed_clips} clip(s) with speed changes were exported at normal speed".clone())
+    }
+    let has_mixer = false
+    for ti in 0..project.sequence.tracks.len() {
+        let track = project.sequence.tracks[ti].clone()
+        if track.kind == widevideo.core.TrackKind.Audio {
+            let mixes = project.track_mix.entries()
+            for mi in 0..mixes.len() {
+                if mixes[mi].0 == track.id {
+                    let mix = mixes[mi].1
+                    if std.f64.abs(mix.gain_db) > 1e-9 || std.f64.abs(mix.pan) > 1e-9 {
+                        has_mixer = true
+                    }
+                }
+            }
+        }
+    }
+    if has_mixer {
+        notes.push("audio mixer gain/pan settings were not exported".clone())
+    }
+    let has_markers = false
+    if project.markers.len() > 0 {
+        for mi in 0..project.markers.len() {
+            if project.markers[mi].frame.raw >= 0 {
+                has_markers = true
+            }
+        }
+    }
+    if has_markers {
+        notes.push("${project.markers.len()} marker(s) were not exported".clone())
+    }
+    for ni in 0..notes.len() {
+        warnings.push(notes[ni].clone())
+    }
+
+    let document = ""
+    document.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    document.push("<!DOCTYPE fcpxml>\n")
+    document.push("<fcpxml version=\"${FCPXML_VERSION}\">\n")
+    document.push("    <resources>\n")
+    document.push(resource_xml.clone())
+    document.push("    </resources>\n")
+    document.push("    <library>\n")
+    document.push("        <event name=\"${escape_xml(title_text.clone())}\">\n")
+    document.push("            <project name=\"${escape_xml(title_text.clone())}\">\n")
+    document.push("                <sequence format=\"r1\" duration=\"${time_value(total_frames, rate)}\" tcStart=\"0s\" tcFormat=\"NDF\" audioLayout=\"stereo\" audioRate=\"48k\">\n")
+    document.push("                    <spine>\n")
+    document.push(spine_xml.clone())
+    document.push("                    </spine>\n")
+    document.push("                </sequence>\n")
+    document.push("            </project>\n")
+    document.push("        </event>\n")
+    document.push("    </library>\n")
+    document.push("</fcpxml>\n")
+
+    .Ok(FcpxmlResult {
+        fcpxml: document.clone(),
+        title: title_text.clone(),
+        format: format_label.clone(),
+        frame_rate: rate,
+        duration_frames: total_frames,
+        clips: clips.len(),
+        assets: asset_count,
+        warnings: warnings.clone(),
+    })
+}

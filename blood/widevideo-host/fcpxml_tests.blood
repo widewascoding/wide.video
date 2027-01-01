@@ -1,0 +1,344 @@
+namespace widevideo.host.fcpxml
+
+// Ports of the fcpxml.rs unit tests.
+
+fn rate() -> widevideo.core.FrameRate {
+    widevideo.core.FrameRate { num: 25, den: 1 }
+}
+
+fn source(id: str, resource: str, length: i64) -> widevideo.core.Source {
+    widevideo.core.Source {
+        id: id.clone(),
+        service: "avformat-novalidate".clone(),
+        resource: resource.clone(),
+        length: Option.Some(widevideo.core.Frame.new(length)),
+        caption: Option.None,
+        hash: Option.None,
+        extra: Map.new(),
+        title: Option.None,
+    }
+}
+
+fn clip(id: str, source_id: str, start: i64, duration: i64) -> widevideo.core.Clip {
+    widevideo.core.Clip {
+        id: id.clone(),
+        source_id: Option.Some(source_id.clone()),
+        resource: Option.None,
+        start: widevideo.core.Frame.new(start),
+        duration: widevideo.core.Frame.new(duration),
+        source_in: widevideo.core.Frame.new(0),
+        speed: 1.0,
+        effects: Vec.new(),
+        label: Option.None,
+        color: Option.None,
+    }
+}
+
+fn track(id: str, kind: widevideo.core.TrackKind, clips: Vec<widevideo.core.Clip>) -> widevideo.core.Track {
+    widevideo.core.Track {
+        id: id.clone(),
+        kind: kind,
+        name: "".clone(),
+        muted: false,
+        hidden: false,
+        locked: false,
+        height: 67,
+        clips: clips.clone(),
+        effects: Vec.new(),
+    }
+}
+
+fn project(tracks: Vec<widevideo.core.Track>) -> widevideo.core.Project {
+    let bin: Vec<widevideo.core.Source> = Vec.new()
+    bin.push(source("s1".clone(), "D:/media/Opening Shot.mp4".clone(), 250))
+    bin.push(source("s2".clone(), "D:/media/music.wav".clone(), 500))
+    widevideo.core.Project {
+        id: "p".clone(),
+        name: "My Cut".clone(),
+        profile: widevideo.core.Profile.hd_1080p25(),
+        revision: 0,
+        zone: Option.None,
+        settings: Map.new(),
+        bin: bin.clone(),
+        sequence: widevideo.core.Sequence {
+            id: "seq".clone(),
+            tracks: tracks.clone(),
+            transitions: Vec.new(),
+        },
+        markers: Vec.new(),
+        marker_categories: Vec.new(),
+        guides: Vec.new(),
+        track_mix: Map.new(),
+    }
+}
+
+fn unwrap_fcpxml(r: Result<FcpxmlResult, str>) -> FcpxmlResult {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            assert false
+            FcpxmlResult {
+                fcpxml: "".clone(),
+                title: "".clone(),
+                format: "".clone(),
+                frame_rate: widevideo.core.FrameRate { num: 0, den: 1 },
+                duration_frames: 0,
+                clips: 0,
+                assets: 0,
+                warnings: Vec.new(),
+            }
+        },
+    }
+}
+
+fn err_fcpxml(r: Result<FcpxmlResult, str>) -> str {
+    match r {
+        .Ok(_) => {
+            assert false
+            "expected error".clone()
+        },
+        .Err(e) => e.clone(),
+    }
+}
+
+fn count_occurrences(text: str, needle: str) -> u64 {
+    let count: u64 = 0
+    let offset: u64 = 0
+    while offset < text.len() {
+        let rest = text[offset..].clone()
+        let found: Option<u64> = try {
+            .Some(std.text.find(rest.clone(), needle.clone())?)
+        } catch {
+            _ => .None,
+        }
+        match found {
+            Option.Some(pos) => {
+                count += 1
+                offset = offset + pos + needle.len()
+            },
+            Option.None => break,
+        }
+    }
+    count
+}
+
+fn empty_effect(id: str, service: str) -> widevideo.core.Effect {
+    widevideo.core.Effect {
+        id: id.clone(),
+        service: service.clone(),
+        params: Map.new(),
+        keyframe_param: Option.None,
+        keyframes: Vec.new(),
+        disabled: false,
+        in_range: Option.None,
+    }
+}
+
+test "time_values_are_rational_seconds" {
+    assert time_value(0, rate()) == "0s"
+    assert time_value(500, rate()) == "20s"
+    assert time_value(1, rate()) == "1/25s"
+    assert time_value(7, rate()) == "7/25s"
+    assert time_value(37, rate()) == "37/25s"
+    assert time_value(-5, rate()) == "-1/5s"
+    let ntsc = widevideo.core.FrameRate { num: 30000, den: 1001 }
+    assert time_value(1, ntsc) == "1001/30000s"
+    assert time_value(30000, ntsc) == "1001s"
+    assert time_value(30, ntsc) == "1001/1000s"
+    assert time_value(3, widevideo.core.FrameRate { num: 24, den: 1 }) == "1/8s"
+}
+
+test "format_names_raster_and_rate" {
+    assert format_name(rate(), 1920, 1080) == "FFVideoFormat1080p25"
+    assert format_name(widevideo.core.FrameRate { num: 30, den: 1 }, 1280, 720) == "FFVideoFormat720p30"
+    assert format_name(widevideo.core.FrameRate { num: 30000, den: 1001 }, 1920, 1080) == "FFVideoFormat1080p2997"
+    assert format_name(widevideo.core.FrameRate { num: 24000, den: 1001 }, 3840, 2160) == "FFVideoFormat2160p2398"
+    assert format_name(widevideo.core.FrameRate { num: 25, den: 2 }, 640, 360) == "FFVideoFormat360p1250"
+}
+
+test "file_urls_are_escaped_and_windows_friendly" {
+    assert file_url("D:\\media\\Opening Shot.mp4".clone()) == "file:///D:/media/Opening%20Shot.mp4"
+    assert file_url("/home/user/a#b.mov".clone()) == "file:///home/user/a%23b.mov"
+    assert file_url("file:///D:/x.mp4".clone()) == "file:///D:/x.mp4"
+    assert file_url("rel%20dir/x.mp4".clone()) == "file:///rel%2520dir/x.mp4"
+}
+
+test "export_writes_spine_gaps_and_connected_audio" {
+    let opening = clip("c1".clone(), "s1".clone(), 0, 50)
+    opening.label = Option.Some("Opening shot".clone())
+    let v1_clips: Vec<widevideo.core.Clip> = Vec.new()
+    v1_clips.push(opening.clone())
+    v1_clips.push(clip("c2".clone(), "s1".clone(), 75, 25))
+    let a1_clips: Vec<widevideo.core.Clip> = Vec.new()
+    a1_clips.push(clip("a0".clone(), "s2".clone(), 0, 100))
+    let tracks: Vec<widevideo.core.Track> = Vec.new()
+    tracks.push(track("v1".clone(), widevideo.core.TrackKind.Video, v1_clips.clone()))
+    tracks.push(track("a1".clone(), widevideo.core.TrackKind.Audio, a1_clips.clone()))
+    let p = project(tracks.clone())
+    p.bin[0].caption = Option.Some("Opening.mp4".clone())
+    let result = unwrap_fcpxml(export_fcpxml(p.clone(), Option.None))
+    let xml = result.fcpxml.clone()
+    assert result.title == "My Cut"
+    assert result.format == "FFVideoFormat1080p25"
+    assert result.frame_rate == rate()
+    assert result.duration_frames == 100
+    assert result.clips == 3
+    assert result.assets == 2
+    assert result.warnings.len() == 0
+    assert std.text.starts_with(xml.clone(), "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE fcpxml>\n<fcpxml version=\"1.10\">\n".clone())
+    assert std.text.ends_with(xml.clone(), "</fcpxml>\n".clone())
+    assert std.text.contains(xml.clone(), "<format id=\"r1\" name=\"FFVideoFormat1080p25\" frameDuration=\"1/25s\" width=\"1920\" height=\"1080\"/>".clone())
+    assert std.text.contains(xml.clone(), "<asset id=\"r2\" name=\"Opening.mp4\" start=\"0s\" duration=\"10s\" hasVideo=\"1\" format=\"r1\" videoSources=\"1\">".clone())
+    assert std.text.contains(xml.clone(), "<media-rep kind=\"original-media\" src=\"file:///D:/media/Opening%20Shot.mp4\"/>".clone())
+    assert std.text.contains(xml.clone(), "<asset id=\"r3\" name=\"music.wav\" start=\"0s\" duration=\"20s\" hasAudio=\"1\" audioSources=\"1\" audioChannels=\"2\" audioRate=\"48000\">".clone())
+    assert !std.text.contains(xml.clone(), "r2\" name=\"Opening.mp4\" start=\"0s\" duration=\"10s\" hasVideo=\"1\" format=\"r1\" videoSources=\"1\" hasAudio".clone())
+    assert std.text.contains(xml.clone(), "<sequence format=\"r1\" duration=\"4s\" tcStart=\"0s\" tcFormat=\"NDF\" audioLayout=\"stereo\" audioRate=\"48k\">".clone())
+    assert std.text.contains(xml.clone(), "<asset-clip ref=\"r2\" offset=\"0s\" name=\"Opening shot\" start=\"0s\" duration=\"2s\" format=\"r1\" tcFormat=\"NDF\">".clone())
+    assert std.text.contains(xml.clone(), "<asset-clip ref=\"r3\" lane=\"-1\" offset=\"0s\" name=\"music.wav\" start=\"0s\" duration=\"4s\" tcFormat=\"NDF\" audioRole=\"dialogue\"/>".clone())
+    assert std.text.contains(xml.clone(), "<gap offset=\"2s\" duration=\"1s\"/>".clone())
+    assert std.text.contains(xml.clone(), "<asset-clip ref=\"r2\" offset=\"3s\" name=\"Opening.mp4\" start=\"0s\" duration=\"1s\" format=\"r1\" tcFormat=\"NDF\"/>".clone())
+    assert std.text.contains(xml.clone(), "<project name=\"My Cut\">".clone())
+    assert count_occurrences(xml.clone(), "<asset-clip ".clone()) == 3
+}
+
+test "multi_track_lanes_and_title_override" {
+    let v1_clips: Vec<widevideo.core.Clip> = Vec.new()
+    v1_clips.push(clip("c1".clone(), "s1".clone(), 0, 100))
+    let v2_clips: Vec<widevideo.core.Clip> = Vec.new()
+    v2_clips.push(clip("c2".clone(), "s1".clone(), 25, 25))
+    let v3_clips: Vec<widevideo.core.Clip> = Vec.new()
+    v3_clips.push(clip("c3".clone(), "s1".clone(), 0, 50))
+    let a1_clips: Vec<widevideo.core.Clip> = Vec.new()
+    a1_clips.push(clip("a1".clone(), "s2".clone(), 10, 20))
+    let a2_clips: Vec<widevideo.core.Clip> = Vec.new()
+    a2_clips.push(clip("a2".clone(), "s2".clone(), 0, 100))
+    let tracks: Vec<widevideo.core.Track> = Vec.new()
+    tracks.push(track("v1".clone(), widevideo.core.TrackKind.Video, v1_clips.clone()))
+    tracks.push(track("v2".clone(), widevideo.core.TrackKind.Video, v2_clips.clone()))
+    tracks.push(track("v3".clone(), widevideo.core.TrackKind.Video, v3_clips.clone()))
+    tracks.push(track("a1".clone(), widevideo.core.TrackKind.Audio, a1_clips.clone()))
+    tracks.push(track("a2".clone(), widevideo.core.TrackKind.Audio, a2_clips.clone()))
+    let p = project(tracks.clone())
+    p.name = "Ignored".clone()
+    let result = unwrap_fcpxml(export_fcpxml(p.clone(), Option.Some("Cut <1> & \"draft\"".clone())))
+    assert result.title == "Cut <1> & \"draft\""
+    let xml = result.fcpxml.clone()
+    assert std.text.contains(xml.clone(), "<event name=\"Cut &lt;1&gt; &amp; &quot;draft&quot;\">".clone())
+    assert std.text.contains(xml.clone(), "<project name=\"Cut &lt;1&gt; &amp; &quot;draft&quot;\">".clone())
+    assert std.text.contains(xml.clone(), "ref=\"r2\" lane=\"1\" offset=\"1s\" name=\"Opening Shot.mp4\"".clone())
+    assert std.text.contains(xml.clone(), "ref=\"r2\" lane=\"2\" offset=\"0s\" name=\"Opening Shot.mp4\"".clone())
+    assert std.text.contains(xml.clone(), "ref=\"r3\" lane=\"-1\" offset=\"2/5s\" name=\"music.wav\"".clone())
+    assert std.text.contains(xml.clone(), "lane=\"-2\" offset=\"0s\"".clone())
+}
+
+test "warnings_cover_titles_effects_speed_transitions_and_markers" {
+    let title_source = source("t1".clone(), "".clone(), 75)
+    title_source.caption = Option.Some("Title".clone())
+    title_source.title = Option.Some(widevideo.core.Title {
+        text: "Hello".clone(),
+        font_size: 48,
+        color: "#ffffffff".clone(),
+    })
+    title_source.service = "kdenlivetitle".clone()
+    let fast = clip("fast".clone(), "s1".clone(), 0, 50)
+    fast.speed = 2.0
+    fast.effects.push(empty_effect("grade-lgg".clone(), "lift_gamma_gain".clone()))
+    let audio = clip("a".clone(), "s2".clone(), 0, 100)
+    audio.effects.push(empty_effect("fx-vol".clone(), "volume".clone()))
+    let v1_clips: Vec<widevideo.core.Clip> = Vec.new()
+    v1_clips.push(fast.clone())
+    v1_clips.push(clip("title".clone(), "t1".clone(), 50, 25))
+    let a1_clips: Vec<widevideo.core.Clip> = Vec.new()
+    a1_clips.push(audio.clone())
+    let tracks: Vec<widevideo.core.Track> = Vec.new()
+    tracks.push(track("v1".clone(), widevideo.core.TrackKind.Video, v1_clips.clone()))
+    tracks.push(track("a1".clone(), widevideo.core.TrackKind.Audio, a1_clips.clone()))
+    let p = project(tracks.clone())
+    p.bin.push(title_source.clone())
+    p.sequence.transitions.push(widevideo.core.Transition {
+        id: "tr".clone(),
+        service: "luma".clone(),
+        to_track: "a1".clone(),
+        from_track: Option.Some("v1".clone()),
+        params: Map.new(),
+        disabled: false,
+    })
+    p.markers.push(widevideo.core.Marker {
+        id: "m1".clone(),
+        frame: widevideo.core.Frame.new(10),
+        text: "Mark".clone(),
+        color: Option.None,
+        category: Option.None,
+        duration: Option.None,
+    })
+    p.track_mix.insert("a1".clone(), widevideo.core.TrackMix { gain_db: -6.0, pan: 0.0 })
+    let result = unwrap_fcpxml(export_fcpxml(p.clone(), Option.None))
+    assert result.clips == 2
+    assert result.assets == 2
+    let joined = std.text.join(result.warnings.clone(), "\n".clone())
+    assert std.text.contains(joined.clone(), "clip 'title' on v1 is a title or generator and was not exported".clone())
+    assert std.text.contains(joined.clone(), "1 transition(s) were not exported".clone())
+    assert std.text.contains(joined.clone(), "2 clip effect(s)".clone())
+    assert std.text.contains(joined.clone(), "1 clip(s) with speed changes were exported at normal speed".clone())
+    assert std.text.contains(joined.clone(), "audio mixer gain/pan settings were not exported".clone())
+    assert std.text.contains(joined.clone(), "1 marker(s) were not exported".clone())
+    let xml = result.fcpxml.clone()
+    assert std.text.contains(xml.clone(), "<gap offset=\"2s\" duration=\"2s\"/>".clone())
+    assert !std.text.contains(xml.clone(), "ref=\"r4\"".clone())
+}
+
+test "empty_and_audio_only_timelines_export_a_gap_spine" {
+    let empty_tracks: Vec<widevideo.core.Track> = Vec.new()
+    empty_tracks.push(track("v1".clone(), widevideo.core.TrackKind.Video, Vec.new()))
+    empty_tracks.push(track("a1".clone(), widevideo.core.TrackKind.Audio, Vec.new()))
+    let empty_project = project(empty_tracks.clone())
+    let result = unwrap_fcpxml(export_fcpxml(empty_project.clone(), Option.None))
+    assert result.clips == 0
+    assert result.assets == 0
+    assert result.duration_frames == 0
+    assert std.text.contains(result.fcpxml.clone(), "<spine>\n                        <gap offset=\"0s\" duration=\"1/25s\"/>\n                    </spine>".clone())
+    assert !std.text.contains(result.fcpxml.clone(), "<asset ".clone())
+
+    let audio_clips: Vec<widevideo.core.Clip> = Vec.new()
+    audio_clips.push(clip("a".clone(), "s2".clone(), 25, 50))
+    let audio_tracks: Vec<widevideo.core.Track> = Vec.new()
+    audio_tracks.push(track("v1".clone(), widevideo.core.TrackKind.Video, Vec.new()))
+    audio_tracks.push(track("a1".clone(), widevideo.core.TrackKind.Audio, audio_clips.clone()))
+    let audio_only = project(audio_tracks.clone())
+    let result2 = unwrap_fcpxml(export_fcpxml(audio_only.clone(), Option.Some("  ".clone())))
+    assert result2.title == "Untitled"
+    assert result2.clips == 1
+    let xml = result2.fcpxml.clone()
+    assert std.text.contains(xml.clone(), "<spine>\n                        <gap offset=\"0s\" duration=\"3s\">".clone())
+    assert std.text.contains(xml.clone(), "<asset-clip ref=\"r2\" lane=\"-1\" offset=\"1s\" name=\"music.wav\"".clone())
+
+    let broken_tracks: Vec<widevideo.core.Track> = Vec.new()
+    let broken = project(broken_tracks.clone())
+    broken.profile.frame_rate = widevideo.core.FrameRate { num: 0, den: 1 }
+    assert std.text.contains(err_fcpxml(export_fcpxml(broken.clone(), Option.None)).clone(), "frame rate is zero".clone())
+}
+
+test "asset_duration_covers_longest_source_use_and_captions_win" {
+    let second = clip("b".clone(), "s1".clone(), 100, 75)
+    second.source_in = widevideo.core.Frame.new(50)
+    let clips: Vec<widevideo.core.Clip> = Vec.new()
+    clips.push(clip("a".clone(), "s1".clone(), 0, 50))
+    clips.push(second.clone())
+    let tracks: Vec<widevideo.core.Track> = Vec.new()
+    tracks.push(track("v1".clone(), widevideo.core.TrackKind.Video, clips.clone()))
+    let p = project(tracks.clone())
+    p.bin[0].length = Option.Some(widevideo.core.Frame.new(100))
+    p.bin[0].caption = Option.Some("My Clip & More".clone())
+    let result = unwrap_fcpxml(export_fcpxml(p.clone(), Option.None))
+    let xml = result.fcpxml.clone()
+    assert std.text.contains(xml.clone(), "name=\"My Clip &amp; More\" start=\"0s\" duration=\"5s\"".clone())
+
+    let t0 = p.sequence.tracks[0].clone()
+    let c0 = t0.clips[0].clone()
+    c0.label = Option.Some("Renamed \"A\"".clone())
+    t0.clips[0] = c0.clone()
+    p.sequence.tracks[0] = t0.clone()
+    let result2 = unwrap_fcpxml(export_fcpxml(p.clone(), Option.None))
+    assert std.text.contains(result2.fcpxml.clone(), "name=\"Renamed &quot;A&quot;\"".clone())
+    assert std.text.contains(result2.fcpxml.clone(), "start=\"2s\" duration=\"3s\"".clone())
+}
