@@ -1,0 +1,677 @@
+namespace widevideo.host.project_templates
+
+// Reusable project templates (project presets). Port of
+// crates/widevideo-host/src/project_templates.rs.
+
+@derive(Eq)
+pub struct ProjectTemplateTrack {
+    pub kind: widevideo.core.TrackKind
+    pub name: str
+    pub height: u32
+}
+
+@derive(Eq)
+pub struct ProjectTemplate {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub profile: widevideo.core.Profile
+    pub tracks: Vec<ProjectTemplateTrack>
+    pub render_preset: Option<str>
+}
+
+const AUDIO_HEIGHT: u32 = 50
+
+fn track(kind: widevideo.core.TrackKind, name: str, height: u32) -> ProjectTemplateTrack {
+    ProjectTemplateTrack {
+        kind: kind,
+        name: name.clone(),
+        height: height,
+    }
+}
+
+fn profile(
+    width: u32,
+    height: u32,
+    num: u32,
+    den: u32,
+    aspect_num: u32,
+    aspect_den: u32,
+    label: str,
+) -> widevideo.core.Profile {
+    let rate: Result<widevideo.core.FrameRate, widevideo.core.TimeError> = widevideo.core.FrameRate.new(num, den)
+    let frame_rate = match rate {
+        .Ok(r) => r,
+        .Err(_) => widevideo.core.FrameRate { num: num, den: den },
+    }
+    widevideo.core.Profile {
+        width: width,
+        height: height,
+        frame_rate: frame_rate,
+        progressive: true,
+        sample_aspect_num: 1,
+        sample_aspect_den: 1,
+        display_aspect_num: aspect_num,
+        display_aspect_den: aspect_den,
+        colorspace: 709,
+        description: Option.Some(label.clone()),
+    }
+}
+
+/// Built-in project templates, in display order.
+pub fn builtin_project_templates() -> Vec<ProjectTemplate> {
+    let out: Vec<ProjectTemplate> = Vec.new()
+
+    let t1_tracks: Vec<ProjectTemplateTrack> = Vec.new()
+    t1_tracks.push(track(widevideo.core.TrackKind.Audio, "Audio 1".clone(), AUDIO_HEIGHT))
+    t1_tracks.push(track(widevideo.core.TrackKind.Audio, "Audio 2".clone(), AUDIO_HEIGHT))
+    t1_tracks.push(track(widevideo.core.TrackKind.Video, "Video 1".clone(), 67))
+    t1_tracks.push(track(widevideo.core.TrackKind.Video, "Overlay".clone(), 67))
+    out.push(ProjectTemplate {
+        id: "vertical-1080p30".clone(),
+        name: "Vertical Social 1080p 30 fps".clone(),
+        description: "1080x1920 portrait timeline for Reels, Shorts and TikTok at 30 fps".clone(),
+        profile: profile(1080, 1920, 30, 1, 9, 16, "Vertical 1080p 30 fps".clone()),
+        tracks: t1_tracks.clone(),
+        render_preset: Option.Some("mp4_h264_web".clone()),
+    })
+
+    let t2_tracks: Vec<ProjectTemplateTrack> = Vec.new()
+    t2_tracks.push(track(widevideo.core.TrackKind.Audio, "Audio 1".clone(), AUDIO_HEIGHT))
+    t2_tracks.push(track(widevideo.core.TrackKind.Audio, "Music".clone(), AUDIO_HEIGHT))
+    t2_tracks.push(track(widevideo.core.TrackKind.Video, "Video 1".clone(), 67))
+    t2_tracks.push(track(widevideo.core.TrackKind.Video, "Overlay".clone(), 67))
+    out.push(ProjectTemplate {
+        id: "vertical-1080p60".clone(),
+        name: "Vertical Social 1080p 60 fps".clone(),
+        description: "1080x1920 portrait timeline at 60 fps with an overlay and music track".clone(),
+        profile: profile(1080, 1920, 60, 1, 9, 16, "Vertical 1080p 60 fps".clone()),
+        tracks: t2_tracks.clone(),
+        render_preset: Option.Some("mp4_h264_high".clone()),
+    })
+
+    let t3_tracks: Vec<ProjectTemplateTrack> = Vec.new()
+    t3_tracks.push(track(widevideo.core.TrackKind.Audio, "Audio 1".clone(), AUDIO_HEIGHT))
+    t3_tracks.push(track(widevideo.core.TrackKind.Audio, "Audio 2".clone(), AUDIO_HEIGHT))
+    t3_tracks.push(track(widevideo.core.TrackKind.Audio, "Music".clone(), AUDIO_HEIGHT))
+    t3_tracks.push(track(widevideo.core.TrackKind.Video, "Video 1".clone(), 67))
+    t3_tracks.push(track(widevideo.core.TrackKind.Video, "Video 2".clone(), 67))
+    t3_tracks.push(track(widevideo.core.TrackKind.Video, "Overlay".clone(), 67))
+    t3_tracks.push(track(widevideo.core.TrackKind.Video, "Titles".clone(), 67))
+    out.push(ProjectTemplate {
+        id: "cinematic-4k24".clone(),
+        name: "Cinematic 4K 24 fps".clone(),
+        description: "3840x2160 24 fps timeline with four video layers and three audio tracks".clone(),
+        profile: profile(3840, 2160, 24, 1, 16, 9, "UHD 2160p 24 fps".clone()),
+        tracks: t3_tracks.clone(),
+        render_preset: Option.Some("mp4_h264_master".clone()),
+    })
+
+    let t4_tracks: Vec<ProjectTemplateTrack> = Vec.new()
+    t4_tracks.push(track(widevideo.core.TrackKind.Audio, "Audio 1".clone(), AUDIO_HEIGHT))
+    t4_tracks.push(track(widevideo.core.TrackKind.Audio, "Music".clone(), AUDIO_HEIGHT))
+    t4_tracks.push(track(widevideo.core.TrackKind.Video, "Video 1".clone(), 67))
+    t4_tracks.push(track(widevideo.core.TrackKind.Video, "Video 2".clone(), 67))
+    t4_tracks.push(track(widevideo.core.TrackKind.Video, "Overlay".clone(), 67))
+    out.push(ProjectTemplate {
+        id: "youtube-4k60".clone(),
+        name: "YouTube 4K 60 fps".clone(),
+        description: "3840x2160 60 fps timeline with three video layers and two audio tracks".clone(),
+        profile: profile(3840, 2160, 60, 1, 16, 9, "UHD 2160p 60 fps".clone()),
+        tracks: t4_tracks.clone(),
+        render_preset: Option.Some("mp4_h264_high".clone()),
+    })
+
+    let t5_tracks: Vec<ProjectTemplateTrack> = Vec.new()
+    t5_tracks.push(track(widevideo.core.TrackKind.Audio, "Host".clone(), AUDIO_HEIGHT))
+    t5_tracks.push(track(widevideo.core.TrackKind.Audio, "Guest".clone(), AUDIO_HEIGHT))
+    t5_tracks.push(track(widevideo.core.TrackKind.Video, "Camera".clone(), 67))
+    out.push(ProjectTemplate {
+        id: "podcast-1080p30".clone(),
+        name: "Podcast 1080p 30 fps".clone(),
+        description: "1920x1080 30 fps timeline with separate host and guest audio tracks".clone(),
+        profile: profile(1920, 1080, 30, 1, 16, 9, "HD 1080p 30 fps".clone()),
+        tracks: t5_tracks.clone(),
+        render_preset: Option.Some("mp4_h264_high".clone()),
+    })
+
+    let t6_tracks: Vec<ProjectTemplateTrack> = Vec.new()
+    t6_tracks.push(track(widevideo.core.TrackKind.Audio, "Audio 1".clone(), AUDIO_HEIGHT))
+    t6_tracks.push(track(widevideo.core.TrackKind.Audio, "Audio 2".clone(), AUDIO_HEIGHT))
+    t6_tracks.push(track(widevideo.core.TrackKind.Video, "Video 1".clone(), 67))
+    t6_tracks.push(track(widevideo.core.TrackKind.Video, "Video 2".clone(), 67))
+    out.push(ProjectTemplate {
+        id: "hd-1080p25".clone(),
+        name: "HD 1080p 25 fps".clone(),
+        description: "1920x1080 25 fps timeline with two video tracks and two audio tracks".clone(),
+        profile: widevideo.core.Profile.hd_1080p25(),
+        tracks: t6_tracks.clone(),
+        render_preset: Option.Some("mp4_h264_high".clone()),
+    })
+
+    out
+}
+
+fn normalize_template_id(name: str) -> str {
+    let trimmed = std.text.trim(name.clone())
+    let lower = std.text.ascii_lower_str(trimmed).clone()
+    std.text.replace(lower.clone(), "_".clone(), "-".clone())
+}
+
+/// Find a built-in project template by id (case-insensitive, _ = -).
+pub fn lookup_project_template(name: str) -> Result<ProjectTemplate, str> {
+    let wanted = normalize_template_id(name.clone())
+    let templates = builtin_project_templates()
+    let i: u64 = 0
+    while i < templates.len() {
+        let t = templates[i].clone()
+        if normalize_template_id(t.id.clone()) == wanted {
+            return .Ok(t)
+        }
+        i += 1
+    }
+    let known = ""
+    let ki: u64 = 0
+    while ki < templates.len() {
+        if ki > 0 {
+            known.push(", ")
+        }
+        known.push(templates[ki].id.clone())
+        ki += 1
+    }
+    .Err("unknown project template '${name}'; built-in templates: ${known}")
+}
+
+fn is_ascii_alnum_char(ch: std.text.Char) -> bool {
+    (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+}
+
+/// Field checks without recursing into project_from_template.
+fn validate_project_template_fields(template: ProjectTemplate) -> Result<(), str> {
+    let id = std.text.trim(template.id.clone())
+    if id.len() == 0 {
+        return .Err("project template needs an id".clone())
+    }
+    if id.len() > 64 {
+        return .Err("project template id '${id}' is longer than 64 characters".clone())
+    }
+    let invalid_id_char = false
+    for ch in id.chars() {
+        if !is_ascii_alnum_char(ch) && ch != 45 && ch != 95 {
+            invalid_id_char = true
+        }
+    }
+    if invalid_id_char {
+        return .Err("project template id '${id}' may contain only ASCII letters, digits, '-' and '_'".clone())
+    }
+    if std.text.trim(template.name.clone()).len() == 0 {
+        return .Err("project template '${id}' needs a name".clone())
+    }
+    if template.tracks.len() == 0 {
+        return .Err("project template '${id}' has no tracks".clone())
+    }
+    let has_video = false
+    let vi: u64 = 0
+    while vi < template.tracks.len() {
+        if template.tracks[vi].kind == widevideo.core.TrackKind.Video {
+            has_video = true
+        }
+        vi += 1
+    }
+    if !has_video {
+        return .Err("project template '${id}' needs at least one video track".clone())
+    }
+    let index: u64 = 0
+    while index < template.tracks.len() {
+        let t = template.tracks[index].clone()
+        if std.text.trim(t.name.clone()).len() == 0 {
+            return .Err("project template '${id}' track ${index + 1} needs a name".clone())
+        }
+        if t.height < 24 || t.height > 400 {
+            return .Err("project template '${id}' track '${t.name}' height ${t.height} is outside 24..=400".clone())
+        }
+        index += 1
+    }
+    .Ok(())
+}
+
+/// Build the empty project a template describes. Track ids follow the
+/// Kdenlive convention: per-kind ordinals in track order (a1, a2, v1, ...).
+pub fn project_from_template(template: ProjectTemplate, name: str) -> Result<widevideo.core.Project, str> {
+    validate_project_template_fields(template.clone())?
+    let project = widevideo.core.Project.empty(name.clone(), template.profile.clone())
+    project.id = template.id.clone()
+    let audio: u64 = 0
+    let video: u64 = 0
+    let i: u64 = 0
+    while i < template.tracks.len() {
+        let spec = template.tracks[i].clone()
+        let track_id: str = match spec.kind {
+            .Audio => {
+                audio += 1
+                "a${audio}"
+            },
+            .Video => {
+                video += 1
+                "v${video}"
+            },
+        }
+        project.sequence.tracks.push(widevideo.core.Track {
+            id: track_id.clone(),
+            kind: spec.kind,
+            name: spec.name.clone(),
+            muted: false,
+            hidden: false,
+            locked: false,
+            height: spec.height,
+            clips: Vec.new(),
+            effects: Vec.new(),
+        })
+        i += 1
+    }
+    .Ok(project)
+}
+
+/// Check a template's fields and the project it would create.
+pub fn validate_project_template(template: ProjectTemplate) -> Result<(), str> {
+    validate_project_template_fields(template.clone())?
+    let id = std.text.trim(template.id.clone())
+    match template.render_preset.clone() {
+        .Some(preset) => {
+            match widevideo.host.jobs.find_preset(preset.clone()) {
+                .Some(_) => (),
+                .None => return .Err("project template '${id}' names unknown render preset '${preset}'".clone()),
+            }
+        },
+        .None => (),
+    }
+    let project = project_from_template(template.clone(), template.name.clone())?
+    match widevideo.core.Project.validate(project.clone()) {
+        .Ok(()) => .Ok(()),
+        .Err(err) => {
+            let reason = widevideo.core.ModelError.message(err.clone())
+            .Err("project template '${id}' is invalid: ${reason}".clone())
+        },
+    }
+}
+
+/// Capture an existing project's setup (profile and track layout) as a
+/// reusable template. Clip content, media and markers are not copied.
+pub fn project_template_from_project(
+    project: widevideo.core.Project,
+    id: str,
+    name: str,
+    description: str,
+) -> Result<ProjectTemplate, str> {
+    let trimmed_id = std.text.trim(id.clone())
+    let trimmed_name = std.text.trim(name.clone())
+    let final_name = if trimmed_name.len() == 0 {
+        trimmed_id.clone()
+    } else {
+        trimmed_name.clone()
+    }
+    let tracks: Vec<ProjectTemplateTrack> = Vec.new()
+    let ti: u64 = 0
+    while ti < project.sequence.tracks.len() {
+        let t = project.sequence.tracks[ti].clone()
+        tracks.push(ProjectTemplateTrack {
+            kind: t.kind,
+            name: t.name.clone(),
+            height: t.height,
+        })
+        ti += 1
+    }
+    let template = ProjectTemplate {
+        id: trimmed_id.clone(),
+        name: final_name.clone(),
+        description: std.text.trim(description.clone()),
+        profile: project.profile.clone(),
+        tracks: tracks.clone(),
+        render_preset: Option.None,
+    }
+    match validate_project_template_fields(template.clone()) {
+        .Ok(()) => .Ok(template),
+        .Err(err) => .Err(err.clone()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON serialization for template preset files (serde-shaped).
+
+fn template_kind_to_str(kind: widevideo.core.TrackKind) -> str {
+    match kind {
+        .Video => "video",
+        .Audio => "audio",
+    }
+}
+
+fn template_kind_from_str(s: str) -> Option<widevideo.core.TrackKind> {
+    match s {
+        "video" => Option.Some(widevideo.core.TrackKind.Video),
+        "audio" => Option.Some(widevideo.core.TrackKind.Audio),
+        _ => Option.None,
+    }
+}
+
+pub fn template_track_to_json(t: ProjectTemplateTrack) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("kind".clone(), std.json.Value.Str { value: template_kind_to_str(t.kind).clone() }))
+    entries.push(("name".clone(), std.json.Value.Str { value: t.name.clone() }))
+    entries.push(("height".clone(), std.json.Value.from_u64(t.height.to_u64())))
+    widevideo.host.codec.json_obj(entries)
+}
+
+pub fn template_track_from_json(v: std.json.Value) -> Option<ProjectTemplateTrack> {
+    let kind_v = widevideo.host.codec.json_get(v.clone(), "kind".clone())?
+    let kind = template_kind_from_str(kind_v.as_str()?)?
+    let name_v = widevideo.host.codec.json_get(v.clone(), "name".clone())?
+    let name = name_v.as_str()?
+    let height = match widevideo.host.codec.json_get(v.clone(), "height".clone()) {
+        .Some(hv) => hv.as_u64()?.to_u32(),
+        .None => 67,
+    }
+    Option.Some(ProjectTemplateTrack {
+        kind: kind,
+        name: name.clone(),
+        height: height,
+    })
+}
+
+pub fn template_to_json(t: ProjectTemplate) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("id".clone(), std.json.Value.Str { value: t.id.clone() }))
+    entries.push(("name".clone(), std.json.Value.Str { value: t.name.clone() }))
+    entries.push(("description".clone(), std.json.Value.Str { value: t.description.clone() }))
+    entries.push(("profile".clone(), widevideo.host.codec.profile_to_json(t.profile.clone())))
+    let tracks: Vec<std.json.Value> = Vec.new()
+    let i: u64 = 0
+    while i < t.tracks.len() {
+        tracks.push(template_track_to_json(t.tracks[i].clone()))
+        i += 1
+    }
+    entries.push(("tracks".clone(), widevideo.host.codec.json_list(tracks)))
+    match t.render_preset {
+        .Some(p) => entries.push(("render_preset".clone(), std.json.Value.Str { value: p.clone() })),
+        .None => (),
+    }
+    widevideo.host.codec.json_obj(entries)
+}
+
+pub fn template_from_json(v: std.json.Value) -> Option<ProjectTemplate> {
+    if !std.json.Value.is_object(v.clone()) {
+        return Option.None
+    }
+    let id = widevideo.host.codec.json_get(v.clone(), "id".clone())?.as_str()?
+    let name = widevideo.host.codec.json_get(v.clone(), "name".clone())?.as_str()?
+    let description: str = match widevideo.host.codec.json_get(v.clone(), "description".clone()) {
+        .Some(dv) => dv.as_str()?,
+        .None => "".clone(),
+    }
+    let profile_v = widevideo.host.codec.json_get(v.clone(), "profile".clone())?
+    let profile = widevideo.host.codec.profile_from_json(profile_v.clone())?
+    let tracks: Vec<ProjectTemplateTrack> = Vec.new()
+    match widevideo.host.codec.json_get(v.clone(), "tracks".clone()) {
+        .Some(tv) => {
+            let items = widevideo.host.codec.json_items(tv.clone())?
+            let i: u64 = 0
+            while i < items.len() {
+                match template_track_from_json(items[i].clone()) {
+                    .Some(track_spec) => tracks.push(track_spec.clone()),
+                    .None => return Option.None,
+                }
+                i += 1
+            }
+        },
+        .None => (),
+    }
+    let render_preset: Option<str> = match widevideo.host.codec.json_get(v.clone(), "render_preset".clone()) {
+        .Some(pv) => {
+            if pv.is_null() {
+                Option.None
+            } else {
+                Option.Some(pv.as_str()?)
+            }
+        },
+        .None => Option.None,
+    }
+    Option.Some(ProjectTemplate {
+        id: id.clone(),
+        name: name.clone(),
+        description: description.clone(),
+        profile: profile.clone(),
+        tracks: tracks.clone(),
+        render_preset: render_preset.clone(),
+    })
+}
+
+/// Load one template (a JSON object) or a list of templates (a JSON array)
+/// from a preset file, validating each.
+pub fn load_project_templates(path: str) -> Result<Vec<ProjectTemplate>, str> needs { std.sys.Fs } {
+    let read_res: Result<str, str> = try {
+        .Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err("I/O error".clone()),
+        std.Malformed { .. } => .Err("stream did not contain valid UTF-8".clone()),
+    }
+    let raw = match read_res {
+        .Ok(text) => text,
+        .Err(err) => return .Err("failed to read template file ${path}: ${err}".clone()),
+    }
+    let text = raw.clone()
+    while std.text.starts_with(text.clone(), "\u{feff}".clone()) {
+        text = text[3..text.len()].clone()
+    }
+    let parse_res: Result<std.json.Value, std.json.Bad> = try {
+        .Ok(std.json.Value.parse(text.clone())?)
+    } catch {
+        e => .Err(e)
+    }
+    let root = match parse_res {
+        .Ok(v) => v,
+        .Err(_) => return .Err("invalid template file ${path}: invalid JSON".clone()),
+    }
+    let templates: Vec<ProjectTemplate> = Vec.new()
+    if std.json.Value.is_array(root.clone()) {
+        let items = match widevideo.host.codec.json_items(root.clone()) {
+            .Some(it) => it,
+            .None => return .Err("invalid template file ${path}: expected a template array".clone()),
+        }
+        let i: u64 = 0
+        while i < items.len() {
+            match template_from_json(items[i].clone()) {
+                .Some(t) => templates.push(t.clone()),
+                .None => return .Err("invalid template file ${path}: invalid template".clone()),
+            }
+            i += 1
+        }
+    } else {
+        match template_from_json(root.clone()) {
+            .Some(t) => templates.push(t.clone()),
+            .None => return .Err("invalid template file ${path}: invalid template".clone()),
+        }
+    }
+    if templates.len() == 0 {
+        return .Err("template file ${path} contains no templates".clone())
+    }
+    let vi: u64 = 0
+    while vi < templates.len() {
+        match validate_project_template(templates[vi].clone()) {
+            .Ok(()) => (),
+            .Err(err) => return .Err("${path}: ${err}".clone()),
+        }
+        vi += 1
+    }
+    .Ok(templates)
+}
+
+// ---------------------------------------------------------------------------
+// Template document rendering and sessions.
+
+fn xml_escape(text: str) -> str {
+    let out = ""
+    for ch in text.chars() {
+        if ch == 38 {
+            out.push("&amp;")
+        } else if ch == 60 {
+            out.push("&lt;")
+        } else if ch == 62 {
+            out.push("&gt;")
+        } else if ch == 34 {
+            out.push("&quot;")
+        } else if ch == 39 {
+            out.push("&apos;")
+        } else {
+            std.text.push_char(mut out, ch)
+        }
+    }
+    out
+}
+
+fn join_warnings(warnings: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < warnings.len() {
+        if i > 0 {
+            out.push("; ")
+        }
+        out.push(warnings[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn template_kind_debug(kind: widevideo.core.TrackKind) -> str {
+    match kind {
+        .Video => "Video",
+        .Audio => "Audio",
+    }
+}
+
+fn max_u32(value: u32, floor: u32) -> u32 {
+    if value > floor { value } else { floor }
+}
+
+/// Render the project as a Kdenlive XML document with the template's profile
+/// and empty tracks. The document is materialised through the normal sync
+/// bridge and re-imported so it is guaranteed to round-trip.
+pub fn template_project_xml(
+    template: ProjectTemplate,
+    project_name: str,
+) -> Result<(str, widevideo.core.Project), str> {
+    validate_project_template(template.clone())?
+    let name = std.text.trim(project_name.clone())
+    if name.len() == 0 {
+        return .Err("project name cannot be empty".clone())
+    }
+    let project = project_from_template(template.clone(), name.clone())?
+    let rate = template.profile.frame_rate
+    let title = xml_escape(name.clone())
+    let desc_source: str = match template.profile.description.clone() {
+        .Some(d) => d.clone(),
+        .None => "".clone(),
+    }
+    let desc = xml_escape(desc_source.clone())
+    let project_id = xml_escape(project.id.clone())
+    let prog = if template.profile.progressive { "1".clone() } else { "0".clone() }
+    let sad = max_u32(template.profile.sample_aspect_den, 1)
+    let dad = max_u32(template.profile.display_aspect_den, 1)
+
+    let skeleton = ""
+    skeleton.push("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
+    skeleton.push("<mlt LC_NUMERIC=\"C\" version=\"7.43.0\" title=\"${title}\" producer=\"main_bin\">\n")
+    skeleton.push(" <profile frame_rate_num=\"${rate.num}\" frame_rate_den=\"${rate.den}\" sample_aspect_num=\"${template.profile.sample_aspect_num}\" sample_aspect_den=\"${sad}\" display_aspect_num=\"${template.profile.display_aspect_num}\" display_aspect_den=\"${dad}\" colorspace=\"${template.profile.colorspace}\" progressive=\"${prog}\" description=\"${desc}\" width=\"${template.profile.width}\" height=\"${template.profile.height}\"/>\n")
+    skeleton.push(" <playlist id=\"main_bin\">\n")
+    skeleton.push("  <property name=\"kdenlive:docproperties.documentid\">${project_id}</property>\n")
+    skeleton.push("  <property name=\"kdenlive:docproperties.kdenliveversion\">22.07.70</property>\n")
+    skeleton.push("  <property name=\"xml_retain\">1</property>\n")
+    skeleton.push(" </playlist>\n")
+    skeleton.push(" <producer id=\"black_track\" in=\"00:00:00.000\" out=\"00:24:00.280\">\n")
+    skeleton.push("  <property name=\"length\">2147483647</property>\n")
+    skeleton.push("  <property name=\"eof\">continue</property>\n")
+    skeleton.push("  <property name=\"resource\">black</property>\n")
+    skeleton.push("  <property name=\"aspect_ratio\">1</property>\n")
+    skeleton.push("  <property name=\"mlt_service\">color</property>\n")
+    skeleton.push("  <property name=\"mlt_image_format\">rgba</property>\n")
+    skeleton.push("  <property name=\"set.test_audio\">0</property>\n")
+    skeleton.push(" </producer>\n")
+    skeleton.push(" <tractor id=\"tractor0\" in=\"00:00:00.000\">\n")
+    skeleton.push("  <property name=\"kdenlive:clipname\">${title}</property>\n")
+    skeleton.push("  <property name=\"kdenlive:sequenceproperties.tracksCount\">${template.tracks.len()}</property>\n")
+    skeleton.push("  <track producer=\"black_track\"/>\n")
+    skeleton.push(" </tractor>\n")
+    skeleton.push("</mlt>\n")
+
+    let doc = match widevideo.project.XmlDocument.parse(skeleton.clone()) {
+        .Ok(d) => d,
+        .Err(err) => {
+            let reason = widevideo.project.ProjectError.message(err.clone())
+            return .Err("failed to build template document: ${reason}".clone())
+        },
+    }
+    match widevideo.project.sync_kdenlive(mut doc, project.clone()) {
+        .Ok(_) => (),
+        .Err(err) => {
+            let reason = widevideo.project.ProjectError.message(err.clone())
+            return .Err("failed to write template tracks: ${reason}".clone())
+        },
+    }
+    let xml = widevideo.project.XmlDocument.serialize(doc)
+    let imported = match widevideo.project.import_kdenlive(xml.clone()) {
+        .Ok(i) => i,
+        .Err(err) => {
+            let reason = widevideo.project.ProjectError.message(err.clone())
+            return .Err("template document did not re-import: ${reason}".clone())
+        },
+    }
+    if imported.report.warnings.len() > 0 {
+        let joined = join_warnings(imported.report.warnings.clone())
+        return .Err("template document imported with warnings: ${joined}".clone())
+    }
+    let check = imported.project.clone()
+    if check.name != name
+        || check.profile != template.profile
+        || check.sequence.tracks.len() != project.sequence.tracks.len() {
+        return .Err("template document did not round-trip (name '${check.name}', ${check.sequence.tracks.len()} track(s), profile ${check.profile.width}x${check.profile.height})".clone())
+    }
+    let ti: u64 = 0
+    while ti < project.sequence.tracks.len() {
+        let want = project.sequence.tracks[ti].clone()
+        let got = check.sequence.tracks[ti].clone()
+        if want.id != got.id
+            || want.kind != got.kind
+            || want.name != got.name
+            || want.height != got.height {
+            let kind_text = template_kind_debug(got.kind)
+            return .Err("template track '${want.name}' did not round-trip (got '${got.id}', ${kind_text}, height ${got.height})".clone())
+        }
+        ti += 1
+    }
+    .Ok((xml.clone(), project.clone()))
+}
+
+/// Create a new session directory from a template: an empty project with the
+/// template's profile and tracks, ready for importing media.
+pub fn create_session_from_template(
+    template: ProjectTemplate,
+    project_name: str,
+    dir: str,
+) -> Result<widevideo.host.session.Session, widevideo.host.HostError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let name = if std.text.trim(project_name.clone()).len() == 0 {
+        template.name.clone()
+    } else {
+        project_name.clone()
+    }
+    let built = match template_project_xml(template.clone(), name.clone()) {
+        .Ok(result) => result,
+        .Err(err) => return .Err(widevideo.host.HostError.Session(err.clone())),
+    }
+    let xml = built.0
+    let source_dir: Option<str> = Option.None
+    widevideo.host.session.Session.init_from_xml(
+        xml.clone(),
+        "template.kdenlive".clone(),
+        source_dir,
+        dir.clone(),
+    )
+}

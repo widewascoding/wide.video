@@ -1,0 +1,251 @@
+namespace widevideo.host.project_templates
+
+// Ports of the project_templates.rs unit tests.
+
+fn lookup_failure(name: str) -> str {
+    match lookup_project_template(name.clone()) {
+        .Ok(_) => "expected error".clone(),
+        .Err(err) => err.clone(),
+    }
+}
+
+fn validation_failure(template: ProjectTemplate) -> str {
+    match validate_project_template(template.clone()) {
+        .Ok(()) => "expected error".clone(),
+        .Err(err) => err.clone(),
+    }
+}
+
+fn template_xml_failure(template: ProjectTemplate, name: str) -> str {
+    match template_project_xml(template.clone(), name.clone()) {
+        .Ok(_) => "expected error".clone(),
+        .Err(err) => err.clone(),
+    }
+}
+
+test "builtin_templates_are_valid_and_looked_up_case_insensitively" {
+    let templates = builtin_project_templates()
+    assert templates.len() >= 5
+    let ids: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < templates.len() {
+        let template = templates[i].clone()
+        let id = template.id.clone()
+        let duplicate = false
+        let j: u64 = 0
+        while j < ids.len() {
+            if ids[j] == id {
+                duplicate = true
+            }
+            j += 1
+        }
+        assert !duplicate
+        ids.push(id.clone())
+        let v = validate_project_template(template.clone())
+        assert v.is_ok()
+        let project = project_from_template(template.clone(), "My Film".clone()).value()?
+        assert project.name == "My Film"
+        assert project.profile == template.profile
+        assert project.sequence.tracks.len() == template.tracks.len()
+        let ti: u64 = 0
+        while ti < project.sequence.tracks.len() {
+            let track = project.sequence.tracks[ti].clone()
+            let spec = template.tracks[ti].clone()
+            assert track.kind == spec.kind
+            assert track.name == spec.name
+            assert track.height == spec.height
+            assert track.clips.len() == 0
+            ti += 1
+        }
+        i += 1
+    }
+    let vertical = match lookup_project_template("vertical_1080p30".clone()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            templates[0].clone()
+        },
+    }
+    assert vertical.id == "vertical-1080p30"
+    assert vertical.profile.width == 1080
+    assert vertical.profile.height == 1920
+    assert vertical.profile.frame_rate == widevideo.core.FrameRate { num: 30, den: 1 }
+    let err = lookup_failure("nope".clone())
+    assert std.text.contains(err.clone(), "unknown project template 'nope'".clone())
+    assert std.text.contains(err.clone(), "cinematic-4k24".clone())
+}
+
+test "template_documents_round_trip_and_open_as_clean_sessions" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let templates = builtin_project_templates()
+        let i: u64 = 0
+        while i < templates.len() {
+            let template = templates[i].clone()
+            let built = template_project_xml(template.clone(), "Episode 1".clone()).value()?
+            let xml = built.0
+            let project = built.1
+            assert std.text.starts_with(xml.clone(), "<?xml".clone())
+            let imported = widevideo.project.import_kdenlive(xml.clone()).value()?
+            assert imported.report.warnings.len() == 0
+            assert imported.project.name == "Episode 1"
+            assert imported.project.id == project.id
+            assert imported.project.profile == template.profile
+            assert imported.project.sequence.tracks == project.sequence.tracks
+            assert imported.project.bin.len() == 0
+            assert imported.project.sequence.transitions.len() == 0
+
+            let t = std.test.TempDir.with_prefix("widevideo-project-template-")?
+            defer std.test.TempDir.close_quiet(move t)
+            let dir = t.path().clone()
+            let session = create_session_from_template(template.clone(), "Episode 1".clone(), dir.clone()).value()?
+            let status = widevideo.host.session.Session.status(session.clone()).value()?
+            assert status.revision == 0
+            assert status.name == "Episode 1"
+            assert status.profile == template.profile
+            assert status.tracks.len() == template.tracks.len()
+            assert status.sources.len() == 0
+            assert widevideo.host.session.Session.source_dir(session.clone()).is_none()
+            let working_path = widevideo.host.session.Session.working_path(session.clone())
+            let working = std.sys.Fs.read_text(working_path.clone())?
+            let reimported = widevideo.project.import_kdenlive(working.clone()).value()?
+            assert reimported.report.warnings.len() == 0
+            assert reimported.project.sequence.tracks == project.sequence.tracks
+            let again = match create_session_from_template(template.clone(), "Episode 1".clone(), dir.clone()) {
+                .Ok(_) => "expected error".clone(),
+                .Err(err) => widevideo.host.HostError.message(err.clone()),
+            }
+            assert std.text.contains(again.clone(), "a session already exists".clone())
+            i += 1
+        }
+    }
+}
+
+test "captures_a_project_layout_and_loads_template_files" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let template = lookup_project_template("podcast-1080p30".clone()).value()?
+        let project = project_from_template(template.clone(), "Show".clone()).value()?
+        let clip = widevideo.core.Clip {
+            id: "c1".clone(),
+            source_id: Option.Some("missing".clone()),
+            start: widevideo.core.FRAME_ZERO,
+            duration: widevideo.core.Frame.new(10),
+            source_in: widevideo.core.FRAME_ZERO,
+            speed: 1.0,
+            label: Option.Some("ignored".clone()),
+            color: Option.None,
+            resource: Option.None,
+            effects: Vec.new(),
+        }
+        project.sequence.tracks[0].clips.push(clip.clone())
+
+        let captured = project_template_from_project(
+            project.clone(),
+            "my-show".clone(),
+            "My Show".clone(),
+            " From session ".clone(),
+        ).value()?
+        assert captured.id == "my-show"
+        assert captured.name == "My Show"
+        assert captured.description == "From session"
+        assert captured.profile == project.profile
+        assert captured.tracks == template.tracks
+        let validated = validate_project_template(captured.clone())
+        assert validated.is_ok()
+
+        let t = std.test.TempDir.with_prefix("widevideo-project-template-capture-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let single = std.path.join(dir.clone(), "single.json".clone())
+        let single_json = std.json.encode_pretty(template_to_json(captured.clone()))
+        std.sys.Fs.write(single.clone(), std.bytes.of_str(single_json.clone()))?
+        let loaded_single = load_project_templates(single.clone()).value()?
+        assert loaded_single.len() == 1
+        assert loaded_single[0] == captured
+
+        let list = std.path.join(dir.clone(), "list.json".clone())
+        let two: Vec<ProjectTemplate> = Vec.new()
+        two.push(captured.clone())
+        two.push(lookup_project_template("hd-1080p25".clone()).value()?)
+        let two_json: Vec<std.json.Value> = Vec.new()
+        let ti: u64 = 0
+        while ti < two.len() {
+            two_json.push(template_to_json(two[ti].clone()))
+            ti += 1
+        }
+        let list_text = std.json.encode(widevideo.host.codec.json_list(two_json))
+        std.sys.Fs.write(list.clone(), std.bytes.of_str(list_text.clone()))?
+        let loaded_list = load_project_templates(list.clone()).value()?
+        assert loaded_list.len() == 2
+        assert loaded_list[0] == two[0]
+        assert loaded_list[1] == two[1]
+
+        let empty = std.path.join(dir.clone(), "empty.json".clone())
+        std.sys.Fs.write(empty.clone(), std.bytes.of_str("[]".clone()))?
+        let empty_err = match load_project_templates(empty.clone()) {
+            .Ok(_) => "expected error".clone(),
+            .Err(err) => err.clone(),
+        }
+        assert std.text.contains(empty_err.clone(), "no templates".clone())
+
+        let bad = std.path.join(dir.clone(), "bad.json".clone())
+        std.sys.Fs.write(bad.clone(), std.bytes.of_str("{not json".clone()))?
+        let bad_err = match load_project_templates(bad.clone()) {
+            .Ok(_) => "expected error".clone(),
+            .Err(err) => err.clone(),
+        }
+        assert std.text.contains(bad_err.clone(), "invalid template file".clone())
+    }
+}
+
+test "rejects_invalid_template_definitions" {
+    let base = lookup_project_template("hd-1080p25".clone()).value()?
+    let bad_id = base.clone()
+    bad_id.id = "".clone()
+    assert std.text.contains(validation_failure(bad_id.clone()).clone(), "needs an id".clone())
+
+    let bad_space = base.clone()
+    bad_space.id = "has space".clone()
+    assert std.text.contains(validation_failure(bad_space.clone()).clone(), "ASCII letters".clone())
+
+    let bad_name = base.clone()
+    bad_name.name = "  ".clone()
+    assert std.text.contains(validation_failure(bad_name.clone()).clone(), "needs a name".clone())
+
+    let audio_only: Vec<ProjectTemplateTrack> = Vec.new()
+    audio_only.push(ProjectTemplateTrack {
+        kind: widevideo.core.TrackKind.Audio,
+        name: "Audio 1".clone(),
+        height: 50,
+    })
+    let bad_tracks = base.clone()
+    bad_tracks.tracks = audio_only.clone()
+    assert std.text.contains(validation_failure(bad_tracks.clone()).clone(), "at least one video track".clone())
+
+    let tall_tracks = base.tracks.clone()
+    let first = tall_tracks[0].clone()
+    first.height = 5
+    tall_tracks[0] = first.clone()
+    let bad_height = base.clone()
+    bad_height.tracks = tall_tracks.clone()
+    assert std.text.contains(validation_failure(bad_height.clone()).clone(), "outside 24..=400".clone())
+
+    let named_tracks = base.tracks.clone()
+    let zero = named_tracks[0].clone()
+    zero.name = " ".clone()
+    named_tracks[0] = zero.clone()
+    let bad_track_name = base.clone()
+    bad_track_name.tracks = named_tracks.clone()
+    assert std.text.contains(validation_failure(bad_track_name.clone()).clone(), "needs a name".clone())
+
+    let bad_preset = base.clone()
+    bad_preset.render_preset = Option.Some("mp4_nope".clone())
+    assert std.text.contains(validation_failure(bad_preset.clone()).clone(), "unknown render preset 'mp4_nope'".clone())
+
+    let zero_profile = base.profile.clone()
+    zero_profile.width = 0
+    let bad_profile = base.clone()
+    bad_profile.profile = zero_profile.clone()
+    assert std.text.contains(validation_failure(bad_profile.clone()).clone(), "invalid".clone())
+
+    assert std.text.contains(template_xml_failure(base.clone(), "   ".clone()).clone(), "cannot be empty".clone())
+}
