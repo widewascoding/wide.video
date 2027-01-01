@@ -1,0 +1,1338 @@
+namespace widevideo.host.edl
+
+// CMX3600 EDL export/import. Port of crates/widevideo-host/src/edl.rs.
+
+pub const MAX_EDL_EVENTS: u64 = 999
+
+@derive(Eq)
+pub struct EdlResult {
+    pub edl: str
+    pub title: str
+    pub fps: u32
+    pub events: u64
+    pub warnings: Vec<str>
+}
+
+@derive(Eq)
+pub struct EdlEvent {
+    pub number: u32
+    pub reel: str
+    pub channel: str
+    pub transition: str
+    pub src_in: i64
+    pub src_out: i64
+    pub rec_in: i64
+    pub rec_out: i64
+    pub clip_name: Option<str> = .None
+    pub source_file: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct ParsedEdl {
+    pub title: Option<str>
+    pub fcm: Option<str>
+    pub events: Vec<EdlEvent>
+    pub warnings: Vec<str>
+}
+
+@derive(Eq)
+pub struct EdlImport {
+    pub title: Option<str>
+    pub fps: u32
+    pub operations: Vec<widevideo.core.Operation>
+    pub events: u64
+    pub skipped: u64
+    pub sources_created: u64
+    pub tracks_created: u64
+    pub warnings: Vec<str>
+}
+
+struct PendingEvent {
+    start: widevideo.core.Frame
+    order: u64
+    track_index: u64
+    video_first: u64
+    channel: str
+    reel: str
+    src_in: widevideo.core.Frame
+    src_out: widevideo.core.Frame
+    rec_in: widevideo.core.Frame
+    rec_out: widevideo.core.Frame
+    name: str
+    resource: Option<str>
+}
+
+struct SourceCounter {
+    next: u64
+}
+
+struct Ready {
+    event: EdlEvent
+    kind: widevideo.core.TrackKind
+    channel_index: u64
+    source_id: str
+    track_id: str
+}
+
+fn cmp_i64(a: i64, b: i64) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+fn cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+fn split_once_opt(s: str, sep: str) -> Option<std.text.Pair> {
+    let out: Option<std.text.Pair> = try {
+        Option.Some(std.text.split_once(s.clone(), sep.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    out
+}
+
+fn parse_i64_opt(s: str) -> Option<i64> {
+    let out: Option<i64> = try {
+        Option.Some(std.num.parse_i64(s.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    out
+}
+
+fn parse_u64_opt(s: str) -> Option<u64> {
+    let out: Option<u64> = try {
+        Option.Some(std.num.parse_u64(s.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    out
+}
+
+fn is_ascii_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn char_is_control(ch: std.text.Char) -> bool {
+    ch < 0x20 || (ch >= 0x7f && ch <= 0x9f)
+}
+
+fn replace_controls(raw: str) -> str {
+    let out = ""
+    for ch in raw.chars() {
+        if char_is_control(ch) {
+            out.push(" ")
+        } else {
+            std.text.push_char(mut out, ch)
+        }
+    }
+    out
+}
+
+fn take_chars(text: str, max: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    for ch in text.chars() {
+        if count >= max {
+            break
+        }
+        std.text.push_char(mut out, ch)
+        count += 1
+    }
+    out
+}
+
+fn last_component(path: str) -> str {
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            cut = i + 1
+        }
+        i += 1
+    }
+    path[cut..path.len()].clone()
+}
+
+fn is_absolute_path(path: str) -> bool {
+    if path.len() == 0 {
+        return false
+    }
+    let first = path.byte(0)
+    if first == 47 || first == 92 {
+        return true
+    }
+    if path.len() >= 3 && path.byte(1) == 58 && (path.byte(2) == 92 || path.byte(2) == 47) {
+        return true
+    }
+    false
+}
+
+fn stem_before_extension(base: str) -> Option<str> {
+    let dot: i64 = -1
+    let i: u64 = 0
+    while i < base.len() {
+        if base.byte(i) == 46 {
+            dot = i.to_i64()
+        }
+        i += 1
+    }
+    if dot <= 0 {
+        return Option.None
+    }
+    let end = dot.to_u64()
+    Option.Some(base[0..end].clone())
+}
+
+fn file_name_opt(path: str) -> Option<str> {
+    let name = last_component(path.clone())
+    if name.len() == 0 || name == "." || name == ".." {
+        return Option.None
+    }
+    Option.Some(name.clone())
+}
+
+fn pad_right(text: str, width: u64) -> str {
+    let out = text.clone()
+    let pad = if out.len() < width { width - out.len() } else { 0 }
+    let i: u64 = 0
+    while i < pad {
+        out.push(" ")
+        i += 1
+    }
+    out
+}
+
+fn push_zero_pad(mut out: str, value: u64, width: u64) {
+    let digits = "${value}"
+    let pad = if digits.len() < width { width - digits.len() } else { 0 }
+    let i: u64 = 0
+    while i < pad {
+        out.push("0")
+        i += 1
+    }
+    out.push(digits.clone())
+}
+
+fn push_two_digits(mut out: str, value: i64) {
+    if value < 10 {
+        out.push("0")
+    }
+    std.text.push_i64(mut out, value)
+}
+
+pub fn nominal_frame_rate(rate: widevideo.core.FrameRate) -> u32 {
+    let den = rate.den.to_u64()
+    if den == 0 {
+        return 1
+    }
+    let rounded = (rate.num.to_u64() + den / 2) / den
+    if rounded < 1 {
+        1
+    } else if rounded > 99 {
+        99
+    } else {
+        rounded.to_u32()
+    }
+}
+
+pub fn frame_to_timecode(frame: i64, fps: u32) -> Result<str, str> {
+    if fps == 0 || fps > 99 {
+        return .Err("timecode rate ${fps} is outside 1..=99")
+    }
+    if frame < 0 {
+        return .Err("cannot format negative frame ${frame} as timecode")
+    }
+    let rate = fps.to_i64()
+    let frames = frame % rate
+    let total_seconds = frame / rate
+    let seconds = total_seconds % 60
+    let total_minutes = total_seconds / 60
+    let minutes = total_minutes % 60
+    let hours = total_minutes / 60
+    if hours > 99 {
+        return .Err("frame ${frame} is beyond 99 hours of timecode at ${rate} fps")
+    }
+    let out = ""
+    push_two_digits(mut out, hours)
+    out.push(":")
+    push_two_digits(mut out, minutes)
+    out.push(":")
+    push_two_digits(mut out, seconds)
+    out.push(":")
+    push_two_digits(mut out, frames)
+    .Ok(out.clone())
+}
+
+fn clean_title(raw: str) -> str {
+    let line = replace_controls(raw.clone())
+    let words = std.text.split_whitespace(line.clone())
+    let joined = std.text.join(words.clone(), " ".clone())
+    take_chars(joined.clone(), 80)
+}
+
+fn reel_name(resource: Option<str>, is_generator: bool) -> str {
+    if is_generator {
+        return "AX".clone()
+    }
+    let res = match resource {
+        Option.Some(r) => r.clone(),
+        Option.None => return "AX".clone(),
+    }
+    let base = last_component(res.clone())
+    let stem = match stem_before_extension(base.clone()) {
+        Option.Some(s) => s.clone(),
+        Option.None => base.clone(),
+    }
+    let cleaned = ""
+    for ch in stem.chars() {
+        if cleaned.len() >= 8 {
+            break
+        }
+        if (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) || ch == 95 {
+            std.text.push_char(mut cleaned, ch)
+        } else if ch >= 97 && ch <= 122 {
+            std.text.push_char(mut cleaned, std.text.Char(ch - 32))
+        }
+    }
+    if cleaned.len() == 0 {
+        "AX".clone()
+    } else {
+        cleaned.clone()
+    }
+}
+
+fn clip_name(
+    clip: widevideo.core.Clip,
+    source_caption: Option<str>,
+    resource: Option<str>,
+) -> str {
+    let raw_opt: Option<str> = Option.None
+    match clip.label {
+        Option.Some(l) => raw_opt = Option.Some(l.clone()),
+        Option.None => {
+            match source_caption {
+                Option.Some(c) => raw_opt = Option.Some(c.clone()),
+                Option.None => {
+                    match resource {
+                        Option.Some(r) => {
+                            let base = last_component(r.clone())
+                            if base.len() > 0 {
+                                raw_opt = Option.Some(base.clone())
+                            }
+                        },
+                        Option.None => (),
+                    }
+                },
+            }
+        },
+    }
+    let raw = match raw_opt {
+        Option.Some(v) => v.clone(),
+        Option.None => clip.id.clone(),
+    }
+    let cleaned = replace_controls(raw.clone())
+    let trimmed = std.text.trim(cleaned.clone())
+    take_chars(trimmed.clone(), 120)
+}
+
+pub fn export_edl(
+    project: widevideo.core.Project,
+    title: Option<str>,
+) -> Result<EdlResult, str> {
+    let fps = nominal_frame_rate(project.profile.frame_rate.clone())
+    let raw_title = match title {
+        Option.Some(t) => t.clone(),
+        Option.None => project.name.clone(),
+    }
+    let cleaned_title = clean_title(raw_title.clone())
+    let header_title = if cleaned_title.len() == 0 {
+        "UNTITLED".clone()
+    } else {
+        cleaned_title.clone()
+    }
+
+    let events: Vec<PendingEvent> = Vec.new()
+    let audio_index: u64 = 0
+    let speed_clips: u64 = 0
+    let generator_clips: u64 = 0
+    let order: u64 = 0
+    let track_count = project.sequence.tracks.len()
+
+    for track_index in 0..track_count {
+        let track = project.sequence.tracks[track_index].clone()
+        let channel = if track.kind == widevideo.core.TrackKind.Video {
+            "V".clone()
+        } else {
+            audio_index += 1
+            if audio_index == 1 {
+                "A".clone()
+            } else {
+                "A${audio_index}"
+            }
+        }
+        for clip_index in 0..track.clips.len() {
+            let clip = track.clips[clip_index].clone()
+            let source_found: Option<widevideo.core.Source> = Option.None
+            match clip.source_id {
+                Option.Some(id) => {
+                    let b: u64 = 0
+                    while b < project.bin.len() {
+                        if project.bin[b].id == id {
+                            source_found = Option.Some(project.bin[b].clone())
+                        }
+                        b += 1
+                    }
+                },
+                Option.None => (),
+            }
+            let resource: Option<str> = Option.None
+            match source_found {
+                Option.Some(source) => {
+                    if source.resource.len() > 0 {
+                        resource = Option.Some(source.resource.clone())
+                    }
+                },
+                Option.None => (),
+            }
+            if resource.is_none() {
+                match clip.resource {
+                    Option.Some(r) => {
+                        if r.len() > 0 {
+                            resource = Option.Some(r.clone())
+                        }
+                    },
+                    Option.None => (),
+                }
+            }
+            let is_generator = resource.is_none()
+            if is_generator {
+                generator_clips += 1
+            }
+            if std.f64.abs(clip.speed - 1.0) > 1e-9 {
+                speed_clips += 1
+            }
+            let rec_in = clip.start.clone()
+            let rec_out = widevideo.core.Frame.new(clip.start.raw + clip.duration.raw)
+            let src_in = if clip.source_in.raw > 0 {
+                clip.source_in.clone()
+            } else {
+                widevideo.core.Frame.new(0)
+            }
+            if rec_in.raw < 0 || rec_out.raw <= rec_in.raw {
+                return .Err("clip '${clip.id}' has an invalid record range [${rec_in.raw} , ${rec_out.raw})")
+            }
+            let raw_speed = clip.speed
+            let clamped_speed = if raw_speed < 0.01 {
+                0.01
+            } else if raw_speed > 100.0 {
+                100.0
+            } else {
+                raw_speed
+            }
+            let consumed_f = std.f64.round(clip.duration.raw.to_f64() * clamped_speed)
+            let consumed = consumed_f.to_i64()
+            let consumed_max = if consumed < 1 { 1 } else { consumed }
+            let src_out = widevideo.core.Frame.new(src_in.raw + consumed_max)
+            let caption_opt: Option<str> = match source_found {
+                Option.Some(source) => source.caption.clone(),
+                Option.None => Option.None,
+            }
+            let video_first: u64 = if track.kind == widevideo.core.TrackKind.Video { 0 } else { 1 }
+            events.push(PendingEvent {
+                start: clip.start.clone(),
+                order: order,
+                track_index: track_index,
+                video_first: video_first,
+                channel: channel.clone(),
+                reel: reel_name(resource.clone(), is_generator),
+                src_in: src_in.clone(),
+                src_out: src_out.clone(),
+                rec_in: rec_in.clone(),
+                rec_out: rec_out.clone(),
+                name: clip_name(clip.clone(), caption_opt.clone(), resource.clone()),
+                resource: resource.clone(),
+            })
+            order += 1
+        }
+    }
+
+    if events.len() > MAX_EDL_EVENTS {
+        return .Err("timeline has ${events.len()} clips; CMX3600 EDL supports at most ${MAX_EDL_EVENTS} events")
+    }
+
+    events.sort_by { a, b =>
+        let c = cmp_i64(a.start.raw, b.start.raw)
+        if c != std.Ordering.Equal {
+            c
+        } else {
+            let c2 = cmp_u64(a.video_first, b.video_first)
+            if c2 != std.Ordering.Equal {
+                c2
+            } else {
+                let c3 = cmp_u64(a.track_index, b.track_index)
+                if c3 != std.Ordering.Equal {
+                    c3
+                } else {
+                    cmp_u64(a.order, b.order)
+                }
+            }
+        }
+    }
+
+    let edl = ""
+    edl.push("TITLE: ${header_title}\n")
+    edl.push("FCM: NON-DROP FRAME\n")
+    edl.push("\n")
+    for index in 0..events.len() {
+        let event = events[index].clone()
+        let number = index + 1
+        let src_in_tc = match frame_to_timecode(event.src_in.raw, fps) {
+            .Ok(v) => v.clone(),
+            .Err(e) => return .Err(e.clone()),
+        }
+        let src_out_tc = match frame_to_timecode(event.src_out.raw, fps) {
+            .Ok(v) => v.clone(),
+            .Err(e) => return .Err(e.clone()),
+        }
+        let rec_in_tc = match frame_to_timecode(event.rec_in.raw, fps) {
+            .Ok(v) => v.clone(),
+            .Err(e) => return .Err(e.clone()),
+        }
+        let rec_out_tc = match frame_to_timecode(event.rec_out.raw, fps) {
+            .Ok(v) => v.clone(),
+            .Err(e) => return .Err(e.clone()),
+        }
+        push_zero_pad(mut edl, number, 3)
+        edl.push("  ")
+        edl.push(pad_right(event.reel.clone(), 8))
+        edl.push(" ")
+        edl.push(pad_right(event.channel.clone(), 5))
+        edl.push(" ")
+        edl.push(pad_right("C".clone(), 4))
+        edl.push(" ")
+        edl.push(pad_right("".clone(), 3))
+        edl.push(" ")
+        edl.push(src_in_tc.clone())
+        edl.push(" ")
+        edl.push(src_out_tc.clone())
+        edl.push(" ")
+        edl.push(rec_in_tc.clone())
+        edl.push(" ")
+        edl.push(rec_out_tc.clone())
+        edl.push("\n")
+        edl.push("* FROM CLIP NAME: ${event.name}\n")
+        match event.resource {
+            Option.Some(resource) => {
+                let cleaned = std.text.trim(replace_controls(resource.clone()))
+                edl.push("* SOURCE FILE: ${cleaned}\n")
+            },
+            Option.None => (),
+        }
+    }
+
+    let warnings: Vec<str> = Vec.new()
+    let transitions = project.sequence.transitions.len()
+    if transitions > 0 {
+        warnings.push("${transitions} transition(s) are not exported; CMX3600 output contains cuts only")
+    }
+    if speed_clips > 0 {
+        warnings.push("${speed_clips} clip(s) run at non-1x speed; source ranges are scaled but CMX3600 cannot express speed changes")
+    }
+    let effects: u64 = 0
+    for track_index in 0..track_count {
+        let track = project.sequence.tracks[track_index].clone()
+        for clip_index in 0..track.clips.len() {
+            effects += track.clips[clip_index].effects.len()
+        }
+    }
+    if effects > 0 {
+        warnings.push("${effects} clip effect(s) are not exported; CMX3600 does not carry filters")
+    }
+    if generator_clips > 0 {
+        warnings.push("${generator_clips} title/generator clip(s) use the AX reel with no media file")
+    }
+
+    .Ok(EdlResult {
+        edl: edl.clone(),
+        title: header_title.clone(),
+        fps: fps,
+        events: events.len(),
+        warnings: warnings.clone(),
+    })
+}
+
+pub fn timecode_to_frame(tc: str, fps: u32) -> Result<i64, str> {
+    if fps == 0 || fps > 99 {
+        return .Err("timecode rate ${fps} is outside 1..=99")
+    }
+    let trimmed = std.text.trim(tc.clone())
+    if std.text.contains(trimmed.clone(), ";".clone()) {
+        return .Err("drop-frame timecode '${trimmed}' is not supported (convert the EDL to non-drop frame first)")
+    }
+    let parts = std.text.split(trimmed.clone(), ":".clone())
+    if parts.len() != 4 {
+        return .Err("expected timecode HH:MM:SS:FF, found '${trimmed}'")
+    }
+    let values: Vec<i64> = Vec.new()
+    for slot in 0..4 {
+        let part = parts[slot].clone()
+        if part.len() == 0 || part.len() > 2 || !is_ascii_digits(part.clone()) {
+            return .Err("expected timecode HH:MM:SS:FF, found '${trimmed}'")
+        }
+        match parse_i64_opt(part.clone()) {
+            Option.Some(v) => values.push(v),
+            Option.None => return .Err("expected timecode HH:MM:SS:FF, found '${trimmed}'"),
+        }
+    }
+    let hh = values[0]
+    let mm = values[1]
+    let ss = values[2]
+    let ff = values[3]
+    if mm >= 60 || ss >= 60 {
+        return .Err("timecode '${trimmed}' has minutes or seconds above 59")
+    }
+    if ff >= fps.to_i64() {
+        return .Err("timecode '${trimmed}' has frame ${ff} outside the nominal ${fps} fps rate")
+    }
+    .Ok(((hh * 60 + mm) * 60 + ss) * fps.to_i64() + ff)
+}
+
+pub fn parse_channel(channel: str) -> Result<(widevideo.core.TrackKind, u64), str> {
+    let upper = std.text.ascii_upper_str(channel.clone())
+    if upper.len() == 0 {
+        return .Err("unsupported channel '${channel}' (expected V, V2, A, A2, ...)")
+    }
+    let first = upper.byte(0)
+    let kind = if first == 86 {
+        widevideo.core.TrackKind.Video
+    } else if first == 65 {
+        widevideo.core.TrackKind.Audio
+    } else {
+        return .Err("unsupported channel '${channel}' (expected V, V2, A, A2, ...)")
+    }
+    let rest = if upper.len() > 1 { upper[1..upper.len()].clone() } else { "".clone() }
+    let index: u64 = 0
+    if rest.len() == 0 {
+        index = 1
+    } else if is_ascii_digits(rest.clone()) {
+        match parse_u64_opt(rest.clone()) {
+            Option.Some(v) => index = v,
+            Option.None => return .Err("unsupported channel '${channel}'"),
+        }
+    } else {
+        return .Err("unsupported channel '${channel}' (expected V, V2, A, A2, ...)")
+    }
+    if index == 0 || index > 99 {
+        return .Err("channel number in '${channel}' is outside 1..=99")
+    }
+    .Ok((kind, index))
+}
+
+pub fn parse_edl(text: str, fps: u32) -> Result<ParsedEdl, str> {
+    if fps == 0 || fps > 99 {
+        return .Err("timecode rate ${fps} is outside 1..=99")
+    }
+    let body = if std.text.starts_with(text.clone(), "\u{feff}".clone()) {
+        text[3..text.len()].clone()
+    } else {
+        text.clone()
+    }
+    let title: Option<str> = Option.None
+    let fcm: Option<str> = Option.None
+    let events: Vec<EdlEvent> = Vec.new()
+    let warnings: Vec<str> = Vec.new()
+    let raw_lines = std.text.lines(body.clone())
+    for raw_index in 0..raw_lines.len() {
+        let line_no = raw_index + 1
+        let trimmed = std.text.trim(raw_lines[raw_index].clone())
+        if trimmed.len() == 0 {
+            continue
+        }
+        if std.text.starts_with(trimmed.clone(), "*".clone()) {
+            let comment = std.text.trim(trimmed[1..trimmed.len()].clone())
+            match split_once_opt(comment.clone(), ":".clone()) {
+                Option.Some(pair) => {
+                    let key = std.text.ascii_upper_str(std.text.trim(pair.before.clone()))
+                    let value = std.text.trim(pair.after.clone())
+                    if events.len() > 0 {
+                        let last_index = events.len() - 1
+                        if key == "FROM CLIP NAME" && value.len() > 0 {
+                            let event = events[last_index].clone()
+                            event.clip_name = Option.Some(value.clone())
+                            events[last_index] = event.clone()
+                        } else if key == "SOURCE FILE" && value.len() > 0 {
+                            let event = events[last_index].clone()
+                            event.source_file = Option.Some(value.clone())
+                            events[last_index] = event.clone()
+                        }
+                    }
+                },
+                Option.None => (),
+            }
+            continue
+        }
+        let tokens = std.text.split_whitespace(trimmed.clone())
+        if !is_ascii_digits(tokens[0].clone()) {
+            let key = ""
+            let value = ""
+            match split_once_opt(trimmed.clone(), ":".clone()) {
+                Option.Some(pair) => {
+                    key = std.text.ascii_upper_str(std.text.trim(pair.before.clone()))
+                    value = std.text.trim(pair.after.clone())
+                },
+                Option.None => {
+                    let first_ws: Option<u64> = Option.None
+                    let wi: u64 = 0
+                    while wi < trimmed.len() {
+                        let b = trimmed.byte(wi)
+                        if b == 32 || b == 9 || b == 11 || b == 12 || b == 13 {
+                            first_ws = Option.Some(wi)
+                            break
+                        }
+                        wi += 1
+                    }
+                    match first_ws {
+                        Option.Some(pos) => {
+                            key = std.text.ascii_upper_str(std.text.trim(trimmed[0..pos].clone()))
+                            value = std.text.trim(trimmed[pos..trimmed.len()].clone())
+                        },
+                        Option.None => {
+                            key = std.text.ascii_upper_str(std.text.trim(trimmed.clone()))
+                            value = "".clone()
+                        },
+                    }
+                },
+            }
+            if key == "TITLE" {
+                if value.len() > 0 {
+                    title = Option.Some(value.clone())
+                }
+            } else if key == "FCM" {
+                let upper = std.text.ascii_upper_str(value.clone())
+                let has_drop = std.text.contains(upper.clone(), "DROP".clone())
+                let has_non = std.text.contains(upper.clone(), "NON-DROP".clone()) || std.text.contains(upper.clone(), "NON DROP".clone())
+                if has_drop && !has_non {
+                    return .Err("line ${line_no}: drop-frame EDLs are not supported (FCM: ${value})")
+                }
+                if upper.len() == 0 {
+                    return .Err("line ${line_no}: FCM header has no value")
+                }
+                fcm = Option.Some(value.clone())
+                if !has_non {
+                    warnings.push("line ${line_no}: unrecognised FCM value '${value}'; timecodes are read as non-drop-frame")
+                }
+            } else if key == "AUD" || key == "VID" {
+                ()
+            } else {
+                return .Err("line ${line_no}: unrecognised EDL line '${trimmed}'")
+            }
+            continue
+        }
+        if tokens.len() < 8 {
+            return .Err("line ${line_no}: expected an EDL event (number, reel, channel, transition, source in/out, record in/out), found '${trimmed}'")
+        }
+        let number: u32 = match parse_u64_opt(tokens[0].clone()) {
+            Option.Some(v) => {
+                if v > 4294967295 {
+                    return .Err("line ${line_no}: invalid event number '${tokens[0]}'")
+                }
+                v.to_u32()
+            },
+            Option.None => return .Err("line ${line_no}: invalid event number '${tokens[0]}'"),
+        }
+        if number == 0 || number.to_u64() > MAX_EDL_EVENTS {
+            return .Err("line ${line_no}: event number ${number} is outside 1..=${MAX_EDL_EVENTS}")
+        }
+        let reel = tokens[1].clone()
+        if reel.len() == 0 {
+            return .Err("line ${line_no}: event ${number} has no reel name")
+        }
+        let channel = std.text.ascii_upper_str(tokens[2].clone())
+        match parse_channel(channel.clone()) {
+            .Ok(_) => (),
+            .Err(err) => return .Err("line ${line_no}: ${err}"),
+        }
+        let transition = std.text.ascii_upper_str(tokens[3].clone())
+        let rest: Vec<str> = Vec.new()
+        let k: u64 = 4
+        while k < tokens.len() {
+            rest.push(tokens[k].clone())
+            k += 1
+        }
+        let start_index: u64 = 0
+        if rest.len() == 4 {
+            start_index = 0
+        } else if rest.len() == 5 {
+            if !is_ascii_digits(rest[0].clone()) {
+                return .Err("line ${line_no}: unexpected token '${rest[0]}' after the transition code")
+            }
+            start_index = 1
+        } else {
+            return .Err("line ${line_no}: expected 4 timecodes (source in/out, record in/out) after the transition code, found '${std.text.join(rest.clone(), " ".clone())}'")
+        }
+        let slots: Vec<i64> = Vec.new()
+        for slot in 0..4 {
+            let tc = rest[start_index + slot].clone()
+            match timecode_to_frame(tc.clone(), fps) {
+                .Ok(v) => slots.push(v),
+                .Err(err) => return .Err("line ${line_no}: event ${number}: ${err}"),
+            }
+        }
+        let src_in = slots[0]
+        let src_out = slots[1]
+        let rec_in = slots[2]
+        let rec_out = slots[3]
+        if rec_out <= rec_in {
+            return .Err("line ${line_no}: event ${number} has a non-positive record range (${rest[start_index + 2]} to ${rest[start_index + 3]})")
+        }
+        if src_out < src_in {
+            return .Err("line ${line_no}: event ${number} has a negative source range (${rest[start_index]} to ${rest[start_index + 1]})")
+        }
+        if transition != "C" {
+            let name = if transition == "D" {
+                "dissolve"
+            } else if transition == "W" {
+                "wipe"
+            } else if transition == "K" {
+                "key"
+            } else {
+                "non-cut transition"
+            }
+            warnings.push("event ${number} uses transition '${transition}' (${name}) which CMX3600 import cannot represent; imported as a straight cut")
+        }
+        let duration = rec_out - rec_in
+        let src_duration = src_out - src_in
+        if src_duration != duration {
+            warnings.push("event ${number}: source range is ${src_duration} frame(s) but the record range is ${duration} frame(s); using the record duration at normal speed")
+        }
+        events.push(EdlEvent {
+            number: number,
+            reel: reel.clone(),
+            channel: channel.clone(),
+            transition: transition.clone(),
+            src_in: src_in,
+            src_out: src_out,
+            rec_in: rec_in,
+            rec_out: rec_out,
+            clip_name: Option.None,
+            source_file: Option.None,
+        })
+    }
+    .Ok(ParsedEdl {
+        title: title.clone(),
+        fcm: fcm.clone(),
+        events: events.clone(),
+        warnings: warnings.clone(),
+    })
+}
+
+pub fn normalise_resource(resource: str) -> str {
+    let trimmed = std.text.trim(resource.clone())
+    std.text.replace(trimmed.clone(), "\\".clone(), "/".clone())
+}
+
+fn same_text(a: str, b: str) -> bool {
+    std.text.ascii_lower_str(std.text.trim(a.clone())) == std.text.ascii_lower_str(std.text.trim(b.clone()))
+}
+
+pub fn matches_clip_name(source: widevideo.core.Source, name: str) -> bool {
+    let needle = std.text.trim(name.clone())
+    if needle.len() == 0 {
+        return false
+    }
+    match source.caption {
+        Option.Some(c) => {
+            if same_text(c.clone(), needle.clone()) {
+                return true
+            }
+        },
+        Option.None => (),
+    }
+    if same_text(source.id.clone(), needle.clone()) {
+        return true
+    }
+    let resource = std.text.trim(source.resource.clone())
+    if resource.len() == 0 {
+        return false
+    }
+    let base = last_component(resource.clone())
+    if same_text(base.clone(), needle.clone()) {
+        return true
+    }
+    match stem_before_extension(base.clone()) {
+        Option.Some(stem) => same_text(stem.clone(), needle.clone()),
+        Option.None => false,
+    }
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path.clone())?)
+    } catch {
+        _ => .None,
+    }
+    match st {
+        Option.Some(s) => match s.kind {
+            .File => true,
+            _ => false,
+        },
+        Option.None => false,
+    }
+}
+
+fn wanted_contains(wanted: Vec<str>, resource: str) -> bool {
+    for i in 0..wanted.len() {
+        if wanted[i] == resource {
+            return true
+        }
+    }
+    false
+}
+
+fn source_id_taken(project: widevideo.core.Project, new_sources: Vec<widevideo.core.Source>, id: str) -> bool {
+    for i in 0..project.bin.len() {
+        if project.bin[i].id == id {
+            return true
+        }
+    }
+    for i in 0..new_sources.len() {
+        if new_sources[i].id == id {
+            return true
+        }
+    }
+    false
+}
+
+fn resolve_event_source(
+    project: widevideo.core.Project,
+    mut new_sources: Vec<widevideo.core.Source>,
+    mut counter: SourceCounter,
+    event: EdlEvent,
+    base_dir: Option<str>,
+    mut warnings: Vec<str>,
+) -> Option<str> needs { std.sys.Fs } {
+    let file_opt: Option<str> = match event.source_file {
+        Option.Some(f) => {
+            let t = std.text.trim(f.clone())
+            if t.len() > 0 {
+                Option.Some(f.clone())
+            } else {
+                Option.None
+            }
+        },
+        Option.None => Option.None,
+    }
+    match file_opt {
+        Option.Some(file) => {
+            let raw = file.clone()
+            let candidate = if is_absolute_path(raw.clone()) {
+                raw.clone()
+            } else {
+                match base_dir {
+                    Option.Some(dir) => std.path.join(dir.clone(), raw.clone()),
+                    Option.None => raw.clone(),
+                }
+            }
+            let wanted: Vec<str> = Vec.new()
+            wanted.push(normalise_resource(file.clone()))
+            let candidate_norm = normalise_resource(candidate.clone())
+            if candidate_norm != wanted[0] {
+                wanted.push(candidate_norm.clone())
+            }
+            let found_id: Option<str> = Option.None
+            let b: u64 = 0
+            while b < project.bin.len() {
+                if found_id.is_none() {
+                    let resource = normalise_resource(project.bin[b].resource.clone())
+                    if resource.len() > 0 && wanted_contains(wanted.clone(), resource.clone()) {
+                        found_id = Option.Some(project.bin[b].id.clone())
+                    }
+                }
+                b += 1
+            }
+            let n: u64 = 0
+            while n < new_sources.len() {
+                if found_id.is_none() {
+                    let resource = normalise_resource(new_sources[n].resource.clone())
+                    if resource.len() > 0 && wanted_contains(wanted.clone(), resource.clone()) {
+                        found_id = Option.Some(new_sources[n].id.clone())
+                    }
+                }
+                n += 1
+            }
+            match found_id {
+                Option.Some(id) => return Option.Some(id.clone()),
+                Option.None => (),
+            }
+            let raw_exists = is_file(raw.clone())
+            let candidate_exists = is_file(candidate.clone())
+            if raw_exists || candidate_exists {
+                let stored = if raw_exists { raw.clone() } else { candidate.clone() }
+                let id = "edl-src-${counter.next}"
+                while source_id_taken(project.clone(), new_sources.clone(), id.clone()) {
+                    counter.next += 1
+                    let next_id = "edl-src-${counter.next}"
+                    id = next_id.clone()
+                }
+                counter.next += 1
+                let caption: Option<str> = match event.clip_name {
+                    Option.Some(clip_name_value) => {
+                        let t = std.text.trim(clip_name_value.clone())
+                        if t.len() > 0 {
+                            Option.Some(clip_name_value.clone())
+                        } else {
+                            file_name_opt(stored.clone())
+                        }
+                    },
+                    Option.None => file_name_opt(stored.clone()),
+                }
+                let length_frame = if event.src_out > 1 {
+                    widevideo.core.Frame.new(event.src_out)
+                } else {
+                    widevideo.core.Frame.new(1)
+                }
+                new_sources.push(widevideo.core.Source {
+                    id: id.clone(),
+                    service: "avformat-novalidate".clone(),
+                    resource: stored.clone(),
+                    length: Option.Some(length_frame.clone()),
+                    caption: caption.clone(),
+                    hash: Option.None,
+                    extra: Map.new(),
+                    title: Option.None,
+                })
+                return Option.Some(id.clone())
+            }
+            warnings.push("event ${event.number}: media file '${candidate}' was not found")
+        },
+        Option.None => (),
+    }
+    let wanted_reel = std.text.ascii_upper_str(std.text.trim(event.reel.clone()))
+    let b: u64 = 0
+    while b < project.bin.len() {
+        let resource = std.text.trim(project.bin[b].resource.clone())
+        if resource.len() > 0 && reel_name(Option.Some(resource.clone()), false) == wanted_reel {
+            return Option.Some(project.bin[b].id.clone())
+        }
+        b += 1
+    }
+    let n: u64 = 0
+    while n < new_sources.len() {
+        let resource = std.text.trim(new_sources[n].resource.clone())
+        if resource.len() > 0 && reel_name(Option.Some(resource.clone()), false) == wanted_reel {
+            return Option.Some(new_sources[n].id.clone())
+        }
+        n += 1
+    }
+    match event.clip_name {
+        Option.Some(name) => {
+            let b: u64 = 0
+            while b < project.bin.len() {
+                if matches_clip_name(project.bin[b].clone(), name.clone()) {
+                    return Option.Some(project.bin[b].id.clone())
+                }
+                b += 1
+            }
+            let n: u64 = 0
+            while n < new_sources.len() {
+                if matches_clip_name(new_sources[n].clone(), name.clone()) {
+                    return Option.Some(new_sources[n].id.clone())
+                }
+                n += 1
+            }
+            Option.None
+        },
+        Option.None => Option.None,
+    }
+}
+
+fn ensure_in_list(
+    kind: widevideo.core.TrackKind,
+    index: u64,
+    mut list: Vec<str>,
+    mut used_ids: Set<str>,
+    mut new_tracks: Vec<widevideo.core.Track>,
+    prefix_id: str,
+    prefix_name: str,
+) -> str {
+    while list.len() < index {
+        let number = list.len() + 1
+        let suffix = number
+        let id = "${prefix_id}${suffix}"
+        while used_ids.contains_str(id.clone()) {
+            suffix += 1
+            let next_id = "${prefix_id}${suffix}"
+            id = next_id.clone()
+        }
+        used_ids.insert(id.clone())
+        new_tracks.push(widevideo.core.Track {
+            id: id.clone(),
+            kind: kind,
+            name: "${prefix_name}${number}",
+            muted: false,
+            hidden: false,
+            locked: false,
+            height: 67,
+            clips: Vec.new(),
+            effects: Vec.new(),
+        })
+        list.push(id.clone())
+    }
+    list[index - 1].clone()
+}
+
+pub fn ensure_channel_track(
+    kind: widevideo.core.TrackKind,
+    index: u64,
+    mut video_ids: Vec<str>,
+    mut audio_ids: Vec<str>,
+    mut used_ids: Set<str>,
+    mut new_tracks: Vec<widevideo.core.Track>,
+) -> str {
+    if kind == widevideo.core.TrackKind.Video {
+        ensure_in_list(
+            kind,
+            index,
+            mut video_ids,
+            mut used_ids,
+            mut new_tracks,
+            "v".clone(),
+            "V".clone(),
+        )
+    } else {
+        ensure_in_list(
+            kind,
+            index,
+            mut audio_ids,
+            mut used_ids,
+            mut new_tracks,
+            "a".clone(),
+            "A".clone(),
+        )
+    }
+}
+
+pub fn import_edl(
+    project: widevideo.core.Project,
+    text: str,
+    base_dir: Option<str>,
+) -> Result<EdlImport, str> needs { std.sys.Fs } {
+    let fps = nominal_frame_rate(project.profile.frame_rate.clone())
+    let parsed = match parse_edl(text.clone(), fps) {
+        .Ok(p) => p.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    if parsed.events.len() == 0 {
+        return .Err("EDL contains no events")
+    }
+    let warnings = parsed.warnings.clone()
+    let new_sources: Vec<widevideo.core.Source> = Vec.new()
+    let counter = SourceCounter { next: 1 }
+    let skipped: u64 = 0
+    let ready: Vec<Ready> = Vec.new()
+    for event_index in 0..parsed.events.len() {
+        let event = parsed.events[event_index].clone()
+        if std.text.eq_ignore_ascii_case(event.reel.clone(), "AX".clone()) {
+            skipped += 1
+            warnings.push("event ${event.number} uses reel AX (title/generator) with no media file and was skipped")
+            continue
+        }
+        let channel_pair = match parse_channel(event.channel.clone()) {
+            .Ok(v) => v.clone(),
+            .Err(err) => return .Err("event ${event.number}: ${err}"),
+        }
+        let kind = channel_pair.0.clone()
+        let channel_index = channel_pair.1
+        match resolve_event_source(
+            project.clone(),
+            mut new_sources,
+            mut counter,
+            event.clone(),
+            base_dir.clone(),
+            mut warnings,
+        ) {
+            Option.Some(source_id) => {
+                ready.push(Ready {
+                    event: event.clone(),
+                    kind: kind,
+                    channel_index: channel_index,
+                    source_id: source_id.clone(),
+                    track_id: "".clone(),
+                })
+            },
+            Option.None => {
+                skipped += 1
+                let name_suffix = match event.clip_name {
+                    Option.Some(name) => " / clip '${name}'",
+                    Option.None => "".clone(),
+                }
+                warnings.push("event ${event.number}: no bin source matches reel '${event.reel}'${name_suffix} and no media file was found; skipped")
+            },
+        }
+    }
+    if ready.len() == 0 {
+        return .Err("EDL has no importable events: ${std.text.join(warnings.clone(), "; ".clone())}")
+    }
+    let video_ids: Vec<str> = Vec.new()
+    let audio_ids: Vec<str> = Vec.new()
+    let used_ids: Set<str> = Set.new()
+    for track_index in 0..project.sequence.tracks.len() {
+        let track = project.sequence.tracks[track_index].clone()
+        if track.kind == widevideo.core.TrackKind.Video {
+            video_ids.push(track.id.clone())
+        } else {
+            audio_ids.push(track.id.clone())
+        }
+        used_ids.insert(track.id.clone())
+    }
+    let new_tracks: Vec<widevideo.core.Track> = Vec.new()
+    for ready_index in 0..ready.len() {
+        let entry = ready[ready_index].clone()
+        let track_id = ensure_channel_track(
+            entry.kind,
+            entry.channel_index,
+            mut video_ids,
+            mut audio_ids,
+            mut used_ids,
+            mut new_tracks,
+        )
+        let updated = ready[ready_index].clone()
+        updated.track_id = track_id.clone()
+        ready[ready_index] = updated.clone()
+    }
+    let existing: Vec<(str, i64, i64, str)> = Vec.new()
+    for track_index in 0..project.sequence.tracks.len() {
+        let track = project.sequence.tracks[track_index].clone()
+        for clip_index in 0..track.clips.len() {
+            let clip = track.clips[clip_index].clone()
+            existing.push((
+                track.id.clone(),
+                clip.start.raw,
+                clip.start.raw + clip.duration.raw,
+                clip.id.clone(),
+            ))
+        }
+    }
+    let placed: Vec<(str, i64, i64, u32)> = Vec.new()
+    for ready_index in 0..ready.len() {
+        let entry = ready[ready_index].clone()
+        let start = entry.event.rec_in
+        let end = entry.event.rec_out
+        for existing_index in 0..existing.len() {
+            let ex = existing[existing_index].clone()
+            if ex.0 == entry.track_id && start < ex.2 && ex.1 < end {
+                return .Err("EDL event ${entry.event.number} [${start} , ${end}) overlaps existing clip '${ex.3}' [${ex.1} , ${ex.2}) on track '${entry.track_id}'")
+            }
+        }
+        for placed_index in 0..placed.len() {
+            let pl = placed[placed_index].clone()
+            if pl.0 == entry.track_id && start < pl.2 && pl.1 < end {
+                return .Err("EDL event ${entry.event.number} [${start} , ${end}) overlaps event ${pl.3} [${pl.1} , ${pl.2}) on track '${entry.track_id}'")
+            }
+        }
+        placed.push((entry.track_id.clone(), start, end, entry.event.number))
+    }
+    let operations: Vec<widevideo.core.Operation> = Vec.new()
+    for track_index in 0..new_tracks.len() {
+        operations.push(widevideo.core.Operation.AddTrack(new_tracks[track_index].clone()))
+    }
+    for source_index in 0..new_sources.len() {
+        operations.push(widevideo.core.Operation.AddSource(new_sources[source_index].clone()))
+    }
+    ready.sort_by { a, b =>
+        let ka: u64 = if a.kind == widevideo.core.TrackKind.Audio { 1 } else { 0 }
+        let kb: u64 = if b.kind == widevideo.core.TrackKind.Audio { 1 } else { 0 }
+        let c = cmp_u64(ka, kb)
+        if c != std.Ordering.Equal {
+            c
+        } else {
+            let c2 = cmp_u64(a.channel_index, b.channel_index)
+            if c2 != std.Ordering.Equal {
+                c2
+            } else {
+                let c3 = cmp_i64(a.event.rec_in, b.event.rec_in)
+                if c3 != std.Ordering.Equal {
+                    c3
+                } else {
+                    cmp_u64(a.event.number.to_u64(), b.event.number.to_u64())
+                }
+            }
+        }
+    }
+    let clip_ids: Set<str> = Set.new()
+    for track_index in 0..project.sequence.tracks.len() {
+        let track = project.sequence.tracks[track_index].clone()
+        for clip_index in 0..track.clips.len() {
+            clip_ids.insert(track.clips[clip_index].id.clone())
+        }
+    }
+    for ready_index in 0..ready.len() {
+        let entry = ready[ready_index].clone()
+        let base_id = "edl-"
+        push_zero_pad(mut base_id, entry.event.number.to_u64(), 3)
+        let id = base_id.clone()
+        let suffix: u64 = 2
+        while clip_ids.contains_str(id.clone()) {
+            let candidate = "${base_id}-${suffix}"
+            id = candidate.clone()
+            suffix += 1
+        }
+        clip_ids.insert(id.clone())
+        let label: Option<str> = match entry.event.clip_name {
+            Option.Some(name) => {
+                let t = std.text.trim(name.clone())
+                if t.len() > 0 {
+                    Option.Some(t.clone())
+                } else {
+                    Option.None
+                }
+            },
+            Option.None => Option.None,
+        }
+        let clip = widevideo.core.Clip {
+            id: id.clone(),
+            source_id: Option.Some(entry.source_id.clone()),
+            resource: Option.None,
+            start: widevideo.core.Frame.new(entry.event.rec_in),
+            duration: widevideo.core.Frame.new(entry.event.rec_out - entry.event.rec_in),
+            source_in: widevideo.core.Frame.new(entry.event.src_in),
+            speed: 1.0,
+            effects: Vec.new(),
+            label: label.clone(),
+            color: Option.None,
+        }
+        operations.push(widevideo.core.Operation.AddClip {
+            track_id: entry.track_id.clone(),
+            clip: clip.clone(),
+        })
+    }
+    .Ok(EdlImport {
+        title: parsed.title.clone(),
+        fps: fps,
+        operations: operations.clone(),
+        events: ready.len(),
+        skipped: skipped,
+        sources_created: new_sources.len(),
+        tracks_created: new_tracks.len(),
+        warnings: warnings.clone(),
+    })
+}

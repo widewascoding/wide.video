@@ -1,0 +1,776 @@
+namespace widevideo.host.edl
+
+// Ports of the edl.rs unit tests.
+
+fn clip_with(
+    id: str,
+    source_id: Option<str>,
+    start: i64,
+    duration: i64,
+    source_in: i64,
+    speed: f64,
+    label: Option<str>,
+) -> widevideo.core.Clip {
+    widevideo.core.Clip {
+        id: id.clone(),
+        source_id: source_id.clone(),
+        resource: Option.None,
+        start: widevideo.core.Frame.new(start),
+        duration: widevideo.core.Frame.new(duration),
+        source_in: widevideo.core.Frame.new(source_in),
+        speed: speed,
+        effects: Vec.new(),
+        label: label.clone(),
+        color: Option.None,
+    }
+}
+
+fn test_project() -> widevideo.core.Project {
+    let profile = widevideo.core.Profile.hd_1080p25()
+    let a_clips: Vec<widevideo.core.Clip> = Vec.new()
+    a_clips.push(clip_with(
+        "a-clip".clone(),
+        Option.Some("s-a".clone()),
+        0,
+        50,
+        25,
+        1.0,
+        Option.None,
+    ))
+    let v_clips: Vec<widevideo.core.Clip> = Vec.new()
+    v_clips.push(clip_with(
+        "v-clip".clone(),
+        Option.Some("s-a".clone()),
+        0,
+        75,
+        0,
+        1.0,
+        Option.Some("Opening shot".clone()),
+    ))
+    v_clips.push(clip_with(
+        "v-title".clone(),
+        Option.Some("s-title".clone()),
+        75,
+        25,
+        0,
+        1.0,
+        Option.None,
+    ))
+    v_clips.push(clip_with(
+        "v-fast".clone(),
+        Option.Some("s-b".clone()),
+        125,
+        25,
+        10,
+        2.0,
+        Option.None,
+    ))
+    let a1 = widevideo.core.Track {
+        id: "a1".clone(),
+        kind: widevideo.core.TrackKind.Audio,
+        name: "A1".clone(),
+        muted: false,
+        hidden: false,
+        locked: false,
+        height: 67,
+        clips: a_clips.clone(),
+        effects: Vec.new(),
+    }
+    let v1 = widevideo.core.Track {
+        id: "v1".clone(),
+        kind: widevideo.core.TrackKind.Video,
+        name: "V1".clone(),
+        muted: false,
+        hidden: false,
+        locked: false,
+        height: 67,
+        clips: v_clips.clone(),
+        effects: Vec.new(),
+    }
+    let tracks: Vec<widevideo.core.Track> = Vec.new()
+    tracks.push(a1.clone())
+    tracks.push(v1.clone())
+    let transitions: Vec<widevideo.core.Transition> = Vec.new()
+    transitions.push(widevideo.core.Transition {
+        id: "t1".clone(),
+        service: "luma".clone(),
+        to_track: "v1".clone(),
+        from_track: Option.Some("a1".clone()),
+        params: Map.new(),
+        disabled: false,
+    })
+    let bin: Vec<widevideo.core.Source> = Vec.new()
+    bin.push(widevideo.core.Source {
+        id: "s-a".clone(),
+        service: "avformat-novalidate".clone(),
+        resource: "/media/Shots/A001_C003.mov".clone(),
+        length: Option.Some(widevideo.core.Frame.new(500)),
+        caption: Option.None,
+        hash: Option.None,
+        extra: Map.new(),
+        title: Option.None,
+    })
+    bin.push(widevideo.core.Source {
+        id: "s-b".clone(),
+        service: "avformat-novalidate".clone(),
+        resource: "C:\\media\\b-roll.mp4".clone(),
+        length: Option.Some(widevideo.core.Frame.new(500)),
+        caption: Option.None,
+        hash: Option.None,
+        extra: Map.new(),
+        title: Option.None,
+    })
+    widevideo.core.Project {
+        id: "p-edl".clone(),
+        name: "EDL Test: Cut & Colour".clone(),
+        profile: profile.clone(),
+        sequence: widevideo.core.Sequence {
+            id: "seq".clone(),
+            tracks: tracks.clone(),
+            transitions: transitions.clone(),
+        },
+        revision: 0,
+        zone: Option.None,
+        settings: Map.new(),
+        bin: bin.clone(),
+        markers: Vec.new(),
+        marker_categories: Vec.new(),
+        guides: Vec.new(),
+        track_mix: Map.new(),
+    }
+}
+
+fn empty_project() -> widevideo.core.Project {
+    let project = test_project()
+    project.sequence.transitions = Vec.new()
+    for i in 0..project.sequence.tracks.len() {
+        let track = project.sequence.tracks[i].clone()
+        track.clips = Vec.new()
+        project.sequence.tracks[i] = track.clone()
+    }
+    project
+}
+
+fn unwrap_export(r: Result<EdlResult, str>) -> EdlResult {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            assert false
+            EdlResult {
+                edl: "".clone(),
+                title: "".clone(),
+                fps: 0,
+                events: 0,
+                warnings: Vec.new(),
+            }
+        },
+    }
+}
+
+fn err_export(r: Result<EdlResult, str>) -> str {
+    match r {
+        .Ok(_) => {
+            assert false
+            "expected error".clone()
+        },
+        .Err(e) => e.clone(),
+    }
+}
+
+fn unwrap_parsed(r: Result<ParsedEdl, str>) -> ParsedEdl {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            assert false
+            ParsedEdl {
+                title: Option.None,
+                fcm: Option.None,
+                events: Vec.new(),
+                warnings: Vec.new(),
+            }
+        },
+    }
+}
+
+fn err_parsed(r: Result<ParsedEdl, str>) -> str {
+    match r {
+        .Ok(_) => {
+            assert false
+            "expected error".clone()
+        },
+        .Err(e) => e.clone(),
+    }
+}
+
+fn unwrap_import(r: Result<EdlImport, str>) -> EdlImport {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            assert false
+            EdlImport {
+                title: Option.None,
+                fps: 0,
+                operations: Vec.new(),
+                events: 0,
+                skipped: 0,
+                sources_created: 0,
+                tracks_created: 0,
+                warnings: Vec.new(),
+            }
+        },
+    }
+}
+
+fn err_import(r: Result<EdlImport, str>) -> str {
+    match r {
+        .Ok(_) => {
+            assert false
+            "expected error".clone()
+        },
+        .Err(e) => e.clone(),
+    }
+}
+
+fn tc_ok(frame: i64, fps: u32) -> str {
+    match frame_to_timecode(frame, fps) {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            assert false
+            "".clone()
+        },
+    }
+}
+
+fn tc_err(frame: i64, fps: u32) -> str {
+    match frame_to_timecode(frame, fps) {
+        .Ok(_) => {
+            assert false
+            "expected error".clone()
+        },
+        .Err(e) => e.clone(),
+    }
+}
+
+fn tc_parse_ok(tc: str, fps: u32) -> i64 {
+    match timecode_to_frame(tc.clone(), fps) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            0
+        },
+    }
+}
+
+fn tc_parse_err(tc: str, fps: u32) -> str {
+    match timecode_to_frame(tc.clone(), fps) {
+        .Ok(_) => {
+            assert false
+            "expected error".clone()
+        },
+        .Err(e) => e.clone(),
+    }
+}
+
+fn channel_ok(channel: str) -> (widevideo.core.TrackKind, u64) {
+    match parse_channel(channel.clone()) {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            assert false
+            (widevideo.core.TrackKind.Video, 0)
+        },
+    }
+}
+
+fn channel_err(channel: str) -> str {
+    match parse_channel(channel.clone()) {
+        .Ok(_) => {
+            assert false
+            "expected error".clone()
+        },
+        .Err(e) => e.clone(),
+    }
+}
+
+fn clip_ops(imported: EdlImport) -> Vec<widevideo.core.Clip> {
+    let out: Vec<widevideo.core.Clip> = Vec.new()
+    for i in 0..imported.operations.len() {
+        match imported.operations[i].clone() {
+            widevideo.core.Operation.AddClip { track_id: _, clip: clip } => out.push(clip.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+fn clip_entries(imported: EdlImport) -> Vec<(str, widevideo.core.Clip)> {
+    let out: Vec<(str, widevideo.core.Clip)> = Vec.new()
+    for i in 0..imported.operations.len() {
+        match imported.operations[i].clone() {
+            widevideo.core.Operation.AddClip { track_id: track_id, clip: clip } => out.push((track_id.clone(), clip.clone())),
+            _ => (),
+        }
+    }
+    out
+}
+
+fn empty_source() -> widevideo.core.Source {
+    widevideo.core.Source {
+        id: "".clone(),
+        service: "".clone(),
+        resource: "".clone(),
+        length: Option.None,
+        caption: Option.None,
+        hash: Option.None,
+        extra: Map.new(),
+        title: Option.None,
+    }
+}
+
+fn require_source(v: Option<widevideo.core.Source>) -> widevideo.core.Source {
+    match v {
+        Option.Some(s) => s.clone(),
+        Option.None => {
+            assert false
+            empty_source()
+        },
+    }
+}
+
+fn require_track(v: Option<widevideo.core.Track>) -> widevideo.core.Track {
+    match v {
+        Option.Some(t) => t.clone(),
+        Option.None => {
+            assert false
+            widevideo.core.Track {
+                id: "".clone(),
+                kind: widevideo.core.TrackKind.Video,
+                name: "".clone(),
+                muted: false,
+                hidden: false,
+                locked: false,
+                height: 67,
+                clips: Vec.new(),
+                effects: Vec.new(),
+            }
+        },
+    }
+}
+
+fn warnings_contain(warnings: Vec<str>, needle: str) -> bool {
+    for i in 0..warnings.len() {
+        if std.text.contains(warnings[i].clone(), needle.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+test "timecode_formats_frames_and_rejects_bad_values" {
+    assert tc_ok(0, 25) == "00:00:00:00"
+    assert tc_ok(24, 25) == "00:00:00:24"
+    assert tc_ok(25, 25) == "00:00:01:00"
+    assert tc_ok(25 * 60 * 60, 25) == "01:00:00:00"
+    assert tc_ok(90000, 30) == "00:50:00:00"
+    assert tc_ok(30 * 3600, 30) == "01:00:00:00"
+    assert tc_ok(1, 30) == "00:00:00:01"
+    assert std.text.contains(tc_err(-1, 25), "negative".clone())
+    assert std.text.contains(tc_err(0, 0), "rate".clone())
+    assert std.text.contains(tc_err(100 * 3600 * 25, 25), "99 hours".clone())
+}
+
+test "reel_names_sanitise_paths_and_generators" {
+    assert reel_name(Option.Some("C:\\media\\A001_C003.mov".clone()), false) == "A001_C00"
+    assert reel_name(Option.Some("/x/my clip.mp4".clone()), false) == "MYCLIP"
+    assert reel_name(Option.None, true) == "AX"
+    assert reel_name(Option.Some("".clone()), false) == "AX"
+    assert reel_name(Option.Some("???.mp4".clone()), false) == "AX"
+}
+
+test "edl_lists_cuts_in_record_order_with_comments_and_warnings" {
+    let project = test_project()
+    let exported = unwrap_export(export_edl(project.clone(), Option.None))
+    assert exported.title == "EDL Test: Cut & Colour"
+    assert exported.fps == 25
+    assert exported.events == 4
+    let lines = std.text.lines(exported.edl.clone())
+    assert lines[0] == "TITLE: EDL Test: Cut & Colour"
+    assert lines[1] == "FCM: NON-DROP FRAME"
+    assert lines[2] == ""
+    assert lines[3] == "001  A001_C00 V     C        00:00:00:00 00:00:03:00 00:00:00:00 00:00:03:00"
+    assert lines[4] == "* FROM CLIP NAME: Opening shot"
+    assert lines[5] == "* SOURCE FILE: /media/Shots/A001_C003.mov"
+    assert lines[6] == "002  A001_C00 A     C        00:00:01:00 00:00:03:00 00:00:00:00 00:00:02:00"
+    assert lines[9] == "003  AX       V     C        00:00:00:00 00:00:01:00 00:00:03:00 00:00:04:00"
+    assert lines[11] == "004  BROLL    V     C        00:00:00:10 00:00:02:10 00:00:05:00 00:00:06:00"
+    assert lines.len() == 14
+    assert std.text.ends_with(exported.edl.clone(), "\n".clone())
+    assert exported.warnings.len() == 3
+    assert std.text.contains(exported.warnings[0].clone(), "1 transition(s)".clone())
+    assert std.text.contains(exported.warnings[1].clone(), "1 clip(s) run at non-1x speed".clone())
+    assert std.text.contains(exported.warnings[2].clone(), "AX reel".clone())
+}
+
+test "edl_audio_channels_pad_and_reject_too_many_clips" {
+    let project = test_project()
+    let audio = project.sequence.tracks[0].clone()
+    let tracks: Vec<widevideo.core.Track> = Vec.new()
+    let last = audio.clone()
+    last.id = "a1".clone()
+    tracks.push(last.clone())
+    let n: u64 = 2
+    while n <= 3 {
+        let t = audio.clone()
+        t.id = "a${n}".clone()
+        t.clips = Vec.new()
+        tracks.push(t.clone())
+        n += 1
+    }
+    tracks.push(project.sequence.tracks[1].clone())
+    project.sequence.tracks = tracks.clone()
+    let clip = project.sequence.tracks[3].clips[0].clone()
+    let t1 = project.sequence.tracks[1].clone()
+    let one_clip: Vec<widevideo.core.Clip> = Vec.new()
+    one_clip.push(clip.clone())
+    t1.clips = one_clip.clone()
+    project.sequence.tracks[1] = t1.clone()
+    let t2 = project.sequence.tracks[2].clone()
+    t2.clips = Vec.new()
+    project.sequence.tracks[2] = t2.clone()
+    let t3 = project.sequence.tracks[3].clone()
+    t3.clips = Vec.new()
+    project.sequence.tracks[3] = t3.clone()
+    project.sequence.transitions = Vec.new()
+    let result = unwrap_export(export_edl(project.clone(), Option.Some("  My\nTitle  ".clone())))
+    assert result.title == "My Title"
+    assert std.text.contains(result.edl.clone(), " A     C".clone())
+    assert std.text.contains(result.edl.clone(), " A2    C".clone())
+    assert !std.text.contains(result.edl.clone(), " A3 ".clone())
+
+    let crowded = test_project()
+    crowded.sequence.transitions = Vec.new()
+    let v1 = crowded.sequence.tracks[1].clone()
+    let template = v1.clips[0].clone()
+    let clips: Vec<widevideo.core.Clip> = Vec.new()
+    let i: i64 = 0
+    while i < 1000 {
+        let c = template.clone()
+        c.id = "c${i}".clone()
+        c.start = widevideo.core.Frame.new(i * 100)
+        clips.push(c.clone())
+        i += 1
+    }
+    v1.clips = clips.clone()
+    crowded.sequence.tracks[1] = v1.clone()
+    let a1 = crowded.sequence.tracks[0].clone()
+    a1.clips = Vec.new()
+    crowded.sequence.tracks[0] = a1.clone()
+    let err = err_export(export_edl(crowded.clone(), Option.None))
+    assert std.text.contains(err.clone(), "at most 999 events".clone())
+}
+
+test "edl_handles_empty_timeline_and_fractional_rate" {
+    let project = test_project()
+    project.sequence.transitions = Vec.new()
+    for i in 0..project.sequence.tracks.len() {
+        let track = project.sequence.tracks[i].clone()
+        track.clips = Vec.new()
+        project.sequence.tracks[i] = track.clone()
+    }
+    let result = unwrap_export(export_edl(project.clone(), Option.None))
+    assert result.events == 0
+    assert result.edl == "TITLE: EDL Test: Cut & Colour\nFCM: NON-DROP FRAME\n\n"
+    assert result.warnings.len() == 0
+
+    let ntsc = test_project()
+    let prof = ntsc.profile.clone()
+    prof.frame_rate = widevideo.core.FrameRate { num: 30000, den: 1001 }
+    ntsc.profile = prof.clone()
+    let result2 = unwrap_export(export_edl(ntsc.clone(), Option.None))
+    assert result2.fps == 30
+    assert std.text.contains(result2.edl.clone(), " 00:00:02:15 ".clone())
+}
+
+test "timecode_to_frame_round_trips_and_rejects_bad_values" {
+    let frames: Vec<i64> = Vec.new()
+    frames.push(0)
+    frames.push(1)
+    frames.push(24)
+    frames.push(25)
+    frames.push(149)
+    frames.push(1500)
+    frames.push(89999)
+    frames.push(90000)
+    frames.push(123456)
+    for i in 0..frames.len() {
+        let frame = frames[i]
+        let tc = tc_ok(frame, 25)
+        assert tc_parse_ok(tc.clone(), 25) == frame
+    }
+    assert tc_parse_ok(" 00:00:01:00 ".clone(), 30) == 30
+    assert std.text.contains(tc_parse_err("00:00:00;00".clone(), 30), "drop-frame".clone())
+    assert std.text.contains(tc_parse_err("00:00:60:00".clone(), 25), "above 59".clone())
+    assert std.text.contains(tc_parse_err("00:00:01:25".clone(), 25), "outside the nominal 25 fps".clone())
+    assert std.text.contains(tc_parse_err("00:01".clone(), 25), "HH:MM:SS:FF".clone())
+    assert std.text.contains(tc_parse_err("aa:00:00:00".clone(), 25), "HH:MM:SS:FF".clone())
+    assert std.text.contains(tc_parse_err("00:00:00:00".clone(), 0), "rate 0".clone())
+}
+
+test "channels_map_to_video_and_audio_track_numbers" {
+    let v = channel_ok("V".clone())
+    assert v.0 == widevideo.core.TrackKind.Video && v.1 == 1
+    let v2 = channel_ok("v2".clone())
+    assert v2.0 == widevideo.core.TrackKind.Video && v2.1 == 2
+    let v1 = channel_ok("V1".clone())
+    assert v1.0 == widevideo.core.TrackKind.Video && v1.1 == 1
+    let a = channel_ok("A".clone())
+    assert a.0 == widevideo.core.TrackKind.Audio && a.1 == 1
+    let a12 = channel_ok("A12".clone())
+    assert a12.0 == widevideo.core.TrackKind.Audio && a12.1 == 12
+    assert std.text.contains(channel_err("X".clone()), "unsupported channel".clone())
+    assert std.text.contains(channel_err("V0".clone()), "1..=99".clone())
+    assert std.text.contains(channel_err("V100".clone()), "1..=99".clone())
+    assert std.text.contains(channel_err("VA".clone()), "unsupported channel".clone())
+}
+
+test "parse_edl_reads_headers_comments_and_reports_simplifications" {
+    let text = "\u{feff}TITLE: Parse Me\r\nFCM: NON-DROP FRAME\r\nAUD: 1\r\nVID: 1\r\n\r\n* leading comment ignored\r\n001  A001_C00 V     D    024 00:00:01:00 00:00:02:00 00:00:00:00 00:00:02:00\r\n* from clip name: Hello: World\r\n* SOURCE FILE: C:\\media\\hello.mp4\r\n\r\n002  A001_C00 A2    C        00:00:00:00 00:00:01:00 00:00:01:00 00:00:02:00\r\n"
+    let parsed = unwrap_parsed(parse_edl(text.clone(), 25))
+    assert parsed.title == Option.Some("Parse Me".clone())
+    assert parsed.fcm == Option.Some("NON-DROP FRAME".clone())
+    assert parsed.events.len() == 2
+    let first = parsed.events[0].clone()
+    assert first.number == 1
+    assert first.reel == "A001_C00"
+    assert first.channel == "V"
+    assert first.transition == "D"
+    assert first.src_in == 25 && first.src_out == 50
+    assert first.rec_in == 0 && first.rec_out == 50
+    assert first.clip_name == Option.Some("Hello: World".clone())
+    assert first.source_file == Option.Some("C:\\media\\hello.mp4".clone())
+    let second = parsed.events[1].clone()
+    assert second.channel == "A2"
+    assert second.transition == "C"
+    assert second.src_in == 0 && second.src_out == 25
+    assert second.rec_in == 25 && second.rec_out == 50
+    assert second.clip_name == Option.None
+    assert parsed.warnings.len() == 2
+    assert std.text.contains(parsed.warnings[0].clone(), "dissolve".clone())
+    assert std.text.contains(parsed.warnings[1].clone(), "using the record duration".clone())
+
+    let odd_fcm = unwrap_parsed(parse_edl("FCM: SOMETHING\n".clone(), 25))
+    assert odd_fcm.warnings.len() == 1
+    assert std.text.contains(odd_fcm.warnings[0].clone(), "unrecognised FCM".clone())
+    assert std.text.contains(err_parsed(parse_edl("FCM:\n".clone(), 25)), "no value".clone())
+    assert std.text.contains(err_parsed(parse_edl("FCM: DROP FRAME\n".clone(), 25)), "drop-frame".clone())
+    assert std.text.contains(err_parsed(parse_edl("GARBAGE LINE\n".clone(), 25)), "line 1: unrecognised EDL line".clone())
+}
+
+test "parse_edl_refuses_malformed_events" {
+    let ok = "001  A001_C00 V C 00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00\n"
+    assert unwrap_parsed(parse_edl(ok.clone(), 25)).events.len() == 1
+
+    let short = "001 A001_C00 V C 00:00:00:00 00:00:01:00 00:00:00:00\n"
+    assert std.text.contains(err_parsed(parse_edl(short.clone(), 25)), "expected an EDL event".clone())
+    let junk = "001 A001_C00 V C 00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00 XX\n"
+    assert std.text.contains(err_parsed(parse_edl(junk.clone(), 25)), "unexpected token '00:00:00:00'".clone())
+    let drop_tc = "001 A001_C00 V C 00:00:00;05 00:00:01:00 00:00:00:00 00:00:01:00\n"
+    assert std.text.contains(err_parsed(parse_edl(drop_tc.clone(), 25)), "drop-frame timecode".clone())
+    let bad_rate = "001 A001_C00 V C 00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:25\n"
+    assert std.text.contains(err_parsed(parse_edl(bad_rate.clone(), 25)), "outside the nominal 25 fps".clone())
+    let zero_rec = "001 A001_C00 V C 00:00:00:00 00:00:01:00 00:00:00:00 00:00:00:00\n"
+    assert std.text.contains(err_parsed(parse_edl(zero_rec.clone(), 25)), "non-positive record range".clone())
+    let negative_src = "001 A001_C00 V C 00:00:02:00 00:00:01:00 00:00:00:00 00:00:01:00\n"
+    assert std.text.contains(err_parsed(parse_edl(negative_src.clone(), 25)), "negative source range".clone())
+    let zero_number = "000 A001_C00 V C 00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00\n"
+    assert std.text.contains(err_parsed(parse_edl(zero_number.clone(), 25)), "outside 1..=999".clone())
+    let big_number = "1000 A001_C00 V C 00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00\n"
+    assert std.text.contains(err_parsed(parse_edl(big_number.clone(), 25)), "outside 1..=999".clone())
+    let bad_channel = "001 A001_C00 X C 00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00\n"
+    assert std.text.contains(err_parsed(parse_edl(bad_channel.clone(), 25)), "unsupported channel 'X'".clone())
+}
+
+test "import_edl_matches_sources_adds_tracks_and_orders_clips" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let edl = "TITLE: Import Test\nFCM: NON-DROP FRAME\nAUD: 1\nVID: 1\n\n001  A001_C00 V     C        00:00:00:10 00:00:02:10 00:00:00:00 00:00:02:00\n* FROM CLIP NAME: Opening shot\n* SOURCE FILE: /media/Shots/A001_C003.mov\n002  BROLL    A     C        00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00\n003  TAPE9    V2    C        00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00\n* FROM CLIP NAME: b-roll\n004  AX       V     C        00:00:00:00 00:00:01:00 00:00:05:00 00:00:06:00\n"
+        let project = empty_project()
+        let imported = unwrap_import(import_edl(project.clone(), edl.clone(), Option.None))
+        assert imported.title == Option.Some("Import Test".clone())
+        assert imported.fps == 25
+        assert imported.events == 3
+        assert imported.skipped == 1
+        assert imported.sources_created == 0
+        assert imported.tracks_created == 1
+        assert imported.warnings.len() == 1
+        assert std.text.contains(imported.warnings[0].clone(), "reel AX".clone())
+
+        match imported.operations[0].clone() {
+            widevideo.core.Operation.AddTrack(track) => {
+                assert track.id == "v2"
+                assert track.name == "V2"
+                assert track.kind == widevideo.core.TrackKind.Video
+            },
+            _ => assert false,
+        }
+        let clips: Vec<(str, widevideo.core.Clip)> = Vec.new()
+        for i in 1..imported.operations.len() {
+            match imported.operations[i].clone() {
+                widevideo.core.Operation.AddClip { track_id: track_id, clip: clip } => clips.push((track_id.clone(), clip.clone())),
+                _ => assert false,
+            }
+        }
+        assert clips.len() == 3
+        assert clips[0].0 == "v1"
+        let c0 = clips[0].1.clone()
+        assert c0.id == "edl-001"
+        assert c0.source_id == Option.Some("s-a".clone())
+        assert c0.start.raw == 0
+        assert c0.duration.raw == 50
+        assert c0.source_in.raw == 10
+        assert c0.speed == 1.0
+        assert c0.label == Option.Some("Opening shot".clone())
+
+        assert clips[1].0 == "v2"
+        let c1 = clips[1].1.clone()
+        assert c1.id == "edl-003"
+        assert c1.source_id == Option.Some("s-b".clone())
+        assert c1.start.raw == 0
+        assert c1.duration.raw == 25
+        assert c1.source_in.raw == 0
+        assert c1.label == Option.Some("b-roll".clone())
+
+        assert clips[2].0 == "a1"
+        let c2 = clips[2].1.clone()
+        assert c2.id == "edl-002"
+        assert c2.source_id == Option.Some("s-b".clone())
+        assert c2.label == Option.None
+
+        let engine = widevideo.core.Engine.new(project.clone()).value()?
+        let tx = widevideo.core.Transaction.new("import edl".clone(), "test".clone(), imported.operations.clone())
+        let _applied = widevideo.core.Engine.apply(mut engine, tx).value()?
+        let project2 = widevideo.core.Engine.project(engine.clone())
+        assert require_track(project2.sequence.track("v1".clone())).clips.len() == 1
+        assert require_track(project2.sequence.track("v2".clone())).clips.len() == 1
+        assert require_track(project2.sequence.track("a1".clone())).clips.len() == 1
+    }
+}
+
+test "import_edl_creates_sources_for_existing_files_and_refuses_overlaps" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live } {
+        let t = std.test.TempDir.with_prefix("widevideo-edl-files-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let media = std.path.join(dir.clone(), "shot one.mp4".clone())
+        let wrote: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.write(media.clone(), std.bytes.of_str("not really a video".clone()))?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        assert !wrote.is_err()
+        let edl = "TITLE: Files\nFCM: NON-DROP FRAME\n\n001  TAPE1 V C 00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00\n* FROM CLIP NAME: Shot One\n* SOURCE FILE: shot one.mp4\n"
+        let project = empty_project()
+        let imported = unwrap_import(import_edl(project.clone(), edl.clone(), Option.Some(dir.clone())))
+        assert imported.events == 1
+        assert imported.skipped == 0
+        assert imported.sources_created == 1
+        assert imported.tracks_created == 0
+        assert imported.warnings.len() == 0
+        let source = require_source(match imported.operations[0].clone() {
+            widevideo.core.Operation.AddSource(source) => Option.Some(source.clone()),
+            _ => Option.None,
+        })
+        assert source.id == "edl-src-1"
+        assert source.service == "avformat-novalidate"
+        assert source.resource == media
+        assert source.length == Option.Some(widevideo.core.Frame.new(25))
+        assert source.caption == Option.Some("Shot One".clone())
+        let clips = clip_ops(imported.clone())
+        assert clips.len() == 1
+        assert clips[0].id == "edl-001"
+        assert clips[0].source_id == Option.Some("edl-src-1".clone())
+        assert clips[0].label == Option.Some("Shot One".clone())
+
+        let engine = widevideo.core.Engine.new(project.clone()).value()?
+        let tx = widevideo.core.Transaction.new("import edl".clone(), "test".clone(), imported.operations.clone())
+        let _applied = widevideo.core.Engine.apply(mut engine, tx).value()?
+        let project_after = widevideo.core.Engine.project(engine.clone())
+        let later = "FCM: NON-DROP FRAME\n\n001  TAPE1 V C 00:00:00:00 00:00:01:00 00:00:02:00 00:00:03:00\n* SOURCE FILE: shot one.mp4\n"
+        let second = unwrap_import(import_edl(project_after.clone(), later.clone(), Option.Some(dir.clone())))
+        assert second.sources_created == 0
+        assert second.events == 1
+        let clips2 = clip_ops(second.clone())
+        assert clips2[0].source_id == Option.Some("edl-src-1".clone())
+        assert clips2[0].start.raw == 50
+        let overlap = err_import(import_edl(project_after.clone(), edl.clone(), Option.Some(dir.clone())))
+        assert std.text.contains(overlap.clone(), "overlaps existing clip 'edl-001'".clone())
+
+        let missing = "FCM: NON-DROP FRAME\n\n001  TAPE2 V C 00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00\n* SOURCE FILE: missing.mp4\n"
+        let missing_err = err_import(import_edl(empty_project(), missing.clone(), Option.Some(dir.clone())))
+        assert std.text.contains(missing_err.clone(), "no importable events".clone())
+        assert std.text.contains(missing_err.clone(), "was not found".clone())
+        assert std.text.contains(missing_err.clone(), "no bin source matches reel 'TAPE2'".clone())
+
+        let clash = "FCM: NON-DROP FRAME\n\n001  A001_C00 V C 00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00\n002  A001_C00 V C 00:00:00:00 00:00:01:00 00:00:00:10 00:00:01:10\n"
+        let clash_err = err_import(import_edl(empty_project(), clash.clone(), Option.None))
+        assert std.text.contains(clash_err.clone(), "EDL event 2".clone()) && std.text.contains(clash_err.clone(), "overlaps event 1".clone())
+
+        let busy = test_project()
+        busy.sequence.transitions = Vec.new()
+        let busy_err = err_import(import_edl(busy.clone(), edl_ok_line(), Option.None))
+        assert std.text.contains(busy_err.clone(), "overlaps existing clip 'v-clip'".clone())
+
+        let empty_err = err_import(import_edl(empty_project(), "TITLE: Empty\nFCM: NON-DROP FRAME\n".clone(), Option.None))
+        assert std.text.contains(empty_err.clone(), "EDL contains no events".clone())
+    }
+}
+
+fn edl_ok_line() -> str {
+    "FCM: NON-DROP FRAME\n\n001  A001_C00 V C 00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00\n".clone()
+}
+
+test "edl_export_import_round_trip_maps_tracks_and_skips_generators" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let source_project = test_project()
+        let exported = unwrap_export(export_edl(source_project.clone(), Option.None))
+        assert exported.events == 4
+        let target = empty_project()
+        let imported = unwrap_import(import_edl(target.clone(), exported.edl.clone(), Option.None))
+        assert imported.title == Option.Some("EDL Test: Cut & Colour".clone())
+        assert imported.fps == 25
+        assert imported.events == 3
+        assert imported.skipped == 1
+        assert imported.sources_created == 0
+        assert imported.tracks_created == 0
+        assert warnings_contain(imported.warnings.clone(), "reel AX".clone())
+        assert warnings_contain(imported.warnings.clone(), "using the record duration".clone())
+
+        let engine = widevideo.core.Engine.new(target.clone()).value()?
+        let tx = widevideo.core.Transaction.new("import edl".clone(), "test".clone(), imported.operations.clone())
+        let _applied = widevideo.core.Engine.apply(mut engine, tx).value()?
+        let project = widevideo.core.Engine.project(engine.clone())
+        let v1 = require_track(project.sequence.track("v1".clone()))
+        assert v1.clips.len() == 2
+        let c0 = v1.clips[0].clone()
+        assert c0.id == "edl-001"
+        assert c0.source_id == Option.Some("s-a".clone())
+        assert c0.start.raw == 0
+        assert c0.duration.raw == 75
+        assert c0.source_in.raw == 0
+        assert c0.label == Option.Some("Opening shot".clone())
+        let c1 = v1.clips[1].clone()
+        assert c1.id == "edl-004"
+        assert c1.source_id == Option.Some("s-b".clone())
+        assert c1.start.raw == 125
+        assert c1.duration.raw == 25
+        assert c1.source_in.raw == 10
+        assert c1.speed == 1.0
+        let a1 = require_track(project.sequence.track("a1".clone()))
+        assert a1.clips.len() == 1
+        let ac0 = a1.clips[0].clone()
+        assert ac0.id == "edl-002"
+        assert ac0.source_id == Option.Some("s-a".clone())
+        assert ac0.start.raw == 0
+        assert ac0.duration.raw == 50
+        assert ac0.source_in.raw == 25
+    }
+}
