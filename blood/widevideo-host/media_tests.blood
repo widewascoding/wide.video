@@ -1,0 +1,489 @@
+namespace widevideo.host.media
+
+// Ports of the media.rs unit tests (1:1).
+
+fn melt_available() -> bool needs { std.sys.Fs, std.sys.Env } {
+    if is_file("C:/Program Files/Kdenlive/bin/melt.exe".clone()) {
+        return true
+    }
+    match std.sys.Env.var("WIDEVIDEO_MELT".clone()) {
+        .Some(value) => is_file(value.clone()),
+        .None => false,
+    }
+}
+
+fn expect_progress(line: str) -> (i64, u32) {
+    match parse_melt_progress(line.clone()) {
+        .Some(pair) => pair,
+        .None => {
+            assert false
+            (0, 0)
+        },
+    }
+}
+
+test "progress_parser_reads_melt_lines" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let a = expect_progress("Current Frame:          2, percentage:         20".clone())
+        assert a.0 == 2
+        assert a.1 == 20
+        let b = expect_progress("Current Frame: 10, percentage: 100.0".clone())
+        assert b.0 == 10
+        assert b.1 == 100
+        assert parse_melt_progress("mlt_repository_init: failed to dlopen".clone()).is_none()
+        assert parse_melt_progress("Current Frame: x, percentage: 1".clone()).is_none()
+    }
+}
+
+test "bundled_tool_candidates_prefer_media_bin" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let exe_dir = "C:/apps/widevideo".clone()
+        let candidates = bundled_tool_candidates(exe_dir.clone(), "melt.exe".clone())
+        assert candidates.len() == 3
+        assert candidates[0] == "C:/apps/widevideo\\media\\bin\\melt.exe"
+        assert candidates[1] == "C:/apps/widevideo\\melt.exe"
+        assert candidates[2] == "C:/apps\\media\\bin\\melt.exe"
+    }
+}
+
+test "melt_runtime_uses_melt_directory_and_absolutizes_child_paths" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let melt = "C:/Program Files/Kdenlive/bin/melt.exe".clone()
+        let runtime = melt_runtime_for_melt(melt.clone())
+        assert runtime.program == melt
+        if is_dir("C:/Program Files/Kdenlive/bin".clone()) {
+            match runtime.working_dir {
+                .Some(dir) => assert dir == "C:/Program Files/Kdenlive/bin",
+                .None => assert false,
+            }
+        }
+        let absolute = absolute_for_child("clips/out.mp4".clone())
+        assert is_absolute_path(absolute.clone())
+        let ends_ok = std.text.ends_with(absolute.clone(), "clips/out.mp4".clone()) || std.text.ends_with(absolute.clone(), "clips\\out.mp4".clone())
+        assert ends_ok
+        assert absolute_for_child(absolute.clone()) == absolute
+    }
+}
+
+test "cancellable_render_reports_progress_and_cleans_up_partial_output" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        widevideo.host.mlt_native.Kernel32,
+        widevideo.host.mlt_native.Mlt,
+        std.Unsafe,
+    } {
+        if !melt_available() {
+            return
+        }
+        let dir = std.test.TempDir.with_prefix("widevideo-media-cancel-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let out = join_path(dir.path().clone(), "cancelled.mp4".clone())
+        let options = RenderOptions.new(out.clone())
+        options.frames = 25
+        options.start = 0
+        options.preset = "ultrafast".clone()
+        options.crf = 30
+        let seen: Vec<RenderProgress> = Vec.new()
+        let cancel_flag = std.cell.Cell.new(false)
+        let result = render_project_with_control(
+            "tests/corpus/kdenlive-dataset/av.kdenlive".clone(),
+            options.clone(),
+            { p => {
+                seen.push(p.clone())
+                std.cell.Cell.set(cancel_flag, true)
+            } },
+            { => std.cell.Cell.get(cancel_flag) },
+        )
+        match result {
+            .Err(err) => {
+                match err.clone() {
+                    .RenderCancelled(_) => (),
+                    _ => assert false,
+                }
+            },
+            .Ok(_) => assert false,
+        }
+        assert !file_exists(out.clone())
+        assert seen.len() >= 1
+        let first = seen[0].clone()
+        assert first.frames_total == 25
+        assert first.frames_done >= 1 && first.frames_done <= 25
+        assert first.percent < 100
+    }
+}
+
+test "native_still_render_matches_melt_draft_output" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        widevideo.host.mlt_native.Kernel32,
+        widevideo.host.mlt_native.Mlt,
+        std.Unsafe,
+    } {
+        if !melt_available() {
+            return
+        }
+        let project = "tests/corpus/kdenlive-dataset/av.kdenlive".clone()
+        if !is_file(project.clone()) {
+            return
+        }
+        let melt = resolve_tool(Option.None, "WIDEVIDEO_MELT", "melt.exe", "melt.exe")
+        let ffmpeg = resolve_sibling_tool(Option.None, "WIDEVIDEO_FFMPEG", "ffmpeg.exe", melt.clone())
+        if !is_file(ffmpeg.clone()) {
+            return
+        }
+        let dir = std.test.TempDir.with_prefix("widevideo-media-parity-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let native_out = join_path(dir.path().clone(), "native.png".clone())
+        let draft_w: u32 = 160
+        let draft_h: u32 = 90
+        let native = widevideo.host.mlt_native.render_frame_png(
+            melt.clone(),
+            project.clone(),
+            25,
+            native_out.clone(),
+            Option.Some((draft_w, draft_h)),
+        )
+        if native.is_none() {
+            return
+        }
+        let source = widevideo.core.Profile.hd_1080p25()
+        let profile_file = match write_draft_profile(source.clone(), draft_w, draft_h) {
+            .Ok(p) => p,
+            .Err(_) => {
+                assert false
+                "".clone()
+            },
+        }
+        let melt_out = join_path(dir.path().clone(), "melt.png".clone())
+        let runtime = melt_runtime_for_melt(melt.clone())
+        let cmd = std.sys.command(runtime.program.clone())
+        configure_runtime(mut cmd, runtime.clone())
+        std.sys.arg(mut cmd, "-profile".clone())
+        std.sys.arg(mut cmd, profile_file.clone())
+        std.sys.arg(mut cmd, absolute_for_child(project.clone()))
+        std.sys.arg(mut cmd, "in=25".clone())
+        std.sys.arg(mut cmd, "out=25".clone())
+        std.sys.arg(mut cmd, "-consumer".clone())
+        std.sys.arg(mut cmd, "avformat:${melt_out}".clone())
+        std.sys.arg(mut cmd, "vcodec=png".clone())
+        std.sys.arg(mut cmd, "real_time=-1".clone())
+        std.sys.arg(mut cmd, "an=1".clone())
+        let output = match run_capture(cmd) {
+            .Ok(o) => o,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        remove_quiet(profile_file.clone())
+        assert exit_success(output.status.clone())
+        let psnr: f64 = match compute_psnr(ffmpeg.clone(), melt_out.clone(), native_out.clone()) {
+            .Ok(opt) => match opt {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    0.0
+                },
+            },
+            .Err(_) => {
+                assert false
+                0.0
+            },
+        }
+        assert psnr >= 35.0
+    }
+}
+
+fn analysis_tool(env_key: str, file_name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let path = resolve_tool(Option.None, env_key.clone(), file_name.clone(), file_name.clone())
+    if file_exists(path.clone()) {
+        Option.Some(path.clone())
+    } else {
+        Option.None
+    }
+}
+
+fn arg_list(move cmd: std.sys.Command, args: Vec<str>) -> std.sys.Command {
+    let out = cmd
+    let i: u64 = 0
+    while i < args.len() {
+        std.sys.arg(mut out, args[i].clone())
+        i += 1
+    }
+    out
+}
+
+test "peaks_silence_scenes_and_thumbnail" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        widevideo.host.mlt_native.Kernel32,
+        widevideo.host.mlt_native.Mlt,
+        std.Unsafe,
+    } {
+        let ffmpeg_opt = analysis_tool("WIDEVIDEO_FFMPEG", "ffmpeg.exe")
+        let ffprobe_opt = analysis_tool("WIDEVIDEO_FFPROBE", "ffprobe.exe")
+        if ffmpeg_opt.is_none() || ffprobe_opt.is_none() {
+            return
+        }
+        let ffmpeg = match ffmpeg_opt {
+            .Some(p) => p.clone(),
+            .None => "".clone(),
+        }
+        let ffprobe = match ffprobe_opt {
+            .Some(p) => p.clone(),
+            .None => "".clone(),
+        }
+        let dir = std.test.TempDir.with_prefix("widevideo-media-av-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let clip = join_path(dir.path().clone(), "synth.mp4".clone())
+        let synth_cmd = std.sys.command(ffmpeg.clone())
+        let synth_args: Vec<str> = Vec.new()
+        synth_args.push("-y".clone())
+        synth_args.push("-v".clone())
+        synth_args.push("error".clone())
+        synth_args.push("-f".clone())
+        synth_args.push("lavfi".clone())
+        synth_args.push("-i".clone())
+        synth_args.push("color=red:s=160x120:d=1".clone())
+        synth_args.push("-f".clone())
+        synth_args.push("lavfi".clone())
+        synth_args.push("-i".clone())
+        synth_args.push("color=blue:s=160x120:d=1".clone())
+        synth_args.push("-f".clone())
+        synth_args.push("lavfi".clone())
+        synth_args.push("-i".clone())
+        synth_args.push("color=green:s=160x120:d=1".clone())
+        synth_args.push("-filter_complex".clone())
+        synth_args.push("[0:v][1:v][2:v]concat=n=3:v=1:a=0,format=yuv420p[v];sine=f=440:d=3,volume=enable='between(t,1,2)':volume=0[a]".clone())
+        synth_args.push("-map".clone())
+        synth_args.push("[v]".clone())
+        synth_args.push("-map".clone())
+        synth_args.push("[a]".clone())
+        synth_args.push("-r".clone())
+        synth_args.push("25".clone())
+        synth_args.push("-c:v".clone())
+        synth_args.push("libx264".clone())
+        synth_args.push("-preset".clone())
+        synth_args.push("ultrafast".clone())
+        synth_args.push(clip.clone())
+        let synth = arg_list(move synth_cmd, synth_args)
+        let synth_out = match run_capture(synth) {
+            .Ok(o) => o,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        if !exit_success(synth_out.status.clone()) {
+            let msg = std.text.from_utf8_lossy(synth_out.stderr.view_of())
+            std.sys.Stdio.eprintln(msg.clone())
+        }
+        assert exit_success(synth_out.status.clone())
+
+        let peaks = match extract_audio_peaks(ffmpeg.clone(), clip.clone(), 12) {
+            .Ok(p) => p,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert peaks.peaks.len() == 12
+        assert peaks.duration_s > 2.9 && peaks.duration_s < 3.2
+        assert peaks.peak > 0.05
+        assert peaks.peaks[5] < 0.001
+        assert peaks.peaks[1] > 0.05
+        let pi: u64 = 0
+        while pi < peaks.peaks.len() {
+            assert peaks.peaks[pi] >= 0.0 && peaks.peaks[pi] <= 1.0
+            pi += 1
+        }
+        assert extract_audio_peaks(ffmpeg.clone(), clip.clone(), 0).is_err()
+
+        let levels = match extract_audio_levels(ffmpeg.clone(), clip.clone(), 12) {
+            .Ok(l) => l,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert levels.peak.len() == 12
+        assert levels.rms.len() == 12
+        assert levels.peak[1][0] > 0.05 && levels.peak[1][1] > 0.05
+        assert levels.peak[5][0] < 0.001 && levels.peak[5][1] < 0.001
+        assert levels.rms[1][0] > 0.01 && levels.rms[1][0] <= levels.peak[1][0]
+        let li: u64 = 0
+        while li < levels.peak.len() {
+            assert levels.peak[li][0] >= 0.0 && levels.peak[li][0] <= 1.0
+            assert levels.peak[li][1] >= 0.0 && levels.peak[li][1] <= 1.0
+            assert levels.rms[li][0] >= 0.0 && levels.rms[li][0] <= 1.0
+            assert levels.rms[li][1] >= 0.0 && levels.rms[li][1] <= 1.0
+            li += 1
+        }
+        assert extract_audio_levels(ffmpeg.clone(), clip.clone(), 0).is_err()
+
+        let silence = match detect_silence(ffmpeg.clone(), clip.clone(), -40.0, 0.3) {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert silence.intervals.len() == 1
+        let interval = silence.intervals[0].clone()
+        assert std.f64.abs(interval.start_s - 1.0) < 0.15
+        assert std.f64.abs(interval.end_s - 2.0) < 0.15
+        assert std.f64.abs(silence.total_silence_s - interval.duration_s) < 0.002
+        match detect_silence(ffmpeg.clone(), clip.clone(), -40.0, 2.0) {
+            .Ok(s) => assert s.intervals.len() == 0,
+            .Err(_) => assert false,
+        }
+
+        let scenes = match detect_scenes(ffmpeg.clone(), clip.clone(), 0.3) {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert scenes.cuts.len() == 2
+        assert std.f64.abs(scenes.cuts[0].time_s - 1.0) < 0.05
+        assert std.f64.abs(scenes.cuts[1].time_s - 2.0) < 0.05
+        let ci: u64 = 0
+        while ci < scenes.cuts.len() {
+            assert scenes.cuts[ci].score >= 0.3
+            ci += 1
+        }
+        match detect_scenes(ffmpeg.clone(), clip.clone(), 0.99) {
+            .Ok(s) => assert s.cuts.len() == 0,
+            .Err(_) => assert false,
+        }
+        assert detect_scenes(ffmpeg.clone(), clip.clone(), 2.0).is_err()
+
+        let analysis = match analyze_media(ffmpeg.clone(), ffprobe.clone(), clip.clone(), AnalyzeOptions.default()) {
+            .Ok(a) => a,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert analysis.summary.video.is_some()
+        assert analysis.summary.audio.is_some()
+        match analysis.silence {
+            .Some(s) => assert s.intervals.len() == 1,
+            .None => assert false,
+        }
+        match analysis.scenes {
+            .Some(s) => assert s.cuts.len() == 2,
+            .None => assert false,
+        }
+        assert std.text.find_sub_in(analysis.summary_line.clone(), 0, analysis.summary_line.len(), "h264".clone()).is_some()
+
+        // Audio-only: silence runs, scenes are absent.
+        let audio = join_path(dir.path().clone(), "tone.wav".clone())
+        let tone_cmd = std.sys.command(ffmpeg.clone())
+        let tone_args: Vec<str> = Vec.new()
+        tone_args.push("-y".clone())
+        tone_args.push("-v".clone())
+        tone_args.push("error".clone())
+        tone_args.push("-f".clone())
+        tone_args.push("lavfi".clone())
+        tone_args.push("-i".clone())
+        tone_args.push("sine=f=440:d=2".clone())
+        tone_args.push("-af".clone())
+        tone_args.push("volume=0:enable='between(t,0.5,1.5)'".clone())
+        tone_args.push(audio.clone())
+        let tone = arg_list(move tone_cmd, tone_args)
+        match run_capture(tone) {
+            .Ok(o) => assert exit_success(o.status.clone()),
+            .Err(_) => assert false,
+        }
+        let tone_analysis = match analyze_media(ffmpeg.clone(), ffprobe.clone(), audio.clone(), AnalyzeOptions.default()) {
+            .Ok(a) => a,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert tone_analysis.summary.audio.is_some()
+        assert tone_analysis.scenes.is_none()
+        match tone_analysis.silence {
+            .Some(s) => {
+                assert s.intervals.len() == 1
+                let iv = s.intervals[0].clone()
+                assert std.f64.abs(iv.start_s - 0.5) < 0.2
+                assert std.f64.abs(iv.end_s - 1.5) < 0.2
+            },
+            .None => assert false,
+        }
+
+        // Video-only: scenes run, silence is absent.
+        let video = join_path(dir.path().clone(), "mute.mp4".clone())
+        let mute_cmd = std.sys.command(ffmpeg.clone())
+        let mute_args: Vec<str> = Vec.new()
+        mute_args.push("-y".clone())
+        mute_args.push("-v".clone())
+        mute_args.push("error".clone())
+        mute_args.push("-f".clone())
+        mute_args.push("lavfi".clone())
+        mute_args.push("-i".clone())
+        mute_args.push("color=red:s=80x60:d=1".clone())
+        mute_args.push("-f".clone())
+        mute_args.push("lavfi".clone())
+        mute_args.push("-i".clone())
+        mute_args.push("color=blue:s=80x60:d=1".clone())
+        mute_args.push("-filter_complex".clone())
+        mute_args.push("[0:v][1:v]concat=n=2:v=1:a=0,format=yuv420p[v]".clone())
+        mute_args.push("-map".clone())
+        mute_args.push("[v]".clone())
+        mute_args.push("-r".clone())
+        mute_args.push("25".clone())
+        mute_args.push("-c:v".clone())
+        mute_args.push("libx264".clone())
+        mute_args.push("-preset".clone())
+        mute_args.push("ultrafast".clone())
+        mute_args.push(video.clone())
+        let mute = arg_list(move mute_cmd, mute_args)
+        match run_capture(mute) {
+            .Ok(o) => assert exit_success(o.status.clone()),
+            .Err(_) => assert false,
+        }
+        let mute_analysis = match analyze_media(ffmpeg.clone(), ffprobe.clone(), video.clone(), AnalyzeOptions.default()) {
+            .Ok(a) => a,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert mute_analysis.silence.is_none()
+        match mute_analysis.scenes {
+            .Some(s) => assert s.cuts.len() == 1,
+            .None => assert false,
+        }
+
+        let thumbs_dir = join_path(dir.path().clone(), "thumbs".clone())
+        let thumb = join_path(thumbs_dir.clone(), "t.png".clone())
+        let thumb_result = match extract_thumbnail(ffmpeg.clone(), clip.clone(), thumb.clone(), 0.5, 80) {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert thumb_result.bytes > 0
+        assert file_exists(thumb.clone())
+        assert thumb_result.max_width == 80
+        assert extract_thumbnail(ffmpeg.clone(), clip.clone(), thumb.clone(), 0.5, 4).is_err()
+    }
+}

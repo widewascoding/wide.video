@@ -1,0 +1,742 @@
+namespace widevideo.host.mlt_native
+
+// Ports of crates/widevideo-host/src/mlt_native.rs: in-process MLT frame
+// rendering through the portable runtime that sits beside melt.
+//
+// Rust caches the initialized engine in a process-global OnceLock. Blood has
+// no mutable globals, so each render initializes the factory for the runtime
+// layout; MLT's factory accepts repeated initialization calls and the frames
+// match the persistent-engine path.
+
+shareable extern service Kernel32 {
+    fn SetDllDirectoryW(@ptr path: [u16]) -> i32 = "SetDllDirectoryW"
+    fn LoadLibraryExW(@ptr name: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    fn GetProcAddress(module: u64, @ptr name: [u8]) -> u64 = "GetProcAddress"
+    fn GetEnvironmentVariableW(@ptr name: [u16], @ptr buffer: Option<[u16]>, size: u32) -> u32 = "GetEnvironmentVariableW"
+    fn SetEnvironmentVariableW(@ptr name: [u16], @ptr value: Option<[u16]>) -> i32 = "SetEnvironmentVariableW"
+}
+
+shareable extern service Mlt {
+    @indirect fn factory_init(fp: u64, @ptr repo: [u8]) -> u64
+    @indirect fn factory_producer(fp: u64, profile: u64, @ptr service: [u8], @ptr arg: [u8]) -> u64
+    @indirect fn profile_init(fp: u64, @ptr profile: Option<[u8]>) -> u64
+    @indirect fn profile_close(fp: u64, profile: u64)
+    @indirect fn producer_service(fp: u64, producer: u64) -> u64
+    @indirect fn producer_seek(fp: u64, producer: u64, frame: i32) -> i32
+    @indirect fn producer_close(fp: u64, producer: u64)
+    @indirect fn service_get_frame(fp: u64, service: u64, mut frame: u64, index: i32) -> i32
+    @indirect fn frame_get_image(fp: u64, frame: u64, mut image: u64, mut format: i32, mut width: i32, mut height: i32, writable: i32) -> i32
+    @indirect fn frame_close(fp: u64, frame: u64)
+    @indirect fn log_set_level(fp: u64, level: i32)
+}
+
+/// Matches struct mlt_profile_s from MLT's mlt_profile.h.
+@repr(C) @derive(Copy)
+struct MltProfile {
+    description: u64
+    frame_rate_num: i32
+    frame_rate_den: i32
+    width: i32
+    height: i32
+    progressive: i32
+    sample_aspect_num: i32
+    sample_aspect_den: i32
+    display_aspect_num: i32
+    display_aspect_den: i32
+    colorspace: i32
+    is_explicit: i32
+}
+
+/// MLT services from the bundled Qt 6 module. Projects containing any of
+/// them stay on the melt subprocess path.
+const QT_GUI_SERVICES: [str; 15] = [
+    "qimage",
+    "qtext",
+    "kdenlivetitle",
+    "qtblend",
+    "qtblend_mode",
+    "qtcrop",
+    "audiowaveform",
+    "audiolevelgraph",
+    "dropshadow",
+    "gpsgraphic",
+    "gpstext",
+    "lightshow",
+    "audiospectrum",
+    "typewriter",
+    "vqm",
+]
+
+/// Size of a frame written by the in-process renderer.
+@derive(Copy, Eq)
+pub struct NativeImage {
+    pub width: u32
+    pub height: u32
+}
+
+struct RuntimePaths {
+    bin_dir: str
+    repo_dir: str
+    share_dir: str
+    dll: str
+}
+
+@derive(Copy)
+struct Api {
+    factory_init: u64
+    factory_producer: u64
+    profile_init: u64
+    profile_close: u64
+    producer_service: u64
+    producer_seek: u64
+    producer_close: u64
+    service_get_frame: u64
+    frame_get_image: u64
+    frame_close: u64
+    log_set_level: u64
+}
+
+fn find_sub_from(hay: str, from: u64, needle: str) -> Option<u64> {
+    if from > hay.len() {
+        return Option.None
+    }
+    std.text.find_sub_in(hay.clone(), from, hay.len(), needle)
+}
+
+fn is_qt_gui_service(value: str) -> bool {
+    let i: u64 = 0
+    while i < QT_GUI_SERVICES.len() {
+        if std.text.eq_ignore_ascii_case(value.clone(), QT_GUI_SERVICES[i].clone()) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// True when the project XML declares any `mlt_service` from the Qt module.
+pub fn xml_uses_qt_gui_services(xml: str) -> bool {
+    let pos: u64 = 0
+    let running = true
+    while running {
+        let start_opt = find_sub_from(xml.clone(), pos, "<property".clone())
+        match start_opt {
+            .None => running = false,
+            .Some(start) => {
+                let after = start + 9
+                let gt_opt = find_sub_from(xml.clone(), after, ">".clone())
+                match gt_opt {
+                    .None => running = false,
+                    .Some(gt) => {
+                        let attrs = xml[after..gt].clone()
+                        let body_start = gt + 1
+                        let matched = false
+                        if std.text.contains(attrs.clone(), "name=\"mlt_service\"".clone())
+                            || std.text.contains(attrs, "name='mlt_service'".clone())
+                        {
+                            match find_sub_from(xml.clone(), body_start, "<".clone()) {
+                                .Some(lt) => {
+                                    let value = xml[body_start..lt].trim()
+                                    matched = is_qt_gui_service(value)
+                                },
+                                .None => {}
+                            }
+                        }
+                        if matched {
+                            return true
+                        }
+                        pos = body_start
+                    },
+                }
+            },
+        }
+    }
+    false
+}
+
+fn project_uses_qt_gui_services(project: str) -> bool needs { std.sys.Fs } {
+    let bytes: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(project.clone())?)
+    } catch {
+        _ => .None,
+    }
+    match bytes {
+        .None => false,
+        .Some(data) => {
+            let text = std.text.from_utf8_lossy(data.view_of())
+            xml_uses_qt_gui_services(text)
+        },
+    }
+}
+
+/// Set WIDEVIDEO_NATIVE_MLT=0 to force the melt subprocess path.
+fn native_disabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("WIDEVIDEO_NATIVE_MLT".clone()) {
+        .None => false,
+        .Some(value) => {
+            let trimmed = value.trim()
+            std.text.eq_ignore_ascii_case(trimmed.clone(), "0".clone())
+                || std.text.eq_ignore_ascii_case(trimmed.clone(), "false".clone())
+                || std.text.eq_ignore_ascii_case(trimmed.clone(), "off".clone())
+                || std.text.eq_ignore_ascii_case(trimmed, "no".clone())
+        },
+    }
+}
+
+/// Try to render one project frame to a PNG with the MLT runtime that sits
+/// beside melt. Returns None when no compatible runtime is available or the
+/// frame could not be produced.
+pub fn render_frame_png(
+    melt: str,
+    project: str,
+    frame: i64,
+    out: str,
+    size: Option<(u32, u32)>,
+) -> Option<NativeImage> needs { Kernel32, Mlt, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    if native_disabled() || frame < 0 || frame > 2147483647 {
+        return Option.None
+    }
+    if project_uses_qt_gui_services(project.clone()) {
+        return Option.None
+    }
+    render_windows(melt, project, frame, out, size)
+}
+
+fn render_windows(
+    melt: str,
+    project: str,
+    frame: i64,
+    out: str,
+    size: Option<(u32, u32)>,
+) -> Option<NativeImage> needs { Kernel32, Mlt, std.Unsafe, std.sys.Fs } {
+    let paths = match runtime_layout(melt.clone()) {
+        .Some(p) => p,
+        .None => return Option.None,
+    }
+    let api = match load_api(paths) {
+        .Some(a) => a,
+        .None => return Option.None,
+    }
+    render_with_api(api, project, frame, out, size)
+}
+
+fn is_absolute_path(path: str) -> bool {
+    if path.len() == 0 {
+        return false
+    }
+    let first = path.byte(0)
+    if first == 47 || first == 92 {
+        return true
+    }
+    if path.len() >= 3 && path.byte(1) == 58 && (path.byte(2) == 92 || path.byte(2) == 47) {
+        return true
+    }
+    false
+}
+
+fn parent_path(path: str) -> Option<str> {
+    if path.len() == 0 {
+        return Option.None
+    }
+    let cut: i64 = -1
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            cut = i.to_i64()
+        }
+        i += 1
+    }
+    if cut < 0 {
+        return Option.Some("".clone())
+    }
+    let end = cut.to_u64()
+    if end == 0 {
+        return Option.Some(path[0..1].clone())
+    }
+    if end == 2 && path.len() >= 2 && path.byte(1) == 58 {
+        return Option.Some(path[0..3].clone())
+    }
+    Option.Some(path[0..end].clone())
+}
+
+fn join_path(base: str, child: str) -> str {
+    if is_absolute_path(child.clone()) {
+        return child.clone()
+    }
+    if base.len() == 0 {
+        return child.clone()
+    }
+    let last = base.byte(base.len() - 1)
+    if last == 47 || last == 92 {
+        "${base}${child}"
+    } else {
+        "${base}\\${child}"
+    }
+}
+
+fn stat_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path.clone())?)
+    } catch {
+        _ => .None,
+    }
+    match st {
+        .Some(s) => .Some(s.kind),
+        .None => .None,
+    }
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match stat_kind(path.clone()) {
+        .Some(k) => match k {
+            .File => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match stat_kind(path.clone()) {
+        .Some(k) => match k {
+            .Dir => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+fn runtime_layout(melt: str) -> Option<RuntimePaths> needs { std.sys.Fs } {
+    let bin_dir = match parent_path(melt.clone()) {
+        .Some(p) => p,
+        .None => return Option.None,
+    }
+    if bin_dir.len() == 0 {
+        return Option.None
+    }
+    let parent = match parent_path(bin_dir.clone()) {
+        .Some(p) => p,
+        .None => return Option.None,
+    }
+    let dll = join_path(bin_dir.clone(), "libmlt-7.dll".clone())
+    let repo_dir = join_path(join_path(parent.clone(), "lib".clone()), "mlt".clone())
+    let share_dir = join_path(join_path(parent, "share".clone()), "mlt".clone())
+    if is_file(dll.clone()) && is_dir(repo_dir.clone()) && is_dir(share_dir.clone()) {
+        Option.Some(RuntimePaths {
+            bin_dir: bin_dir,
+            repo_dir: repo_dir,
+            share_dir: share_dir,
+            dll: dll,
+        })
+    } else {
+        Option.None
+    }
+}
+
+fn wide(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new()
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if cp > 65535 {
+            let v = cp - 65536
+            let high = 55296 + (v >> 10)
+            let low = 56320 + (v & 1023)
+            out.push(high.to_u16())
+            out.push(low.to_u16())
+        } else {
+            out.push(cp.to_u16())
+        }
+    }
+    out.push(0)
+    out
+}
+
+fn cstr(s: str) -> Vec<u8> {
+    let out = std.bytes.of_str(s.clone())
+    out.push(0)
+    out
+}
+
+fn get_env_wide(name: Vec<u16>) -> Option<Vec<u16>> needs { Kernel32 } {
+    let need = Kernel32.GetEnvironmentVariableW(name.clone(), Option.None, 0)
+    if need == 0 {
+        return Option.None
+    }
+    let buf: Vec<u16> = Vec.new()
+    let i: u32 = 0
+    while i < need {
+        buf.push(0)
+        i += 1
+    }
+    let got = Kernel32.GetEnvironmentVariableW(name, Option.Some(buf.clone()), need)
+    if got == 0 {
+        Option.None
+    } else {
+        Option.Some(buf)
+    }
+}
+
+fn load_api(paths: RuntimePaths) -> Option<Api> needs { Kernel32, Mlt, std.Unsafe } {
+    let module = Kernel32.LoadLibraryExW(wide(paths.dll.clone()), 0, 8)
+    if module == 0 {
+        return Option.None
+    }
+    if Kernel32.SetDllDirectoryW(wide(paths.bin_dir.clone())) == 0 {
+        return Option.None
+    }
+    let factory_init = Kernel32.GetProcAddress(module, cstr("mlt_factory_init".clone()))
+    let factory_producer = Kernel32.GetProcAddress(module, cstr("mlt_factory_producer".clone()))
+    let profile_init = Kernel32.GetProcAddress(module, cstr("mlt_profile_init".clone()))
+    let profile_close = Kernel32.GetProcAddress(module, cstr("mlt_profile_close".clone()))
+    let producer_service = Kernel32.GetProcAddress(module, cstr("mlt_producer_service".clone()))
+    let producer_seek = Kernel32.GetProcAddress(module, cstr("mlt_producer_seek".clone()))
+    let producer_close = Kernel32.GetProcAddress(module, cstr("mlt_producer_close".clone()))
+    let service_get_frame = Kernel32.GetProcAddress(module, cstr("mlt_service_get_frame".clone()))
+    let frame_get_image = Kernel32.GetProcAddress(module, cstr("mlt_frame_get_image".clone()))
+    let frame_close = Kernel32.GetProcAddress(module, cstr("mlt_frame_close".clone()))
+    let log_set_level = Kernel32.GetProcAddress(module, cstr("mlt_log_set_level".clone()))
+    if factory_init == 0
+        || factory_producer == 0
+        || profile_init == 0
+        || profile_close == 0
+        || producer_service == 0
+        || producer_seek == 0
+        || producer_close == 0
+        || service_get_frame == 0
+        || frame_get_image == 0
+        || frame_close == 0
+        || log_set_level == 0
+    {
+        return Option.None
+    }
+    Mlt.log_set_level(log_set_level, 2)
+
+    // mlt_factory_init reads MLT_DATA once to locate presets and lumas.
+    // Point it at the bundled data dir for initialization, then restore the
+    // process environment so child processes are unaffected.
+    let env_name = wide("MLT_DATA".clone())
+    let previous = get_env_wide(env_name.clone())
+    let _ = Kernel32.SetEnvironmentVariableW(env_name.clone(), Option.Some(wide(paths.share_dir.clone())))
+    let repository = Mlt.factory_init(factory_init, cstr(paths.repo_dir.clone()))
+    match previous {
+        .Some(buf) => {
+            let _ = Kernel32.SetEnvironmentVariableW(env_name, Option.Some(buf))
+        },
+        .None => {
+            let _ = Kernel32.SetEnvironmentVariableW(env_name, Option.None)
+        },
+    }
+    if repository == 0 {
+        return Option.None
+    }
+    Option.Some(Api {
+        factory_init: factory_init,
+        factory_producer: factory_producer,
+        profile_init: profile_init,
+        profile_close: profile_close,
+        producer_service: producer_service,
+        producer_seek: producer_seek,
+        producer_close: producer_close,
+        service_get_frame: service_get_frame,
+        frame_get_image: frame_get_image,
+        frame_close: frame_close,
+        log_set_level: log_set_level,
+    })
+}
+
+fn cwd_path() -> Option<str> needs { std.sys.Fs } {
+    let r: Option<str> = try {
+        .Some(std.sys.Fs.resolve(".".clone())?)
+    } catch {
+        _ => .None,
+    }
+    r
+}
+
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path.clone())? } catch { _ => () }
+}
+
+fn render_with_api(
+    api: Api,
+    project: str,
+    frame: i64,
+    out: str,
+    size: Option<(u32, u32)>,
+) -> Option<NativeImage> needs { Mlt, std.Unsafe, std.sys.Fs } {
+    if frame < 0 || frame > 2147483647 {
+        return Option.None
+    }
+    let abs_project = if is_absolute_path(project.clone()) {
+        project.clone()
+    } else {
+        match cwd_path() {
+            .Some(cwd) => join_path(cwd, project.clone()),
+            .None => return Option.None,
+        }
+    }
+    let profile = Mlt.profile_init(api.profile_init, Option.None)
+    if profile == 0 {
+        return Option.None
+    }
+    let producer = Mlt.factory_producer(
+        api.factory_producer,
+        profile,
+        cstr("xml".clone()),
+        cstr(abs_project),
+    )
+    if producer == 0 {
+        Mlt.profile_close(api.profile_close, profile)
+        return Option.None
+    }
+    let result = render_producer(api, profile, producer, frame.to_i32(), out, size)
+    Mlt.producer_close(api.producer_close, producer)
+    Mlt.profile_close(api.profile_close, profile)
+    result
+}
+
+fn render_producer(
+    api: Api,
+    profile: u64,
+    producer: u64,
+    frame: i32,
+    out: str,
+    size: Option<(u32, u32)>,
+) -> Option<NativeImage> needs { Mlt, std.Unsafe, std.sys.Fs } {
+    let prof = std.ffi.MutPtr<MltProfile>.from_raw(profile).read()
+    let profile_width = prof.width
+    let profile_height = prof.height
+    if profile_width <= 0 || profile_height <= 0 {
+        return Option.None
+    }
+    let target_width: u32 = match size {
+        .Some(s) => s.0,
+        .None => profile_width.to_u32(),
+    }
+    let target_height: u32 = match size {
+        .Some(s) => s.1,
+        .None => profile_height.to_u32(),
+    }
+    if target_width == 0
+        || target_height == 0
+        || target_width > 2147483647
+        || target_height > 2147483647
+    {
+        return Option.None
+    }
+    if Mlt.producer_seek(api.producer_seek, producer, frame) != 0 {
+        return Option.None
+    }
+    let service = Mlt.producer_service(api.producer_service, producer)
+    if service == 0 {
+        return Option.None
+    }
+    let mlt_frame: u64 = 0
+    if Mlt.service_get_frame(api.service_get_frame, service, mut mlt_frame, 0) != 0 || mlt_frame == 0 {
+        return Option.None
+    }
+    let rendered = pull_image(api, mlt_frame, target_width, target_height, out)
+    Mlt.frame_close(api.frame_close, mlt_frame)
+    rendered
+}
+
+fn pull_image(
+    api: Api,
+    mlt_frame: u64,
+    target_width: u32,
+    target_height: u32,
+    out: str,
+) -> Option<NativeImage> needs { Mlt, std.Unsafe, std.sys.Fs } {
+    let image: u64 = 0
+    let format: i32 = 1
+    let width: i32 = target_width.to_i32()
+    let height: i32 = target_height.to_i32()
+    let error = Mlt.frame_get_image(
+        api.frame_get_image,
+        mlt_frame,
+        mut image,
+        mut format,
+        mut width,
+        mut height,
+        1,
+    )
+    if error != 0 || image == 0 || format != 1 {
+        return Option.None
+    }
+    if width != target_width.to_i32() || height != target_height.to_i32() {
+        return Option.None
+    }
+    let len = width.to_i64() * height.to_i64() * 3
+    let p = std.ffi.Ptr<u8>.from_raw(image)
+    let rgb: Vec<u8> = Vec.new()
+    let i: i64 = 0
+    while i < len {
+        rgb.push(p.read_at(i.to_u64()))
+        i += 1
+    }
+    if write_png_rgb(out.clone(), width.to_u32(), height.to_u32(), rgb.view_of()) {
+        Option.Some(NativeImage {
+            width: width.to_u32(),
+            height: height.to_u32(),
+        })
+    } else {
+        remove_quiet(out)
+        Option.None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal PNG writer (8-bit RGB, stored deflate blocks)
+
+fn crc32(data: [u8]) -> u32 {
+    let crc: u32 = 4294967295
+    for byte in data {
+        crc = crc ^ byte.to_u32()
+        let bit: i32 = 0
+        while bit < 8 {
+            if (crc & 1) == 1 {
+                crc = (crc >> 1) ^ 3988292384
+            } else {
+                crc = crc >> 1
+            }
+            bit += 1
+        }
+    }
+    crc ^ 4294967295
+}
+
+fn adler32(data: [u8]) -> u32 {
+    let a: u32 = 1
+    let b: u32 = 0
+    for byte in data {
+        a = (a + byte.to_u32()) % 65521
+        b = (b + a) % 65521
+    }
+    (b << 16) | a
+}
+
+fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 24).to_u8())
+    out.push((v >> 16).to_u8())
+    out.push((v >> 8).to_u8())
+    out.push(v.to_u8())
+}
+
+fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push(v.to_u8())
+    out.push((v >> 8).to_u8())
+}
+
+fn png_chunk(mut out: Vec<u8>, kind: [u8], data: [u8]) {
+    let len = data.len().to_u32()
+    push_u32_be(mut out, len)
+    for b in kind {
+        out.push(b)
+    }
+    for b in data {
+        out.push(b)
+    }
+    let crc_in: Vec<u8> = Vec.new()
+    for b in kind {
+        crc_in.push(b)
+    }
+    for b in data {
+        crc_in.push(b)
+    }
+    push_u32_be(mut out, crc32(crc_in.view_of()))
+}
+
+fn write_png_rgb(path: str, width: u32, height: u32, rgb: [u8]) -> bool needs { std.sys.Fs } {
+    let row = width.to_u64() * 3
+    let total = row * height.to_u64()
+    if rgb.len() != total {
+        return false
+    }
+    let raw: Vec<u8> = Vec.new()
+    let y: u64 = 0
+    while y < height.to_u64() {
+        raw.push(0)
+        let x: u64 = 0
+        while x < row {
+            raw.push(rgb[y * row + x])
+            x += 1
+        }
+        y += 1
+    }
+    let idat: Vec<u8> = Vec.new()
+    idat.push(120)
+    idat.push(1)
+    let offset: u64 = 0
+    let running = true
+    while running {
+        let remaining = raw.len() - offset
+        let n = if remaining > 65535 { 65535 } else { remaining }
+        let last = offset + n == raw.len()
+        if last {
+            idat.push(1)
+        } else {
+            idat.push(0)
+        }
+        let n16 = n.to_u16()
+        push_u16_le(mut idat, n16)
+        push_u16_le(mut idat, n16 ^ 65535)
+        let k: u64 = 0
+        while k < n {
+            idat.push(raw[offset + k])
+            k += 1
+        }
+        offset += n
+        if last {
+            running = false
+        }
+    }
+    push_u32_be(mut idat, adler32(raw.view_of()))
+
+    let out: Vec<u8> = Vec.new()
+    out.push(137)
+    out.push(80)
+    out.push(78)
+    out.push(71)
+    out.push(13)
+    out.push(10)
+    out.push(26)
+    out.push(10)
+    let ihdr: Vec<u8> = Vec.new()
+    push_u32_be(mut ihdr, width)
+    push_u32_be(mut ihdr, height)
+    ihdr.push(8)
+    ihdr.push(2)
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(0)
+    let k_ihdr: Vec<u8> = Vec.new()
+    k_ihdr.push(73)
+    k_ihdr.push(72)
+    k_ihdr.push(68)
+    k_ihdr.push(82)
+    png_chunk(mut out, k_ihdr.view_of(), ihdr.view_of())
+    let k_idat: Vec<u8> = Vec.new()
+    k_idat.push(73)
+    k_idat.push(68)
+    k_idat.push(65)
+    k_idat.push(84)
+    png_chunk(mut out, k_idat.view_of(), idat.view_of())
+    let k_iend: Vec<u8> = Vec.new()
+    k_iend.push(73)
+    k_iend.push(69)
+    k_iend.push(78)
+    k_iend.push(68)
+    let empty: Vec<u8> = Vec.new()
+    png_chunk(mut out, k_iend.view_of(), empty.view_of())
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write(path.clone(), out)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match wrote {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}

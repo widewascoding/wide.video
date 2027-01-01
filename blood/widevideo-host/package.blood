@@ -1,6 +1,7 @@
 Package {
     name: "widevideo-host"
     version: "0.2.0"
+    ffi: Ffi { symbols: ["SetDllDirectoryW", "LoadLibraryExW", "GetProcAddress", "GetEnvironmentVariableW", "SetEnvironmentVariableW", "@indirect"] }
     deps: [
         Dep { name: "widevideo-core" }
         Dep { name: "widevideo-project" }

@@ -1,0 +1,287 @@
+namespace widevideo.host.mlt_native
+
+// Ports of the mlt_native.rs unit tests.
+
+fn read_u32_be(bytes: [u8], at: u64) -> u32 {
+    let b0 = bytes[at].to_u32()
+    let b1 = bytes[at + 1].to_u32()
+    let b2 = bytes[at + 2].to_u32()
+    let b3 = bytes[at + 3].to_u32()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Decode the stored-deflate PNGs this module writes and return RGB.
+fn decode_own_png(bytes: [u8]) -> (u32, u32, Vec<u8>) {
+    assert bytes.len() >= 8
+    assert bytes[0] == 137
+    assert bytes[1] == 80
+    assert bytes[2] == 78
+    assert bytes[3] == 71
+    assert bytes[4] == 13
+    assert bytes[5] == 10
+    assert bytes[6] == 26
+    assert bytes[7] == 10
+    let offset: u64 = 8
+    let width: u32 = 0
+    let height: u32 = 0
+    let idat: Vec<u8> = Vec.new()
+    let done = false
+    while !done && offset + 12 <= bytes.len() {
+        let len = read_u32_be(bytes, offset).to_u64()
+        let is_ihdr = bytes[offset + 4] == 73 && bytes[offset + 5] == 72 && bytes[offset + 6] == 68 && bytes[offset + 7] == 82
+        let is_idat = bytes[offset + 4] == 73 && bytes[offset + 5] == 68 && bytes[offset + 6] == 65 && bytes[offset + 7] == 84
+        let is_iend = bytes[offset + 4] == 73 && bytes[offset + 5] == 69 && bytes[offset + 6] == 78 && bytes[offset + 7] == 68
+        let stored_crc = read_u32_be(bytes, offset + 8 + len)
+        let crc_input: Vec<u8> = Vec.new()
+        let k: u64 = 0
+        while k < 4 + len {
+            crc_input.push(bytes[offset + 4 + k])
+            k += 1
+        }
+        assert stored_crc == crc32(crc_input.view_of())
+        if is_ihdr {
+            width = read_u32_be(bytes, offset + 8)
+            height = read_u32_be(bytes, offset + 12)
+            assert bytes[offset + 16] == 8
+            assert bytes[offset + 17] == 2
+            assert bytes[offset + 18] == 0
+            assert bytes[offset + 19] == 0
+            assert bytes[offset + 20] == 0
+        }
+        if is_idat {
+            let k2: u64 = 0
+            while k2 < len {
+                idat.push(bytes[offset + 8 + k2])
+                k2 += 1
+            }
+        }
+        if is_iend {
+            done = true
+        } else {
+            offset += 12 + len
+        }
+    }
+    assert idat.len() >= 2
+    assert idat[0] == 120
+    assert idat[1] == 1
+    let raw: Vec<u8> = Vec.new()
+    let pos: u64 = 2
+    let reading = true
+    while reading {
+        let header = idat[pos]
+        assert (header & 6) == 0
+        let low = idat[pos + 1].to_u16()
+        let high = idat[pos + 2].to_u16()
+        let len16 = low | (high << 8)
+        let nlow = idat[pos + 3].to_u16()
+        let nhigh = idat[pos + 4].to_u16()
+        let nlen = nlow | (nhigh << 8)
+        assert nlen == (len16 ^ 65535)
+        let len = len16.to_u64()
+        let k3: u64 = 0
+        while k3 < len {
+            raw.push(idat[pos + 5 + k3])
+            k3 += 1
+        }
+        pos += 5 + len
+        if (header & 1) == 1 {
+            reading = false
+        }
+    }
+    let expected_adler = read_u32_be(idat.view_of(), pos)
+    assert expected_adler == adler32(raw.view_of())
+    let row = width.to_u64() * 3
+    let rgb: Vec<u8> = Vec.new()
+    let y: u64 = 0
+    while y < height.to_u64() {
+        assert raw[y * (row + 1)] == 0
+        let x: u64 = 0
+        while x < row {
+            rgb.push(raw[y * (row + 1) + 1 + x])
+            x += 1
+        }
+        y += 1
+    }
+    (width, height, rgb)
+}
+
+test "png_writer_roundtrips_rgb_pixels" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-mlt-native-png-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = std.path.join(t.path().clone(), "tile.png".clone())
+        let w: u32 = 4
+        let h: u32 = 3
+        let rgb: Vec<u8> = Vec.new()
+        let i: u64 = 0
+        while i < w.to_u64() * h.to_u64() * 3 {
+            let v = (i * 37) % 251
+            rgb.push(v.to_u8())
+            i += 1
+        }
+        assert write_png_rgb(path.clone(), w, h, rgb.view_of())
+        let bytes = std.sys.Fs.read(path.clone())?
+        let decoded = decode_own_png(bytes.view_of())
+        assert decoded.0 == w
+        assert decoded.1 == h
+        assert bytes_equal(decoded.2.view_of(), rgb.view_of())
+        let short: Vec<u8> = Vec.new()
+        let j: u64 = 0
+        while j < rgb.len() - 1 {
+            short.push(rgb[j])
+            j += 1
+        }
+        assert !write_png_rgb(path.clone(), w, h, short.view_of())
+    }
+}
+
+test "runtime_layout_requires_mlt_directories" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-mlt-native-layout-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let bin = std.path.join(dir.clone(), "bin".clone())
+        std.sys.Fs.make_dir_all(bin.clone())?
+        let melt = std.path.join(bin.clone(), "melt.exe".clone())
+        std.sys.Fs.write(melt.clone(), std.bytes.of_str("stub".clone()))?
+        assert runtime_layout(melt.clone()).is_none()
+        let lib_mlt = std.path.join(std.path.join(dir.clone(), "lib".clone()), "mlt".clone())
+        std.sys.Fs.make_dir_all(lib_mlt.clone())?
+        assert runtime_layout(melt.clone()).is_none()
+        let share_mlt = std.path.join(std.path.join(dir.clone(), "share".clone()), "mlt".clone())
+        std.sys.Fs.make_dir_all(share_mlt.clone())?
+        assert runtime_layout(melt.clone()).is_none()
+        std.sys.Fs.write(std.path.join(bin.clone(), "libmlt-7.dll".clone()), std.bytes.of_str("stub".clone()))?
+        assert runtime_layout(melt.clone()).is_some()
+    }
+}
+
+test "qt_gui_service_detection_scans_property_elements" {
+    assert !xml_uses_qt_gui_services("<mlt><producer><property name=\"mlt_service\">avformat-novalidate</property></producer></mlt>".clone())
+    assert xml_uses_qt_gui_services("<mlt><producer><property name=\"mlt_service\">kdenlivetitle</property></producer></mlt>".clone())
+    assert xml_uses_qt_gui_services("<mlt>\n  <producer>\n    <property name='mlt_service'>\n      QTBLEND\n    </property>\n  </producer>\n</mlt>".clone())
+    assert xml_uses_qt_gui_services("<mlt><transition><property name=\"mlt_service\" > qtblend </property></transition></mlt>".clone())
+    // Text that merely mentions the property name is not a service.
+    assert !xml_uses_qt_gui_services("<mlt><property name=\"comment\">mlt_service kdenlivetitle</property></mlt>".clone())
+}
+
+
+fn png_dimensions(bytes: [u8]) -> (u32, u32) {
+    assert bytes.len() > 24
+    assert bytes[0] == 137
+    assert bytes[1] == 80
+    assert bytes[2] == 78
+    assert bytes[3] == 71
+    assert bytes[4] == 13
+    assert bytes[5] == 10
+    assert bytes[6] == 26
+    assert bytes[7] == 10
+    assert bytes[12] == 73 && bytes[13] == 72 && bytes[14] == 68 && bytes[15] == 82
+    (read_u32_be(bytes, 16), read_u32_be(bytes, 20))
+}
+
+test "native_engine_renders_draft_and_full_size_frames" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        widevideo.host.mlt_native.Kernel32,
+        widevideo.host.mlt_native.Mlt,
+        std.Unsafe,
+    } {
+        if native_disabled() {
+            return
+        }
+        let melt = widevideo.host.media.resolve_tool(Option.None, "WIDEVIDEO_MELT".clone(), "melt.exe".clone(), "melt.exe".clone())
+        if runtime_layout(melt.clone()).is_none() {
+            return
+        }
+        let project = "tests/corpus/kdenlive-dataset/av.kdenlive".clone()
+        if !is_file(project.clone()) {
+            return
+        }
+        let t = std.test.TempDir.with_prefix("widevideo-mlt-native-engine-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let draft_out = std.path.join(dir.clone(), "frame-0.png".clone())
+        let draft_size: Option<(u32, u32)> = Option.Some((160, 90))
+        let image_opt = render_frame_png(melt.clone(), project.clone(), 0, draft_out.clone(), draft_size)
+        match image_opt {
+            .Some(image) => {
+                assert image.width == 160
+                assert image.height == 90
+            },
+            .None => assert false,
+        }
+        let draft_bytes = std.sys.Fs.read(draft_out.clone())?
+        let dims = png_dimensions(draft_bytes.view_of())
+        assert dims.0 == 160
+        assert dims.1 == 90
+
+        // A second call reuses the initialized runtime and seeks to a different position.
+        let later_out = std.path.join(dir.clone(), "frame-25.png".clone())
+        let later_opt = render_frame_png(melt.clone(), project.clone(), 25, later_out.clone(), draft_size)
+        match later_opt {
+            .Some(image) => {
+                assert image.width == 160
+                assert image.height == 90
+            },
+            .None => assert false,
+        }
+        let later_bytes = std.sys.Fs.read(later_out.clone())?
+        let later_dims = png_dimensions(later_bytes.view_of())
+        assert later_dims.0 == 160
+        assert later_dims.1 == 90
+
+        // No explicit size renders at the project's own profile size.
+        let full_out = std.path.join(dir.clone(), "frame-full.png".clone())
+        let full_opt = render_frame_png(melt.clone(), project.clone(), 0, full_out.clone(), Option.None)
+        match full_opt {
+            .Some(image) => {
+                assert image.width == 1920
+                assert image.height == 1080
+            },
+            .None => assert false,
+        }
+        let full_bytes = std.sys.Fs.read(full_out.clone())?
+        let full_dims = png_dimensions(full_bytes.view_of())
+        assert full_dims.0 == 1920
+        assert full_dims.1 == 1080
+
+        // A missing project fails cleanly without leaving an output file.
+        let missing_out = std.path.join(dir.clone(), "missing.png".clone())
+        let missing_project = std.path.join(dir.clone(), "does-not-exist.kdenlive".clone())
+        assert render_frame_png(melt.clone(), missing_project, 0, missing_out.clone(), draft_size).is_none()
+        assert !is_file(missing_out.clone())
+
+        // A directory that is not a portable runtime falls back to None.
+        let plain = std.path.join(dir.clone(), "plain".clone())
+        std.sys.Fs.make_dir_all(plain.clone())?
+        let plain_melt = std.path.join(plain.clone(), "melt.exe".clone())
+        std.sys.Fs.write(plain_melt.clone(), std.bytes.of_str("stub".clone()))?
+        let plain_out = std.path.join(dir.clone(), "plain.png".clone())
+        assert render_frame_png(plain_melt, project.clone(), 0, plain_out, draft_size).is_none()
+
+        // Projects with Qt-module services (title clips) skip the native engine.
+        let title_project = std.path.join(dir.clone(), "title.kdenlive".clone())
+        let xml = "<mlt><profile width=\"1920\" height=\"1080\"/><producer id=\"p\"><property name=\"mlt_service\">kdenlivetitle</property></producer></mlt>"
+        std.sys.Fs.write(title_project.clone(), std.bytes.of_str(xml.clone()))?
+        let title_out = std.path.join(dir.clone(), "title.png".clone())
+        assert render_frame_png(melt.clone(), title_project, 0, title_out, draft_size).is_none()
+    }
+}

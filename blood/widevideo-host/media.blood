@@ -1,0 +1,2750 @@
+namespace widevideo.host.media
+
+// Render orchestration and media probing. Port of crates/widevideo-host/src/media.rs.
+// Renders go through MLT's melt so preview/render parity is anchored to the
+// target build. Tool resolution order: explicit argument -> environment
+// variable (WIDEVIDEO_MELT, WIDEVIDEO_FFPROBE, WIDEVIDEO_FFMPEG) -> bundled
+// media/bin or sibling of the current executable -> the installed Kdenlive
+// bin directory -> PATH.
+
+const KDENLIVE_BIN: str = r#"C:\Program Files\Kdenlive\bin"#
+const MAX_CAPTURE: u64 = 268435456
+
+// ---------------------------------------------------------------------------
+// Path, filesystem and text helpers.
+
+fn is_absolute_path(path: str) -> bool {
+    if path.len() == 0 {
+        return false
+    }
+    let first = path.byte(0)
+    if first == 47 || first == 92 {
+        return true
+    }
+    if path.len() >= 3 && path.byte(1) == 58 && (path.byte(2) == 92 || path.byte(2) == 47) {
+        return true
+    }
+    false
+}
+
+fn last_component(path: str) -> str {
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            cut = i + 1
+        }
+        i += 1
+    }
+    path[cut..path.len()].clone()
+}
+
+fn file_name_opt(path: str) -> Option<str> {
+    let name = last_component(path.clone())
+    if name.len() == 0 {
+        return Option.None
+    }
+    if name == "." || name == ".." {
+        return Option.None
+    }
+    Option.Some(name.clone())
+}
+
+/// Path::parent equivalent: Some("") for a bare file name, None for "".
+fn parent_path(path: str) -> Option<str> {
+    if path.len() == 0 {
+        return Option.None
+    }
+    let cut: i64 = -1
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            cut = i.to_i64()
+        }
+        i += 1
+    }
+    if cut < 0 {
+        return Option.Some("".clone())
+    }
+    let end = cut.to_u64()
+    if end == 0 {
+        return Option.Some(path[0..1].clone())
+    }
+    if end == 2 && path.len() >= 2 && path.byte(1) == 58 {
+        return Option.Some(path[0..3].clone())
+    }
+    Option.Some(path[0..end].clone())
+}
+
+fn join_path(base: str, child: str) -> str {
+    if is_absolute_path(child.clone()) {
+        return child.clone()
+    }
+    if base.len() == 0 {
+        return child.clone()
+    }
+    let last = base.byte(base.len() - 1)
+    if last == 47 || last == 92 {
+        "${base}${child}"
+    } else {
+        "${base}\\${child}"
+    }
+}
+
+fn stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let out: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path.clone())?)
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+fn stat_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    match stat_opt(path.clone()) {
+        .Some(s) => Option.Some(s.kind),
+        .None => Option.None,
+    }
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match stat_kind(path.clone()) {
+        .Some(k) => match k {
+            .File => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match stat_kind(path.clone()) {
+        .Some(k) => match k {
+            .Dir => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let out: bool = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        _ => false,
+    }
+    out
+}
+
+fn file_len(path: str) -> Option<u64> needs { std.sys.Fs } {
+    match stat_opt(path.clone()) {
+        .Some(s) => Option.Some(s.len),
+        .None => Option.None,
+    }
+}
+
+fn read_quiet(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let out: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path.clone())?)
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path.clone())? } catch { _ => () }
+}
+
+fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path.clone())? } catch { _ => () }
+}
+
+fn make_dir_all_host(path: str, context: str) -> Result<(), widevideo.host.HostError> needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(path.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match r {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(widevideo.host.HostError.Io { context: context.clone(), source: "${e}" }),
+    }
+}
+
+fn io_host(context: str, err: std.sys.IoError) -> widevideo.host.HostError {
+    widevideo.host.HostError.Io { context: context.clone(), source: "${err}" }
+}
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn join_strs(parts: Vec<str>, sep: str) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    while i < parts.len() {
+        if i > 0 {
+            out.push(sep.clone())
+        }
+        out.push(parts[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn parse_i64_opt(s: str) -> Option<i64> {
+    let out: Option<i64> = try {
+        .Some(std.num.parse_i64(s.clone())?)
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+fn parse_u64_opt(s: str) -> Option<u64> {
+    let out: Option<u64> = try {
+        .Some(std.num.parse_u64(s.clone())?)
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+fn parse_f64_opt(s: str) -> Option<f64> {
+    let out: Option<f64> = try {
+        .Some(std.num.parse_f64(s.clone())?)
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+fn current_nanos() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns > 0 {
+        ns.to_u64()
+    } else {
+        0
+    }
+}
+
+fn round3_f64(v: f64) -> f64 {
+    let scaled = v * 1000.0
+    std.f64.round(scaled) / 1000.0
+}
+
+fn round3_f32(v: f32) -> f32 {
+    let thousand: f32 = 1000.0
+    std.f32.round(v * thousand) / thousand
+}
+
+fn exit_success(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tool resolution.
+
+pub fn default_kdenlive_bin(name: str) -> Option<str> needs { std.sys.Fs } {
+    let base = join_path(KDENLIVE_BIN.clone(), name.clone())
+    if file_exists(base.clone()) {
+        Option.Some(base.clone())
+    } else {
+        Option.None
+    }
+}
+
+/// Directories that may hold bundled media tools, in priority order.
+///
+/// The portable package puts melt.exe, ffmpeg.exe, ffprobe.exe and
+/// ffplay.exe in media/bin next to widevideo.exe. A plain sibling executable
+/// and an executable living in a bin folder beside media/bin are also
+/// recognised for development builds.
+fn bundled_tool_candidates(exe_dir: str, file_name: str) -> Vec<str> {
+    let candidates: Vec<str> = Vec.new()
+    let media_bin = join_path(join_path(join_path(exe_dir.clone(), "media".clone()), "bin".clone()), file_name.clone())
+    candidates.push(media_bin)
+    candidates.push(join_path(exe_dir.clone(), file_name.clone()))
+    match parent_path(exe_dir.clone()) {
+        .Some(parent) => {
+            candidates.push(join_path(join_path(join_path(parent.clone(), "media".clone()), "bin".clone()), file_name.clone()))
+        },
+        .None => (),
+    }
+    candidates
+}
+
+fn find_bundled_tool(file_name: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let exe: str = try {
+        std.sys.Process.self_path()?
+    } catch {
+        _ => "".clone(),
+    }
+    if exe.len() == 0 {
+        return Option.None
+    }
+    let dir = match parent_path(exe.clone()) {
+        .Some(d) => d,
+        .None => return Option.None,
+    }
+    let candidates = bundled_tool_candidates(dir.clone(), file_name.clone())
+    let i: u64 = 0
+    while i < candidates.len() {
+        if is_file(candidates[i].clone()) {
+            return Option.Some(candidates[i].clone())
+        }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn resolve_tool(
+    explicit: Option<str>,
+    env_key: str,
+    file_name: str,
+    installed_name: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match explicit {
+        .Some(path) => return path.clone(),
+        .None => (),
+    }
+    match std.sys.Env.var(env_key.clone()) {
+        .Some(value) => {
+            if std.text.trim(value.clone()).len() > 0 {
+                return value.clone()
+            }
+        },
+        .None => (),
+    }
+    match find_bundled_tool(file_name.clone()) {
+        .Some(path) => return path.clone(),
+        .None => (),
+    }
+    match default_kdenlive_bin(installed_name.clone()) {
+        .Some(path) => return path.clone(),
+        .None => (),
+    }
+    file_name.clone()
+}
+
+pub fn resolve_sibling_tool(
+    explicit: Option<str>,
+    env_key: str,
+    sibling_name: str,
+    main_tool: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match explicit {
+        .Some(path) => return path.clone(),
+        .None => (),
+    }
+    match std.sys.Env.var(env_key.clone()) {
+        .Some(value) => {
+            if std.text.trim(value.clone()).len() > 0 {
+                return value.clone()
+            }
+        },
+        .None => (),
+    }
+    match parent_path(main_tool.clone()) {
+        .Some(dir) => {
+            if dir.len() > 0 {
+                let candidate = join_path(dir.clone(), sibling_name.clone())
+                if is_file(candidate.clone()) {
+                    return candidate.clone()
+                }
+            }
+        },
+        .None => (),
+    }
+    match find_bundled_tool(sibling_name.clone()) {
+        .Some(path) => return path.clone(),
+        .None => (),
+    }
+    match default_kdenlive_bin(sibling_name.clone()) {
+        .Some(path) => return path.clone(),
+        .None => (),
+    }
+    sibling_name.clone()
+}
+
+/// How a melt process should be launched.
+struct MeltRuntime {
+    program: str
+    working_dir: Option<str>
+}
+
+fn melt_working_dir(melt: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    match parent_path(melt.clone()) {
+        .Some(dir) => {
+            if dir.len() > 0 && is_dir(dir.clone()) {
+                return Option.Some(dir.clone())
+            }
+        },
+        .None => (),
+    }
+    // Bare melt.exe resolved through PATH: locate it there instead.
+    let name = match file_name_opt(melt.clone()) {
+        .Some(n) => n.clone(),
+        .None => return Option.None,
+    }
+    let path = match std.sys.Env.var("PATH".clone()) {
+        .Some(p) => p.clone(),
+        .None => return Option.None,
+    }
+    let dirs = std.text.split(path.clone(), ";".clone())
+    let i: u64 = 0
+    while i < dirs.len() {
+        let dir = std.text.trim(dirs[i].clone())
+        if dir.len() > 0 {
+            let candidate = join_path(dir.clone(), name.clone())
+            if is_file(candidate.clone()) {
+                return Option.Some(dir.clone())
+            }
+        }
+        i += 1
+    }
+    Option.None
+}
+
+fn melt_runtime_for_melt(melt: str) -> MeltRuntime needs { std.sys.Fs, std.sys.Env } {
+    MeltRuntime {
+        program: melt.clone(),
+        working_dir: melt_working_dir(melt.clone()),
+    }
+}
+
+fn configure_runtime(mut cmd: std.sys.Command, runtime: MeltRuntime) {
+    match runtime.working_dir {
+        .Some(dir) => {
+            if dir.len() > 0 {
+                std.sys.in_dir(mut cmd, dir.clone())
+            }
+        },
+        .None => (),
+    }
+}
+
+/// Make a path absolute against the current directory so it still points at
+/// the same file after the child process changes its working directory.
+fn absolute_for_child(path: str) -> str needs { std.sys.Fs } {
+    if is_absolute_path(path.clone()) {
+        return path.clone()
+    }
+    let cwd: Option<str> = try {
+        .Some(std.sys.Fs.resolve(".".clone())?)
+    } catch {
+        _ => .None,
+    }
+    match cwd {
+        .Some(dir) => join_path(dir.clone(), path.clone()),
+        .None => path.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Render options and results.
+
+/// Output container/format for render_project.
+@derive(Copy, Eq)
+pub enum RenderFormat {
+    Mp4
+    PngSequence
+}
+
+pub fn RenderFormat.as_str(format: RenderFormat) -> str {
+    match format {
+        .Mp4 => "mp4",
+        .PngSequence => "png_sequence",
+    }
+}
+
+pub fn RenderFormat.parse(raw: str) -> Option<RenderFormat> {
+    let trimmed = std.text.trim(raw.clone())
+    let lower = std.text.ascii_lower_str(trimmed.clone())
+    if lower == "mp4" || lower == "video" {
+        Option.Some(RenderFormat.Mp4)
+    } else if lower == "png_sequence" || lower == "image_sequence" || lower == "png" {
+        Option.Some(RenderFormat.PngSequence)
+    } else {
+        Option.None
+    }
+}
+
+pub struct RenderOptions {
+    pub out: str
+    pub start: i64
+    pub frames: i64
+    pub preset: str
+    pub crf: u32
+    pub melt: Option<str>
+    pub ffprobe: Option<str>
+    pub no_audio: bool
+    pub draft_size: Option<(u32, u32)>
+    pub source_profile: Option<widevideo.core.Profile>
+    pub format: RenderFormat
+    pub faststart: bool
+}
+
+pub fn RenderOptions.new(out: str) -> RenderOptions {
+    RenderOptions {
+        out: out.clone(),
+        start: 0,
+        frames: 25,
+        preset: "ultrafast".clone(),
+        crf: 28,
+        melt: Option.None,
+        ffprobe: Option.None,
+        no_audio: false,
+        draft_size: Option.None,
+        source_profile: Option.None,
+        format: RenderFormat.Mp4,
+        faststart: true,
+    }
+}
+
+pub fn write_draft_profile(
+    profile: widevideo.core.Profile,
+    width: u32,
+    height: u32,
+) -> Result<str, std.sys.IoError> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let nanos = current_nanos()
+    let path = join_path(
+        std.sys.temp_dir(),
+        "widevideo-draft-${std.sys.Process.pid()}-${nanos}.profile".clone(),
+    )
+    let prog: u32 = if profile.progressive { 1 } else { 0 }
+    // Square-pixel draft profile that keeps the source frame rate and
+    // colourspace; MLT scales the graph to this profile's frame size.
+    let text = "description=wide.video draft ${width}x${height}\nframe_rate_num=${profile.frame_rate.num}\nframe_rate_den=${profile.frame_rate.den}\nwidth=${width}\nheight=${height}\nprogressive=${prog}\nsample_aspect_num=1\nsample_aspect_den=1\ndisplay_aspect_num=${width}\ndisplay_aspect_den=${height}\ncolorspace=${profile.colorspace}\n"
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(text.clone()))?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match written {
+        .Ok(()) => .Ok(path.clone()),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub struct VideoStreamInfo {
+    pub codec: Option<str>
+    pub width: Option<u32>
+    pub height: Option<u32>
+    pub pix_fmt: Option<str>
+    pub avg_frame_rate: Option<str>
+    pub nb_frames: Option<u64>
+    pub duration: Option<f64>
+}
+
+pub struct AudioStreamInfo {
+    pub codec: Option<str>
+    pub sample_rate: Option<u32>
+    pub channels: Option<u32>
+    pub duration: Option<f64>
+}
+
+pub struct MediaSummary {
+    pub format_name: Option<str>
+    pub duration: Option<f64>
+    pub size_bytes: Option<u64>
+    pub bit_rate: Option<u64>
+    pub video: Option<VideoStreamInfo>
+    pub audio: Option<AudioStreamInfo>
+}
+
+pub struct RenderResult {
+    pub project: str
+    pub output: str
+    pub melt: str
+    pub start: i64
+    pub frames: i64
+    pub end_inclusive: i64
+    pub profile_summary: Option<MediaSummary>
+    pub output_bytes: u64
+    pub elapsed_ms: u64
+    pub format: str
+    pub outputs: u64
+}
+
+/// Split an image-sequence pattern like frame-%05d.png into the text before
+/// and after the %0Nd placeholder.
+fn split_sequence_pattern(pattern: str) -> Option<(str, str)> {
+    let start = match std.text.find_sub_in(pattern.clone(), 0, pattern.len(), "%".clone()) {
+        .Some(p) => p,
+        .None => return Option.None,
+    }
+    let rest_start = start + 1
+    let digits: u64 = 0
+    let i = rest_start
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        if b >= 48 && b <= 57 {
+            digits += 1
+        } else if b == 100 && digits > 0 {
+            let prefix = pattern[0..start].clone()
+            let suffix_start = rest_start + 1 + digits
+            let suffix = pattern[suffix_start..pattern.len()].clone()
+            return Option.Some((prefix, suffix))
+        } else {
+            return Option.None
+        }
+        i += 1
+    }
+    Option.None
+}
+
+fn is_digits_only(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn sequence_match(name: str, prefix: str, suffix: str) -> bool {
+    if !std.text.starts_with(name.clone(), prefix.clone()) {
+        return false
+    }
+    if !std.text.ends_with(name.clone(), suffix.clone()) {
+        return false
+    }
+    if name.len() < prefix.len() + suffix.len() {
+        return false
+    }
+    let middle = name[prefix.len() .. name.len() - suffix.len()].clone()
+    is_digits_only(middle.clone())
+}
+
+/// Count files matching a sequence pattern (prefix + digits + suffix) in dir
+/// whose modification time is not older than since_ns (50 ms tolerance).
+fn count_sequence_outputs(
+    dir: str,
+    prefix: str,
+    suffix: str,
+    since_ns: i64,
+) -> (u64, u64) needs { std.sys.Fs } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir.clone())?)
+    } catch {
+        _ => .None,
+    }
+    let entries = match listed {
+        .Some(v) => v.clone(),
+        .None => return (0, 0),
+    }
+    let count: u64 = 0
+    let bytes: u64 = 0
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if sequence_match(name.clone(), prefix.clone(), suffix.clone()) {
+            let path = join_path(dir.clone(), name.clone())
+            match stat_opt(path.clone()) {
+                .Some(st) => {
+                    if st.modified.ns + 50000000 >= since_ns {
+                        count += 1
+                        bytes += st.len
+                    }
+                },
+                .None => (),
+            }
+        }
+        i += 1
+    }
+    (count, bytes)
+}
+
+/// Progress reported while melt encodes a render.
+pub struct RenderProgress {
+    /// Frames finished so far.
+    pub frames_done: i64
+    pub frames_total: i64
+    /// 0..=100.
+    pub percent: u32
+}
+
+/// Parse one melt progress=1 line:
+/// "Current Frame:          2, percentage:         20".
+fn parse_melt_progress(line: str) -> Option<(i64, u32)> {
+    let trimmed = std.text.trim(line.clone())
+    let lead = "Current Frame:".clone()
+    if !std.text.starts_with(trimmed.clone(), lead.clone()) {
+        return Option.None
+    }
+    let rest = trimmed[lead.len() .. trimmed.len()].clone()
+    let sep = ", percentage:".clone()
+    let pos = match std.text.find_sub_in(rest.clone(), 0, rest.len(), sep.clone()) {
+        .Some(p) => p,
+        .None => return Option.None,
+    }
+    let frame_text = std.text.trim(rest[0..pos].clone())
+    let percent_text = std.text.trim(rest[pos + sep.len() .. rest.len()].clone())
+    let frame = match parse_i64_opt(frame_text) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let percent = match parse_f64_opt(percent_text) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let rounded = std.f64.round(percent)
+    let clamped = if rounded < 0.0 {
+        0.0
+    } else if rounded > 100.0 {
+        100.0
+    } else {
+        rounded
+    }
+    Option.Some((frame, clamped.to_u32()))
+}
+
+fn record_melt_line(
+    line: str,
+    frames_total: i64,
+    mut tail: Vec<str>,
+    progress: RenderProgress,
+    on_progress: (RenderProgress) -> (),
+) -> RenderProgress {
+    match parse_melt_progress(line.clone()) {
+        .Some(pair) => {
+            let frame = pair.0
+            let percent = pair.1
+            let done: i64 = 0
+            if frame > 0 && frame <= frames_total {
+                done = frame
+            } else {
+                let computed = (percent.to_i64() * frames_total + 50) / 100
+                if computed < 0 {
+                    done = 0
+                } else if computed > frames_total {
+                    done = frames_total
+                } else {
+                    done = computed
+                }
+            }
+            let next = RenderProgress {
+                frames_done: done,
+                frames_total: frames_total,
+                percent: percent,
+            }
+            on_progress(next.clone())
+            next
+        },
+        .None => {
+            if std.text.trim(line.clone()).len() > 0 {
+                tail.push(line.clone())
+                if tail.len() > 15 {
+                    let _removed: str = try { tail.remove(0)? } catch { _ => "".clone() }
+                }
+            }
+            progress
+        },
+    }
+}
+
+/// Remove sequence files matching prefix + digits + suffix whose mtime is
+/// not older than since_ns (used to clean up a cancelled attempt).
+fn remove_sequence_outputs(
+    dir: str,
+    prefix: str,
+    suffix: str,
+    since_ns: i64,
+) needs { std.sys.Fs } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir.clone())?)
+    } catch {
+        _ => .None,
+    }
+    let entries = match listed {
+        .Some(v) => v.clone(),
+        .None => return (),
+    }
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if sequence_match(name.clone(), prefix.clone(), suffix.clone()) {
+            let path = join_path(dir.clone(), name.clone())
+            let keep = false
+            match stat_opt(path.clone()) {
+                .Some(st) => {
+                    if st.modified.ns + 50000000 < since_ns {
+                        keep = true
+                    }
+                },
+                .None => (),
+            }
+            if !keep {
+                remove_quiet(path.clone())
+            }
+        }
+        i += 1
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Render orchestration.
+
+struct MeltRun {
+    status: Option<std.sys.Exit>
+    cancelled: bool
+    wait_error: Option<str>
+    progress: RenderProgress
+    tail: Vec<str>
+}
+
+fn drain_pending_lines(
+    mut pending: std.bytes.Bytes,
+    frames_total: i64,
+    mut tail: Vec<str>,
+    progress: RenderProgress,
+    on_progress: (RenderProgress) -> (),
+) -> RenderProgress {
+    let start: u64 = 0
+    let idx: u64 = 0
+    let out = progress
+    while idx < pending.len() {
+        let b = pending.byte(idx)
+        if b == 13 || b == 10 {
+            if idx > start {
+                let line = std.text.from_utf8_lossy(pending.view_range(start, idx))
+                out = record_melt_line(line, frames_total, mut tail, out, on_progress)
+            }
+            start = idx + 1
+        }
+        idx += 1
+    }
+    if start > 0 {
+        let rest: Vec<u8> = Vec.new()
+        if start < pending.len() {
+            rest.push_bytes(pending.view_range(start, pending.len()))
+        }
+        pending.clear()
+        pending.push_bytes(rest.view_of())
+    }
+    out
+}
+
+fn run_melt_child(
+    move child: std.sys.IoChild,
+    frames_total: i64,
+    on_progress: (RenderProgress) -> (),
+    should_cancel: () -> bool,
+) -> MeltRun needs { std.sys.Process, std.sys.Clock } {
+    let progress = RenderProgress { frames_done: 0, frames_total: frames_total, percent: 0 }
+    let tail: Vec<str> = Vec.new()
+    let pending = std.bytes.Bytes.new()
+    let status: Option<std.sys.Exit> = Option.None
+    let wait_error: Option<str> = Option.None
+    let outcome: u64 = 0
+    while outcome == 0 {
+        let chunk = std.bytes.Bytes.new()
+        let n = try {
+            child.read_stderr_within(mut chunk, 30000000)?
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => 0,
+            _ => 0,
+        }
+        if n > 0 {
+            pending.push_bytes(chunk.view_of())
+            progress = drain_pending_lines(mut pending, frames_total, mut tail, progress, on_progress)
+        }
+        if should_cancel() {
+            outcome = 2
+        } else {
+            let wait_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                .Ok(child.try_wait()?)
+            } catch {
+                e => .Err(e),
+            }
+            match wait_res {
+                .Ok(opt) => match opt {
+                    .Some(s) => {
+                        status = Option.Some(s)
+                        outcome = 1
+                    },
+                    .None => {
+                        if n == 0 {
+                            std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
+                        }
+                    },
+                },
+                .Err(e) => {
+                    wait_error = Option.Some("${e}")
+                    outcome = 3
+                },
+            }
+        }
+    }
+    if outcome == 2 || outcome == 3 {
+        child.abort()
+        return MeltRun {
+            status: status,
+            cancelled: outcome == 2,
+            wait_error: wait_error,
+            progress: progress,
+            tail: tail,
+        }
+    }
+    let draining = true
+    while draining {
+        let chunk = std.bytes.Bytes.new()
+        let n = try {
+            child.read_stderr_within(mut chunk, 50000000)?
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => 0,
+            _ => 0,
+        }
+        if n == 0 {
+            draining = false
+        } else {
+            pending.push_bytes(chunk.view_of())
+            progress = drain_pending_lines(mut pending, frames_total, mut tail, progress, on_progress)
+        }
+    }
+    if pending.len() > 0 {
+        let line = std.text.from_utf8_lossy(pending.view_of())
+        progress = record_melt_line(line, frames_total, mut tail, progress, on_progress)
+    }
+    let wait_res: Result<std.sys.Exit, std.sys.IoError> = try {
+        .Ok(child.wait()?)
+    } catch {
+        e => .Err(e),
+    }
+    match wait_res {
+        .Ok(s) => {
+            if status.is_none() {
+                status = Option.Some(s)
+            }
+        },
+        .Err(e) => {
+            wait_error = Option.Some("${e}")
+        },
+    }
+    MeltRun {
+        status: status,
+        cancelled: false,
+        wait_error: wait_error,
+        progress: progress,
+        tail: tail,
+    }
+}
+
+fn cleanup_profile_file(profile_file: Option<str>) needs { std.sys.Fs } {
+    match profile_file {
+        .Some(p) => remove_quiet(p.clone()),
+        .None => (),
+    }
+}
+
+fn path_component_count(path: str) -> u64 {
+    let count: u64 = 0
+    let in_part = false
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            in_part = false
+        } else {
+            if !in_part {
+                count += 1
+                in_part = true
+            }
+        }
+        i += 1
+    }
+    count
+}
+
+fn build_render_command(
+    runtime: MeltRuntime,
+    profile_file: Option<str>,
+    project_arg: str,
+    out_arg: str,
+    options: RenderOptions,
+    has_sequence: bool,
+    end_inclusive: i64,
+) -> std.sys.Command {
+    let cmd = std.sys.command(runtime.program.clone())
+    configure_runtime(mut cmd, runtime.clone())
+    match profile_file {
+        .Some(path) => {
+            std.sys.arg(mut cmd, "-profile".clone())
+            std.sys.arg(mut cmd, path.clone())
+        },
+        .None => (),
+    }
+    std.sys.arg(mut cmd, project_arg.clone())
+    std.sys.arg(mut cmd, "in=${options.start}".clone())
+    std.sys.arg(mut cmd, "out=${end_inclusive}".clone())
+    std.sys.arg(mut cmd, "-consumer".clone())
+    std.sys.arg(mut cmd, "avformat:${out_arg}".clone())
+    if has_sequence {
+        std.sys.arg(mut cmd, "vcodec=png".clone())
+        std.sys.arg(mut cmd, "f=image2".clone())
+        std.sys.arg(mut cmd, "real_time=-1".clone())
+        std.sys.arg(mut cmd, "an=1".clone())
+    } else {
+        std.sys.arg(mut cmd, "vcodec=libx264".clone())
+        std.sys.arg(mut cmd, "preset=${options.preset}".clone())
+        std.sys.arg(mut cmd, "crf=${options.crf}".clone())
+        std.sys.arg(mut cmd, "real_time=-1".clone())
+        if options.no_audio {
+            std.sys.arg(mut cmd, "an=1".clone())
+        } else {
+            std.sys.arg(mut cmd, "acodec=aac".clone())
+            std.sys.arg(mut cmd, "ab=128k".clone())
+        }
+        if options.faststart {
+            std.sys.arg(mut cmd, "movflags=+faststart".clone())
+        }
+    }
+    std.sys.arg(mut cmd, "progress=1".clone())
+    cmd
+}
+
+pub fn render_project(
+    project: str,
+    options: RenderOptions,
+) -> Result<RenderResult, widevideo.host.HostError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    render_project_with_control(project.clone(), options.clone(), { _p => () }, { => false })
+}
+
+/// Like render_project, with optional progress callbacks and cancellation.
+/// Cancelling kills melt, deletes the partial output written by the cancelled
+/// attempt and returns HostError.RenderCancelled (never retried).
+pub fn render_project_with_control(
+    project: str,
+    options: RenderOptions,
+    on_progress: (RenderProgress) -> (),
+    should_cancel: () -> bool,
+) -> Result<RenderResult, widevideo.host.HostError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if options.frames <= 0 {
+        return .Err(widevideo.host.HostError.Render("frames must be at least 1".clone()))
+    }
+    if options.start < 0 {
+        return .Err(widevideo.host.HostError.Render("start must be non-negative".clone()))
+    }
+    if !file_exists(project.clone()) {
+        return .Err(widevideo.host.HostError.Render("project not found: ${project}"))
+    }
+    let sequence: Option<(str, str)> = Option.None
+    if options.format == RenderFormat.PngSequence {
+        let pattern = options.out.clone()
+        let file_name = match file_name_opt(options.out.clone()) {
+            .Some(n) => n.clone(),
+            .None => "".clone(),
+        }
+        let split = split_sequence_pattern(file_name.clone())
+        match split {
+            .Some(pair) => {
+                if pair.0.len() > 0 && pair.1.len() > 0 {
+                    sequence = Option.Some((pair.0.clone(), pair.1.clone()))
+                } else {
+                    return .Err(widevideo.host.HostError.Render("image-sequence output needs a pattern like frame-%05d.png (got '${pattern}')"))
+                }
+            },
+            .None => {
+                return .Err(widevideo.host.HostError.Render("image-sequence output needs a pattern like frame-%05d.png (got '${pattern}')"))
+            },
+        }
+    }
+    match parent_path(options.out.clone()) {
+        .Some(parent) => {
+            if parent.len() > 0 {
+                match make_dir_all_host(parent.clone(), "failed to create ${parent}") {
+                    .Ok(()) => (),
+                    .Err(e) => return .Err(e),
+                }
+            }
+        },
+        .None => (),
+    }
+    let melt = resolve_tool(options.melt.clone(), "WIDEVIDEO_MELT", "melt.exe", "melt.exe")
+    let ffprobe = resolve_sibling_tool(options.ffprobe.clone(), "WIDEVIDEO_FFPROBE", "ffprobe.exe", melt.clone())
+    if !file_exists(melt.clone()) && path_component_count(melt.clone()) > 1 {
+        return .Err(widevideo.host.HostError.Render("melt not found: ${melt}"))
+    }
+    let runtime = melt_runtime_for_melt(melt.clone())
+    let project_arg = absolute_for_child(project.clone())
+    let out_arg = absolute_for_child(options.out.clone())
+    let profile_file: Option<str> = Option.None
+    match options.draft_size {
+        .Some(size) => {
+            match options.source_profile {
+                .Some(profile) => {
+                    if size.0 == 0 || size.1 == 0 {
+                        return .Err(widevideo.host.HostError.Render("draft width and height must be positive".clone()))
+                    }
+                    let written = write_draft_profile(profile.clone(), size.0, size.1)
+                    match written {
+                        .Ok(path) => profile_file = Option.Some(path.clone()),
+                        .Err(e) => {
+                            return .Err(io_host("failed to write temporary draft profile", e))
+                        },
+                    }
+                },
+                .None => {
+                    return .Err(widevideo.host.HostError.Render("draft_size requires the source profile".clone()))
+                },
+            }
+        },
+        .None => (),
+    }
+    let end_inclusive = options.start + options.frames - 1
+    let timer = std.time.Timer.start()
+    let attempt: u32 = 0
+    let done = false
+    let failure: Option<widevideo.host.HostError> = Option.None
+    let output_bytes: u64 = 0
+    let outputs: u64 = 0
+    let profile_summary: Option<MediaSummary> = Option.None
+    while !done && failure.is_none() {
+        attempt += 1
+        let progress = RenderProgress { frames_done: 0, frames_total: options.frames, percent: 0 }
+        let began_system = std.sys.Clock.wall().ns
+        let cmd = build_render_command(
+            runtime.clone(),
+            profile_file.clone(),
+            project_arg.clone(),
+            out_arg.clone(),
+            options.clone(),
+            sequence.is_some(),
+            end_inclusive,
+        )
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Capture,
+            own_group: false,
+            reset_sigpipe: false,
+        }
+        let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+            .Ok(std.sys.spawn_io(cmd, opts)?)
+        } catch {
+            e => .Err(e),
+        }
+        let child = match spawned {
+            .Ok(c) => c,
+            .Err(e) => {
+                cleanup_profile_file(profile_file.clone())
+                failure = Option.Some(widevideo.host.HostError.Render("failed to launch ${melt}: ${e}"))
+                break
+            },
+        }
+        let run = run_melt_child(move child, options.frames, on_progress, should_cancel)
+        if run.cancelled {
+            cleanup_profile_file(profile_file.clone())
+            match sequence {
+                .Some(pair) => {
+                    let dir = match parent_path(options.out.clone()) {
+                        .Some(p) => if p.len() > 0 { p.clone() } else { ".".clone() },
+                        .None => ".".clone(),
+                    }
+                    remove_sequence_outputs(dir.clone(), pair.0.clone(), pair.1.clone(), began_system)
+                },
+                .None => remove_quiet(options.out.clone()),
+            }
+            return .Err(widevideo.host.HostError.RenderCancelled("after ${run.progress.frames_done} of ${run.progress.frames_total} frames"))
+        }
+        match run.wait_error {
+            .Some(err) => {
+                cleanup_profile_file(profile_file.clone())
+                failure = Option.Some(widevideo.host.HostError.Render("failed to wait for ${melt}: ${err}"))
+                break
+            },
+            .None => (),
+        }
+        let exit_ok = false
+        match run.status {
+            .Some(s) => {
+                exit_ok = exit_success(s.clone())
+                if !exit_ok {
+                    cleanup_profile_file(profile_file.clone())
+                    let tail_text = join_strs(run.tail.clone(), " | ".clone())
+                    failure = Option.Some(widevideo.host.HostError.Render("melt failed with ${s}: ${tail_text}"))
+                    break
+                }
+            },
+            .None => {
+                cleanup_profile_file(profile_file.clone())
+                failure = Option.Some(widevideo.host.HostError.Render("failed to wait for ${melt}: missing status".clone()))
+                break
+            },
+        }
+        match sequence {
+            .Some(pair) => {
+                let dir = match parent_path(options.out.clone()) {
+                    .Some(p) => if p.len() > 0 { p.clone() } else { ".".clone() },
+                    .None => ".".clone(),
+                }
+                let counts = count_sequence_outputs(dir.clone(), pair.0.clone(), pair.1.clone(), began_system)
+                if counts.0 > 0 {
+                    cleanup_profile_file(profile_file.clone())
+                    output_bytes = counts.1
+                    outputs = counts.0
+                    done = true
+                } else if attempt < 3 {
+                    continue
+                } else {
+                    cleanup_profile_file(profile_file.clone())
+                    failure = Option.Some(widevideo.host.HostError.Render("melt reported success but no PNG frames matched ${options.out} (after ${attempt} attempts)"))
+                    break
+                }
+            },
+            .None => {
+                match stat_opt(options.out.clone()) {
+                    .Some(st) => {
+                        if st.len > 0 {
+                            let probed = probe_media(ffprobe.clone(), options.out.clone())
+                            match probed {
+                                .Ok(summary) => profile_summary = Option.Some(summary.clone()),
+                                .Err(err) => {
+                                    let message = widevideo.host.HostError.message(err.clone())
+                                    std.sys.Stdio.eprintln("warning: could not probe ${options.out}: ${message}")
+                                    profile_summary = Option.None
+                                },
+                            }
+                            cleanup_profile_file(profile_file.clone())
+                            output_bytes = st.len
+                            outputs = 1
+                            done = true
+                        } else {
+                            if attempt < 3 {
+                                continue
+                            }
+                            cleanup_profile_file(profile_file.clone())
+                            failure = Option.Some(widevideo.host.HostError.Render("melt wrote an empty file: ${options.out} (after ${attempt} attempts)"))
+                            break
+                        }
+                    },
+                    .None => {
+                        if attempt < 3 {
+                            continue
+                        }
+                        cleanup_profile_file(profile_file.clone())
+                        failure = Option.Some(widevideo.host.HostError.Render("melt reported success but ${options.out} is missing: not found (after ${attempt} attempts)"))
+                        break
+                    },
+                }
+            },
+        }
+    }
+    match failure {
+        .Some(err) => return .Err(err.clone()),
+        .None => (),
+    }
+    let elapsed_ms = timer.elapsed_ms()
+    .Ok(RenderResult {
+        project: project.clone(),
+        output: options.out.clone(),
+        melt: melt.clone(),
+        start: options.start,
+        frames: options.frames,
+        end_inclusive,
+        profile_summary: profile_summary,
+        output_bytes: output_bytes,
+        elapsed_ms: elapsed_ms,
+        format: RenderFormat.as_str(options.format).clone(),
+        outputs: outputs,
+    })
+}
+
+
+// ---------------------------------------------------------------------------
+// Probing.
+
+fn json_string_opt(v: Option<std.json.Value>) -> Option<str> {
+    match v {
+        .Some(x) => match x.as_str() {
+            .Some(s) => Option.Some(s.clone()),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+fn json_num_opt(v: Option<std.json.Value>) -> Option<f64> {
+    match v {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => Option.Some(n),
+            .None => match x.as_i64() {
+                .Some(i) => Option.Some(i.to_f64()),
+                .None => match x.as_str() {
+                    .Some(s) => parse_f64_opt(s.clone()),
+                    .None => Option.None,
+                },
+            },
+        },
+        .None => Option.None,
+    }
+}
+
+fn json_uint_opt(v: Option<std.json.Value>) -> Option<u64> {
+    match v {
+        .Some(x) => match x.as_u64() {
+            .Some(n) => Option.Some(n),
+            .None => match x.as_str() {
+                .Some(s) => parse_u64_opt(s.clone()),
+                .None => Option.None,
+            },
+        },
+        .None => Option.None,
+    }
+}
+
+fn opt_u64_to_u32(v: Option<u64>) -> Option<u32> {
+    match v {
+        .Some(n) => Option.Some(n.to_u32()),
+        .None => Option.None,
+    }
+}
+
+fn run_capture(cmd: std.sys.Command) -> Result<std.sys.BytesOutput, std.sys.IoError> needs { std.sys.Process } {
+    let out: Result<std.sys.BytesOutput, std.sys.IoError> = try {
+        .Ok(std.sys.run_bytes(cmd, 0)?)
+    } catch {
+        e => .Err(e),
+    }
+    out
+}
+
+pub fn probe_media(ffprobe: str, file: str) -> Result<MediaSummary, widevideo.host.HostError> needs { std.sys.Process } {
+    let cmd = std.sys.command(ffprobe.clone())
+    std.sys.arg(mut cmd, "-v".clone())
+    std.sys.arg(mut cmd, "error".clone())
+    std.sys.arg(mut cmd, "-print_format".clone())
+    std.sys.arg(mut cmd, "json".clone())
+    std.sys.arg(mut cmd, "-show_format".clone())
+    std.sys.arg(mut cmd, "-show_streams".clone())
+    std.sys.arg(mut cmd, file.clone())
+    let output = match run_capture(cmd) {
+        .Ok(o) => o,
+        .Err(e) => {
+            return .Err(widevideo.host.HostError.Media("failed to launch ${ffprobe}: ${e}"))
+        },
+    }
+    if !exit_success(output.status.clone()) {
+        let text = std.text.from_utf8_lossy(output.stderr.view_of())
+        return .Err(widevideo.host.HostError.Media(std.text.trim(text.clone())))
+    }
+    let json_text = std.text.from_utf8_lossy(output.stdout.view_of())
+    let parsed: Result<std.json.Value, str> = try {
+        .Ok(std.json.Value.parse(json_text.clone())?)
+    } catch {
+        e => .Err("${e}"),
+    }
+    let value = match parsed {
+        .Ok(v) => v,
+        .Err(msg) => {
+            return .Err(widevideo.host.HostError.Media("invalid ffprobe JSON: ${msg}"))
+        },
+    }
+    let format_opt = widevideo.host.codec.json_get(value.clone(), "format")
+    let streams: Vec<std.json.Value> = match widevideo.host.codec.json_get(value.clone(), "streams") {
+        .Some(s) => match widevideo.host.codec.json_items(s.clone()) {
+            .Some(items) => items.clone(),
+            .None => Vec.new(),
+        },
+        .None => Vec.new(),
+    }
+    let video_info: Option<VideoStreamInfo> = Option.None
+    let found_video = false
+    let i: u64 = 0
+    while i < streams.len() && !found_video {
+        let s = streams[i].clone()
+        let codec_type = json_string_opt(widevideo.host.codec.json_get(s.clone(), "codec_type"))
+        match codec_type {
+            .Some(kind) => {
+                if kind == "video" {
+                    found_video = true
+                    video_info = Option.Some(VideoStreamInfo {
+                        codec: json_string_opt(widevideo.host.codec.json_get(s.clone(), "codec_name")),
+                        width: opt_u64_to_u32(json_uint_opt(widevideo.host.codec.json_get(s.clone(), "width"))),
+                        height: opt_u64_to_u32(json_uint_opt(widevideo.host.codec.json_get(s.clone(), "height"))),
+                        pix_fmt: json_string_opt(widevideo.host.codec.json_get(s.clone(), "pix_fmt")),
+                        avg_frame_rate: json_string_opt(widevideo.host.codec.json_get(s.clone(), "avg_frame_rate")),
+                        nb_frames: json_uint_opt(widevideo.host.codec.json_get(s.clone(), "nb_frames")),
+                        duration: json_num_opt(widevideo.host.codec.json_get(s.clone(), "duration")),
+                    })
+                }
+            },
+            .None => (),
+        }
+        i += 1
+    }
+    let audio_info: Option<AudioStreamInfo> = Option.None
+    let found_audio = false
+    let j: u64 = 0
+    while j < streams.len() && !found_audio {
+        let s = streams[j].clone()
+        let codec_type = json_string_opt(widevideo.host.codec.json_get(s.clone(), "codec_type"))
+        match codec_type {
+            .Some(kind) => {
+                if kind == "audio" {
+                    found_audio = true
+                    audio_info = Option.Some(AudioStreamInfo {
+                        codec: json_string_opt(widevideo.host.codec.json_get(s.clone(), "codec_name")),
+                        sample_rate: opt_u64_to_u32(json_uint_opt(widevideo.host.codec.json_get(s.clone(), "sample_rate"))),
+                        channels: opt_u64_to_u32(json_uint_opt(widevideo.host.codec.json_get(s.clone(), "channels"))),
+                        duration: json_num_opt(widevideo.host.codec.json_get(s.clone(), "duration")),
+                    })
+                }
+            },
+            .None => (),
+        }
+        j += 1
+    }
+    let format_name: Option<str> = Option.None
+    let duration: Option<f64> = Option.None
+    let size_bytes: Option<u64> = Option.None
+    let bit_rate: Option<u64> = Option.None
+    match format_opt {
+        .Some(f) => {
+            format_name = json_string_opt(widevideo.host.codec.json_get(f.clone(), "format_name"))
+            duration = json_num_opt(widevideo.host.codec.json_get(f.clone(), "duration"))
+            size_bytes = json_uint_opt(widevideo.host.codec.json_get(f.clone(), "size"))
+            bit_rate = json_uint_opt(widevideo.host.codec.json_get(f.clone(), "bit_rate"))
+        },
+        .None => (),
+    }
+    .Ok(MediaSummary {
+        format_name: format_name,
+        duration: duration,
+        size_bytes: size_bytes,
+        bit_rate: bit_rate,
+        video: video_info,
+        audio: audio_info,
+    })
+}
+
+pub fn MediaSummary.summary_line(summary: MediaSummary) -> str {
+    let parts: Vec<str> = Vec.new()
+    match summary.video {
+        .Some(v) => {
+            let codec = match v.codec { .Some(c) => c.clone(), .None => "?".clone() }
+            let width = match v.width { .Some(w) => w, .None => 0 }
+            let height = match v.height { .Some(h) => h, .None => 0 }
+            let pix = match v.pix_fmt { .Some(p) => p.clone(), .None => "?".clone() }
+            let rate = match v.avg_frame_rate { .Some(r) => r.clone(), .None => "?".clone() }
+            let frames = match v.nb_frames { .Some(n) => "${n}", .None => "?".clone() }
+            parts.push("video ${codec} ${width}x${height} ${pix} fps=${rate} frames=${frames}")
+        },
+        .None => (),
+    }
+    match summary.audio {
+        .Some(a) => {
+            let codec = match a.codec { .Some(c) => c.clone(), .None => "?".clone() }
+            let rate = match a.sample_rate { .Some(r) => r, .None => 0 }
+            let channels = match a.channels { .Some(c) => c, .None => 0 }
+            parts.push("audio ${codec} ${rate} Hz ${channels} ch")
+        },
+        .None => (),
+    }
+    let duration_text = match summary.duration {
+        .Some(d) => std.text.fmt_f64_fixed(d.clone(), 3),
+        .None => "?".clone(),
+    }
+    let size_text = match summary.size_bytes { .Some(s) => "${s}", .None => "?".clone() }
+    let bitrate_text = match summary.bit_rate { .Some(b) => "${b}", .None => "?".clone() }
+    parts.push("duration=${duration_text}s size=${size_text}B bitrate=${bitrate_text}")
+    join_strs(parts, " | ".clone())
+}
+
+// ---------------------------------------------------------------------------
+// Single-frame stills.
+
+pub struct FrameOptions {
+    pub out: str
+    pub frame: i64
+    pub melt: Option<str>
+    pub width: Option<u32>
+    pub height: Option<u32>
+    pub draft_size: Option<(u32, u32)>
+    pub source_profile: Option<widevideo.core.Profile>
+}
+
+pub fn FrameOptions.new(out: str, frame: i64) -> FrameOptions {
+    FrameOptions {
+        out: out.clone(),
+        frame: frame,
+        melt: Option.None,
+        width: Option.None,
+        height: Option.None,
+        draft_size: Option.None,
+        source_profile: Option.None,
+    }
+}
+
+pub struct FrameResult {
+    pub project: str
+    pub output: str
+    pub frame: i64
+    pub output_bytes: u64
+    pub elapsed_ms: u64
+}
+
+fn stderr_tail_joined(text: str, max_lines: u64) -> str {
+    let lines = std.text.lines(text.clone())
+    let tail: Vec<str> = Vec.new()
+    let i = lines.len()
+    while i > 0 && tail.len() < max_lines {
+        i -= 1
+        let line = lines[i].clone()
+        if std.text.trim(line.clone()).len() > 0 {
+            tail.push(line)
+        }
+    }
+    let ordered: Vec<str> = Vec.new()
+    let j = tail.len()
+    while j > 0 {
+        j -= 1
+        ordered.push(tail[j].clone())
+    }
+    join_strs(ordered, " | ".clone())
+}
+
+fn build_frame_command(
+    runtime: MeltRuntime,
+    profile_file: Option<str>,
+    project_arg: str,
+    out_arg: str,
+    options: FrameOptions,
+) -> std.sys.Command {
+    let cmd = std.sys.command(runtime.program.clone())
+    configure_runtime(mut cmd, runtime.clone())
+    match profile_file.clone() {
+        .Some(path) => {
+            std.sys.arg(mut cmd, "-profile".clone())
+            std.sys.arg(mut cmd, path.clone())
+        },
+        .None => (),
+    }
+    std.sys.arg(mut cmd, project_arg.clone())
+    std.sys.arg(mut cmd, "in=${options.frame}".clone())
+    std.sys.arg(mut cmd, "out=${options.frame}".clone())
+    std.sys.arg(mut cmd, "-consumer".clone())
+    std.sys.arg(mut cmd, "avformat:${out_arg}".clone())
+    std.sys.arg(mut cmd, "vcodec=png".clone())
+    std.sys.arg(mut cmd, "real_time=-1".clone())
+    std.sys.arg(mut cmd, "an=1".clone())
+    if profile_file.is_none() {
+        match options.width {
+            .Some(width) => match options.height {
+                .Some(height) => std.sys.arg(mut cmd, "s=${width}x${height}".clone()),
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    cmd
+}
+
+/// Render a single project frame to a PNG still. When the resolved melt belongs
+/// to a portable MLT runtime, the frame comes from the in-process MLT engine;
+/// otherwise (or on any native failure) this falls back to spawning melt.
+pub fn render_frame_png(
+    project: str,
+    options: FrameOptions,
+) -> Result<FrameResult, widevideo.host.HostError>
+    needs {
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Stdio,
+        widevideo.host.mlt_native.Kernel32,
+        widevideo.host.mlt_native.Mlt,
+        std.Unsafe,
+    } {
+    if options.frame < 0 {
+        return .Err(widevideo.host.HostError.Render("frame must be non-negative".clone()))
+    }
+    if !file_exists(project.clone()) {
+        return .Err(widevideo.host.HostError.Render("project not found: ${project}"))
+    }
+    match parent_path(options.out.clone()) {
+        .Some(parent) => {
+            if parent.len() > 0 {
+                match make_dir_all_host(parent.clone(), "failed to create ${parent}") {
+                    .Ok(()) => (),
+                    .Err(e) => return .Err(e),
+                }
+            }
+        },
+        .None => (),
+    }
+    let melt = resolve_tool(options.melt.clone(), "WIDEVIDEO_MELT", "melt.exe", "melt.exe")
+    let runtime = melt_runtime_for_melt(melt.clone())
+    let project_arg = absolute_for_child(project.clone())
+    let out_arg = absolute_for_child(options.out.clone())
+    match options.width {
+        .Some(width) => match options.height {
+            .Some(height) => {
+                if width == 0 || height == 0 {
+                    return .Err(widevideo.host.HostError.Render("tile width and height must be positive".clone()))
+                }
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    match options.draft_size {
+        .Some(size) => {
+            if size.0 == 0 || size.1 == 0 {
+                return .Err(widevideo.host.HostError.Render("draft width and height must be positive".clone()))
+            }
+            if options.source_profile.is_none() {
+                return .Err(widevideo.host.HostError.Render("draft_size requires the source profile".clone()))
+            }
+        },
+        .None => (),
+    }
+    let requested_size: Option<(u32, u32)> = Option.None
+    match options.draft_size {
+        .Some(size) => requested_size = Option.Some((size.0, size.1)),
+        .None => match options.width {
+            .Some(width) => match options.height {
+                .Some(height) => requested_size = Option.Some((width, height)),
+                .None => (),
+            },
+            .None => (),
+        },
+    }
+    {
+        let began = std.time.Timer.start()
+        let native = widevideo.host.mlt_native.render_frame_png(
+            melt.clone(),
+            project_arg.clone(),
+            options.frame,
+            options.out.clone(),
+            requested_size.clone(),
+        )
+        if native.is_some() {
+            match stat_opt(options.out.clone()) {
+                .Some(st) => {
+                    if st.len > 0 {
+                        return .Ok(FrameResult {
+                            project: project.clone(),
+                            output: options.out.clone(),
+                            frame: options.frame,
+                            output_bytes: st.len,
+                            elapsed_ms: began.elapsed_ms(),
+                        })
+                    }
+                },
+                .None => (),
+            }
+            remove_quiet(options.out.clone())
+        }
+    }
+    let profile_file: Option<str> = Option.None
+    match options.draft_size {
+        .Some(size) => {
+            match options.source_profile {
+                .Some(profile) => {
+                    if size.0 == 0 || size.1 == 0 {
+                        return .Err(widevideo.host.HostError.Render("draft width and height must be positive".clone()))
+                    }
+                    let written = write_draft_profile(profile.clone(), size.0, size.1)
+                    match written {
+                        .Ok(path) => profile_file = Option.Some(path.clone()),
+                        .Err(e) => {
+                            return .Err(io_host("failed to write temporary preview profile", e))
+                        },
+                    }
+                },
+                .None => {
+                    return .Err(widevideo.host.HostError.Render("draft_size requires the source profile".clone()))
+                },
+            }
+        },
+        .None => (),
+    }
+    let began = std.time.Timer.start()
+    let attempt: u32 = 0
+    let done = false
+    let failure: Option<widevideo.host.HostError> = Option.None
+    let output_bytes: u64 = 0
+    while !done && failure.is_none() {
+        attempt += 1
+        let cmd = build_frame_command(
+            runtime.clone(),
+            profile_file.clone(),
+            project_arg.clone(),
+            out_arg.clone(),
+            options.clone(),
+        )
+        match run_capture(cmd) {
+            .Err(e) => {
+                cleanup_profile_file(profile_file.clone())
+                failure = Option.Some(widevideo.host.HostError.Render("failed to launch ${melt}: ${e}"))
+                break
+            },
+            .Ok(output) => {
+                if !exit_success(output.status.clone()) {
+                    cleanup_profile_file(profile_file.clone())
+                    let text = std.text.from_utf8_lossy(output.stderr.view_of())
+                    let tail = stderr_tail_joined(text.clone(), 10)
+                    failure = Option.Some(widevideo.host.HostError.Render("melt failed with ${output.status}: ${tail}"))
+                    break
+                }
+                let len = match stat_opt(options.out.clone()) {
+                    .Some(st) => st.len,
+                    .None => 0,
+                }
+                if len > 0 {
+                    output_bytes = len
+                    done = true
+                } else if attempt < 3 {
+                    continue
+                } else {
+                    cleanup_profile_file(profile_file.clone())
+                    let reason = match stat_opt(options.out.clone()) {
+                        .Some(_) => "melt wrote an empty image: ${options.out}",
+                        .None => "melt reported success but ${options.out} is missing: not found",
+                    }
+                    failure = Option.Some(widevideo.host.HostError.Render("${reason} (after ${attempt} attempts)"))
+                    break
+                }
+            },
+        }
+    }
+    match failure {
+        .Some(err) => return .Err(err.clone()),
+        .None => (),
+    }
+    cleanup_profile_file(profile_file.clone())
+    let elapsed_ms = began.elapsed_ms()
+    .Ok(FrameResult {
+        project: project.clone(),
+        output: options.out.clone(),
+        frame: options.frame,
+        output_bytes: output_bytes,
+        elapsed_ms: elapsed_ms,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Contact sheets.
+
+pub struct ContactSheetOptions {
+    pub out: str
+    pub frames: Vec<i64>
+    pub columns: u64
+    pub tile_width: u32
+    pub tile_height: u32
+    pub melt: Option<str>
+    pub ffmpeg: Option<str>
+    pub ffprobe: Option<str>
+}
+
+pub struct ContactSheetResult {
+    pub project: str
+    pub output: str
+    pub frames: Vec<i64>
+    pub columns: u64
+    pub rows: u64
+    pub tile_width: u32
+    pub tile_height: u32
+    pub sheet_width: u32
+    pub sheet_height: u32
+    pub tiles: u64
+    pub elapsed_ms: u64
+}
+
+fn pad_u64(value: u64, width: u64) -> str {
+    let text = "${value}"
+    let pad = if text.len() < width { width - text.len() } else { 0 }
+    let out = "".clone()
+    for _ in 0..pad {
+        out.push("0".clone())
+    }
+    out.push(text.clone())
+    out
+}
+
+fn tile_name(index: u64) -> str {
+    "tile-${pad_u64(index, 4)}.png"
+}
+
+fn render_contact_sheet_inner(
+    project: str,
+    options: ContactSheetOptions,
+    ffmpeg: str,
+    ffprobe: str,
+    columns: u64,
+    rows: u64,
+    tiles: u64,
+    temp_dir: str,
+    timer: std.time.Timer,
+) -> Result<ContactSheetResult, widevideo.host.HostError>
+    needs {
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Stdio,
+        widevideo.host.mlt_native.Kernel32,
+        widevideo.host.mlt_native.Mlt,
+        std.Unsafe,
+    } {
+    let index: u64 = 0
+    while index < options.frames.len() {
+        let tile_path = join_path(temp_dir.clone(), tile_name(index.clone()))
+        let frame_opts = FrameOptions {
+            out: tile_path.clone(),
+            frame: options.frames[index],
+            melt: options.melt.clone(),
+            width: Option.Some(options.tile_width),
+            height: Option.Some(options.tile_height),
+            draft_size: Option.None,
+            source_profile: Option.None,
+        }
+        match render_frame_png(project.clone(), frame_opts.clone()) {
+            .Ok(_) => (),
+            .Err(e) => {
+                remove_tree_quiet(temp_dir.clone())
+                return .Err(e)
+            },
+        }
+        index += 1
+    }
+    if tiles > options.frames.len() {
+        let last = join_path(temp_dir.clone(), tile_name(options.frames.len() - 1))
+        let pad = options.frames.len()
+        while pad < tiles {
+            let target = join_path(temp_dir.clone(), tile_name(pad.clone()))
+            let copied: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Fs.copy_file(last.clone(), target.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            match copied {
+                .Ok(_) => (),
+                .Err(e) => {
+                    remove_tree_quiet(temp_dir.clone())
+                    return .Err(io_host("failed to pad contact sheet tiles", e))
+                },
+            }
+            pad += 1
+        }
+    }
+    match parent_path(options.out.clone()) {
+        .Some(parent) => {
+            if parent.len() > 0 {
+                match make_dir_all_host(parent.clone(), "failed to create contact-sheet output dir") {
+                    .Ok(()) => (),
+                    .Err(e) => {
+                        remove_tree_quiet(temp_dir.clone())
+                        return .Err(e)
+                    },
+                }
+            }
+        },
+        .None => (),
+    }
+    let pattern = join_path(temp_dir.clone(), "tile-%04d.png".clone())
+    let cmd = std.sys.command(ffmpeg.clone())
+    std.sys.arg(mut cmd, "-y".clone())
+    std.sys.arg(mut cmd, "-hide_banner".clone())
+    std.sys.arg(mut cmd, "-loglevel".clone())
+    std.sys.arg(mut cmd, "error".clone())
+    std.sys.arg(mut cmd, "-framerate".clone())
+    std.sys.arg(mut cmd, "1".clone())
+    std.sys.arg(mut cmd, "-start_number".clone())
+    std.sys.arg(mut cmd, "0".clone())
+    std.sys.arg(mut cmd, "-i".clone())
+    std.sys.arg(mut cmd, pattern.clone())
+    std.sys.arg(mut cmd, "-vf".clone())
+    std.sys.arg(mut cmd, "tile=${columns}x${rows}".clone())
+    std.sys.arg(mut cmd, "-frames:v".clone())
+    std.sys.arg(mut cmd, "1".clone())
+    std.sys.arg(mut cmd, options.out.clone())
+    let ran = run_capture(cmd)
+    match ran {
+        .Err(e) => {
+            remove_tree_quiet(temp_dir.clone())
+            return .Err(widevideo.host.HostError.Render("failed to launch ${ffmpeg}: ${e}"))
+        },
+        .Ok(output) => {
+            if !exit_success(output.status.clone()) {
+                let text = std.text.from_utf8_lossy(output.stderr.view_of())
+                remove_tree_quiet(temp_dir.clone())
+                return .Err(widevideo.host.HostError.Render("ffmpeg contact-sheet tiling failed: ${std.text.trim(text.clone())}"))
+            }
+        },
+    }
+    let output_bytes = match stat_opt(options.out.clone()) {
+        .Some(st) => st.len,
+        .None => {
+            remove_tree_quiet(temp_dir.clone())
+            return .Err(widevideo.host.HostError.Render("ffmpeg reported success but ${options.out} is missing: not found"))
+        },
+    }
+    if output_bytes == 0 {
+        remove_tree_quiet(temp_dir.clone())
+        return .Err(widevideo.host.HostError.Render("ffmpeg wrote an empty contact sheet".clone()))
+    }
+    let sheet_width = options.tile_width * columns.to_u32()
+    let sheet_height = options.tile_height * rows.to_u32()
+    let final_width = sheet_width
+    let final_height = sheet_height
+    let probed = probe_media(ffprobe.clone(), options.out.clone())
+    match probed {
+        .Ok(summary) => {
+            match summary.video {
+                .Some(v) => {
+                    match v.width {
+                        .Some(w) => match v.height {
+                            .Some(h) => {
+                                final_width = w
+                                final_height = h
+                            },
+                            .None => (),
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        },
+        .Err(_) => (),
+    }
+    remove_tree_quiet(temp_dir.clone())
+    .Ok(ContactSheetResult {
+        project: project.clone(),
+        output: options.out.clone(),
+        frames: options.frames.clone(),
+        columns: columns,
+        rows: rows,
+        tile_width: options.tile_width,
+        tile_height: options.tile_height,
+        sheet_width: final_width,
+        sheet_height: final_height,
+        tiles: tiles,
+        elapsed_ms: timer.elapsed_ms(),
+    })
+}
+
+pub fn render_contact_sheet(
+    project: str,
+    options: ContactSheetOptions,
+) -> Result<ContactSheetResult, widevideo.host.HostError>
+    needs {
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Stdio,
+        widevideo.host.mlt_native.Kernel32,
+        widevideo.host.mlt_native.Mlt,
+        std.Unsafe,
+    } {
+    if options.frames.len() == 0 {
+        return .Err(widevideo.host.HostError.Render("contact sheet needs at least one frame".clone()))
+    }
+    if options.columns == 0 {
+        return .Err(widevideo.host.HostError.Render("contact sheet columns must be at least 1".clone()))
+    }
+    if options.tile_width == 0 || options.tile_height == 0 {
+        return .Err(widevideo.host.HostError.Render("contact sheet tile size must be positive".clone()))
+    }
+    if !file_exists(project.clone()) {
+        return .Err(widevideo.host.HostError.Render("project not found: ${project}"))
+    }
+    let timer = std.time.Timer.start()
+    let melt = resolve_tool(options.melt.clone(), "WIDEVIDEO_MELT", "melt.exe", "melt.exe")
+    let ffmpeg = resolve_sibling_tool(options.ffmpeg.clone(), "WIDEVIDEO_FFMPEG", "ffmpeg.exe", melt.clone())
+    let ffprobe = resolve_sibling_tool(options.ffprobe.clone(), "WIDEVIDEO_FFPROBE", "ffprobe.exe", melt.clone())
+    let columns = if options.columns < options.frames.len() { options.columns } else { options.frames.len() }
+    let rows = (options.frames.len() + columns - 1) / columns
+    let tiles = columns * rows
+    let nanos = current_nanos()
+    let temp_dir = join_path(std.sys.temp_dir(), "widevideo-sheet-${std.sys.Process.pid()}-${nanos}".clone())
+    match make_dir_all_host(temp_dir.clone(), "failed to create contact-sheet temp dir") {
+        .Ok(()) => (),
+        .Err(e) => return .Err(e),
+    }
+    let result = render_contact_sheet_inner(
+        project.clone(),
+        options.clone(),
+        ffmpeg.clone(),
+        ffprobe.clone(),
+        columns,
+        rows,
+        tiles,
+        temp_dir.clone(),
+        timer,
+    )
+    remove_tree_quiet(temp_dir.clone())
+    result
+}
+
+
+// ---------------------------------------------------------------------------
+// Media comparison.
+
+pub struct CompareReport {
+    pub reference: MediaSummary
+    pub candidate: MediaSummary
+    pub duration_delta_s: Option<f64>
+    pub resolution_match: bool
+    pub frame_rate_match: bool
+    pub video_frames_match: bool
+    pub video_psnr_db: Option<f64>
+    pub video_psnr_infinite: bool
+    pub identical_file_bytes: bool
+}
+
+fn compute_psnr(
+    ffmpeg: str,
+    reference: str,
+    candidate: str,
+) -> Result<Option<f64>, widevideo.host.HostError> needs { std.sys.Process } {
+    let cmd = std.sys.command(ffmpeg.clone())
+    std.sys.arg(mut cmd, "-hide_banner".clone())
+    std.sys.arg(mut cmd, "-nostats".clone())
+    std.sys.arg(mut cmd, "-i".clone())
+    std.sys.arg(mut cmd, reference.clone())
+    std.sys.arg(mut cmd, "-i".clone())
+    std.sys.arg(mut cmd, candidate.clone())
+    std.sys.arg(mut cmd, "-lavfi".clone())
+    std.sys.arg(mut cmd, "[0:v][1:v]psnr".clone())
+    std.sys.arg(mut cmd, "-f".clone())
+    std.sys.arg(mut cmd, "null".clone())
+    std.sys.arg(mut cmd, "-".clone())
+    let output = match run_capture(cmd) {
+        .Ok(o) => o,
+        .Err(e) => {
+            return .Err(widevideo.host.HostError.Media("failed to launch ${ffmpeg}: ${e}"))
+        },
+    }
+    let text = std.text.from_utf8_lossy(output.stderr.view_of())
+    if !exit_success(output.status.clone()) {
+        return .Ok(Option.None)
+    }
+    let pos = std.text.find_sub_in(text.clone(), 0, text.len(), "average:".clone())
+    match pos {
+        .Some(p) => {
+            let rest = text[p + 8 .. text.len()].clone()
+            let words = std.text.split_whitespace(rest.clone())
+            if words.len() > 0 {
+                match parse_f64_opt(words[0].clone()) {
+                    .Some(v) => {
+                        if v >= 100.0 {
+                            return .Ok(Option.Some(std.f64.INFINITY))
+                        }
+                        return .Ok(Option.Some(v))
+                    },
+                    .None => (),
+                }
+            }
+            .Ok(Option.None)
+        },
+        .None => .Ok(Option.None),
+    }
+}
+
+pub fn compare_media(
+    reference: str,
+    candidate: str,
+    ffmpeg_arg: Option<str>,
+    ffprobe_arg: Option<str>,
+) -> Result<CompareReport, widevideo.host.HostError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !file_exists(reference.clone()) {
+        return .Err(widevideo.host.HostError.Media("file not found: ${reference}"))
+    }
+    if !file_exists(candidate.clone()) {
+        return .Err(widevideo.host.HostError.Media("file not found: ${candidate}"))
+    }
+    let melt = resolve_tool(Option.None, "WIDEVIDEO_MELT", "melt.exe", "melt.exe")
+    let ffprobe = resolve_sibling_tool(ffprobe_arg.clone(), "WIDEVIDEO_FFPROBE", "ffprobe.exe", melt.clone())
+    let ffmpeg = resolve_sibling_tool(ffmpeg_arg.clone(), "WIDEVIDEO_FFMPEG", "ffmpeg.exe", melt.clone())
+    let ref_summary = match probe_media(ffprobe.clone(), reference.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let cand_summary = match probe_media(ffprobe.clone(), candidate.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let duration_delta_s: Option<f64> = Option.None
+    match ref_summary.duration {
+        .Some(a) => match cand_summary.duration {
+            .Some(b) => duration_delta_s = Option.Some(b - a),
+            .None => (),
+        },
+        .None => (),
+    }
+    let resolution_match = match ref_summary.video {
+        .Some(a) => match cand_summary.video {
+            .Some(b) => a.width == b.width && a.height == b.height,
+            .None => false,
+        },
+        .None => cand_summary.video.is_none(),
+    }
+    let frame_rate_match = match ref_summary.video {
+        .Some(a) => match cand_summary.video {
+            .Some(b) => a.avg_frame_rate == b.avg_frame_rate,
+            .None => false,
+        },
+        .None => cand_summary.video.is_none(),
+    }
+    let video_frames_match = match ref_summary.video {
+        .Some(a) => match cand_summary.video {
+            .Some(b) => a.nb_frames == b.nb_frames,
+            .None => false,
+        },
+        .None => cand_summary.video.is_none(),
+    }
+    let identical = false
+    let same_len = false
+    match stat_opt(reference.clone()) {
+        .Some(a) => match stat_opt(candidate.clone()) {
+            .Some(b) => if a.len == b.len { same_len = true },
+            .None => (),
+        },
+        .None => (),
+    }
+    if same_len {
+        match read_quiet(reference.clone()) {
+            .Some(a) => match read_quiet(candidate.clone()) {
+                .Some(b) => if bytes_equal(a.view_of(), b.view_of()) { identical = true },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    let raw_psnr: Option<f64> = Option.None
+    if !identical && ref_summary.video.is_some() && cand_summary.video.is_some() {
+        match compute_psnr(ffmpeg.clone(), reference.clone(), candidate.clone()) {
+            .Ok(opt) => raw_psnr = opt.clone(),
+            .Err(e) => return .Err(e),
+        }
+    }
+    let infinite = identical
+    match raw_psnr {
+        .Some(v) => {
+            if std.f64.is_infinite(v) || v >= 100.0 {
+                infinite = true
+            }
+        },
+        .None => (),
+    }
+    let psnr_db: Option<f64> = Option.None
+    match raw_psnr {
+        .Some(v) => {
+            if std.f64.is_finite(v) && v < 100.0 {
+                psnr_db = Option.Some(v)
+            }
+        },
+        .None => (),
+    }
+    .Ok(CompareReport {
+        reference: ref_summary.clone(),
+        candidate: cand_summary.clone(),
+        duration_delta_s: duration_delta_s,
+        resolution_match: resolution_match,
+        frame_rate_match: frame_rate_match,
+        video_frames_match: video_frames_match,
+        video_psnr_db: psnr_db,
+        video_psnr_infinite: infinite,
+        identical_file_bytes: identical,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Audio peaks, silence and scene detection.
+
+const PEAK_SAMPLE_RATE: u32 = 8000
+pub const MAX_PEAK_BUCKETS: u64 = 4000
+
+pub struct AudioPeaks {
+    pub file: str
+    pub buckets: u64
+    pub duration_s: f64
+    pub peak: f32
+    pub peaks: Vec<f32>
+    pub decode_sample_rate: u32
+}
+
+pub fn extract_audio_peaks(
+    ffmpeg: str,
+    file: str,
+    buckets: u64,
+) -> Result<AudioPeaks, widevideo.host.HostError> needs { std.sys.Process } {
+    if buckets == 0 || buckets > MAX_PEAK_BUCKETS {
+        return .Err(widevideo.host.HostError.Media("bucket count must be between 1 and ${MAX_PEAK_BUCKETS}"))
+    }
+    let cmd = std.sys.command(ffmpeg.clone())
+    std.sys.arg(mut cmd, "-v".clone())
+    std.sys.arg(mut cmd, "error".clone())
+    std.sys.arg(mut cmd, "-i".clone())
+    std.sys.arg(mut cmd, file.clone())
+    std.sys.arg(mut cmd, "-vn".clone())
+    std.sys.arg(mut cmd, "-ac".clone())
+    std.sys.arg(mut cmd, "1".clone())
+    std.sys.arg(mut cmd, "-ar".clone())
+    std.sys.arg(mut cmd, "${PEAK_SAMPLE_RATE}".clone())
+    std.sys.arg(mut cmd, "-f".clone())
+    std.sys.arg(mut cmd, "f32le".clone())
+    std.sys.arg(mut cmd, "pipe:1".clone())
+    let output = match run_capture(cmd) {
+        .Ok(o) => o,
+        .Err(e) => {
+            return .Err(widevideo.host.HostError.Media("failed to launch ${ffmpeg}: ${e}"))
+        },
+    }
+    if !exit_success(output.status.clone()) {
+        let err_text = std.text.from_utf8_lossy(output.stderr.view_of())
+        return .Err(widevideo.host.HostError.Media("ffmpeg peak extraction failed: ${std.text.trim(err_text.clone())}"))
+    }
+    let samples: Vec<f32> = Vec.new()
+    let bytes = output.stdout
+    let idx: u64 = 0
+    while idx + 4 <= bytes.len() {
+        let bits = bytes[idx].to_u32() | (bytes[idx + 1].to_u32() << 8) | (bytes[idx + 2].to_u32() << 16) | (bytes[idx + 3].to_u32() << 24)
+        let v = std.f32.from_bits(bits)
+        let zero: f32 = 0.0
+        if std.f32.is_finite(v) {
+            samples.push(std.f32.abs(v))
+        } else {
+            samples.push(zero)
+        }
+        idx += 4
+    }
+    if samples.len() == 0 {
+        return .Err(widevideo.host.HostError.Media("${file} has no decodable audio samples"))
+    }
+    let total = samples.len()
+    let peaks: Vec<f32> = Vec.new()
+    let overall: f32 = 0.0
+    let bucket: u64 = 0
+    while bucket < buckets {
+        let start = bucket * total / buckets
+        let raw_end = (bucket + 1) * total / buckets
+        let min_end = start + 1
+        let end_candidate = if raw_end > min_end { raw_end } else { min_end }
+        let end = if end_candidate < total { end_candidate } else { total }
+        let peak: f32 = 0.0
+        let k = start
+        while k < end {
+            let v = samples[k]
+            if v > peak {
+                peak = v
+            }
+            k += 1
+        }
+        let clamped = if peak > 1.0 { 1.0 } else { peak }
+        if clamped > overall {
+            overall = clamped
+        }
+        peaks.push(round3_f32(clamped))
+        bucket += 1
+    }
+    .Ok(AudioPeaks {
+        file: file.clone(),
+        buckets: buckets,
+        duration_s: total.to_f64() / 8000.0,
+        peak: overall,
+        peaks: peaks,
+        decode_sample_rate: PEAK_SAMPLE_RATE,
+    })
+}
+
+pub struct StereoLevels {
+    pub file: str
+    pub buckets: u64
+    pub duration_s: f64
+    pub peak: Vec<[f32; 2]>
+    pub rms: Vec<[f32; 2]>
+    pub decode_sample_rate: u32
+}
+
+fn round_level(value: f32) -> f32 {
+    let clamped = std.f32.clamp(value, 0.0, 1.0)
+    round3_f32(clamped)
+}
+
+pub fn extract_audio_levels(
+    ffmpeg: str,
+    file: str,
+    buckets: u64,
+) -> Result<StereoLevels, widevideo.host.HostError> needs { std.sys.Process } {
+    if buckets == 0 || buckets > MAX_PEAK_BUCKETS {
+        return .Err(widevideo.host.HostError.Media("bucket count must be between 1 and ${MAX_PEAK_BUCKETS}"))
+    }
+    let cmd = std.sys.command(ffmpeg.clone())
+    std.sys.arg(mut cmd, "-v".clone())
+    std.sys.arg(mut cmd, "error".clone())
+    std.sys.arg(mut cmd, "-i".clone())
+    std.sys.arg(mut cmd, file.clone())
+    std.sys.arg(mut cmd, "-vn".clone())
+    std.sys.arg(mut cmd, "-ac".clone())
+    std.sys.arg(mut cmd, "2".clone())
+    std.sys.arg(mut cmd, "-ar".clone())
+    std.sys.arg(mut cmd, "${PEAK_SAMPLE_RATE}".clone())
+    std.sys.arg(mut cmd, "-f".clone())
+    std.sys.arg(mut cmd, "f32le".clone())
+    std.sys.arg(mut cmd, "pipe:1".clone())
+    let output = match run_capture(cmd) {
+        .Ok(o) => o,
+        .Err(e) => {
+            return .Err(widevideo.host.HostError.Media("failed to launch ${ffmpeg}: ${e}"))
+        },
+    }
+    if !exit_success(output.status.clone()) {
+        let err_text = std.text.from_utf8_lossy(output.stderr.view_of())
+        return .Err(widevideo.host.HostError.Media("ffmpeg level extraction failed: ${std.text.trim(err_text.clone())}"))
+    }
+    let frames: Vec<[f32; 2]> = Vec.new()
+    let bytes = output.stdout
+    let idx: u64 = 0
+    let zero: f32 = 0.0
+    while idx + 8 <= bytes.len() {
+        let lbits = bytes[idx].to_u32() | (bytes[idx + 1].to_u32() << 8) | (bytes[idx + 2].to_u32() << 16) | (bytes[idx + 3].to_u32() << 24)
+        let rbits = bytes[idx + 4].to_u32() | (bytes[idx + 5].to_u32() << 8) | (bytes[idx + 6].to_u32() << 16) | (bytes[idx + 7].to_u32() << 24)
+        let lraw = std.f32.from_bits(lbits)
+        let rraw = std.f32.from_bits(rbits)
+        let left = if std.f32.is_finite(lraw) { lraw } else { zero }
+        let right = if std.f32.is_finite(rraw) { rraw } else { zero }
+        let frame: [f32; 2] = [left, right]
+        frames.push(frame)
+        idx += 8
+    }
+    if frames.len() == 0 {
+        return .Err(widevideo.host.HostError.Media("${file} has no decodable audio samples"))
+    }
+    let total = frames.len()
+    let peak: Vec<[f32; 2]> = Vec.new()
+    let rms: Vec<[f32; 2]> = Vec.new()
+    let bucket: u64 = 0
+    while bucket < buckets {
+        let start = bucket * total / buckets
+        let raw_end = (bucket + 1) * total / buckets
+        let min_end = start + 1
+        let end_candidate = if raw_end > min_end { raw_end } else { min_end }
+        let end = if end_candidate < total { end_candidate } else { total }
+        let peak_l: f32 = 0.0
+        let peak_r: f32 = 0.0
+        let sum_l: f64 = 0.0
+        let sum_r: f64 = 0.0
+        let k = start
+        while k < end {
+            let frame = frames[k]
+            let al = std.f32.abs(frame[0])
+            let ar = std.f32.abs(frame[1])
+            if al > peak_l {
+                peak_l = al
+            }
+            if ar > peak_r {
+                peak_r = ar
+            }
+            sum_l += frame[0].to_f64() * frame[0].to_f64()
+            sum_r += frame[1].to_f64() * frame[1].to_f64()
+            k += 1
+        }
+        let count = (end - start).to_f64()
+        let pk: [f32; 2] = [round_level(peak_l), round_level(peak_r)]
+        let rm: [f32; 2] = [round_level(std.f64.sqrt(sum_l / count).to_f32()), round_level(std.f64.sqrt(sum_r / count).to_f32())]
+        peak.push(pk)
+        rms.push(rm)
+        bucket += 1
+    }
+    .Ok(StereoLevels {
+        file: file.clone(),
+        buckets: buckets,
+        duration_s: total.to_f64() / 8000.0,
+        peak: peak,
+        rms: rms,
+        decode_sample_rate: PEAK_SAMPLE_RATE,
+    })
+}
+
+pub struct SilenceInterval {
+    pub start_s: f64
+    pub end_s: f64
+    pub duration_s: f64
+}
+
+pub struct SilenceReport {
+    pub noise_db: f64
+    pub min_duration_s: f64
+    pub intervals: Vec<SilenceInterval>
+    pub total_silence_s: f64
+}
+
+pub fn detect_silence(
+    ffmpeg: str,
+    file: str,
+    noise_db: f64,
+    min_duration_s: f64,
+) -> Result<SilenceReport, widevideo.host.HostError> needs { std.sys.Process } {
+    if !std.f64.is_finite(noise_db) || noise_db > 0.0 {
+        return .Err(widevideo.host.HostError.Media("silence threshold must be a negative dB value".clone()))
+    }
+    if !std.f64.is_finite(min_duration_s) || min_duration_s <= 0.0 {
+        return .Err(widevideo.host.HostError.Media("silence minimum duration must be positive".clone()))
+    }
+    let filter = "silencedetect=noise=${std.text.fmt_f64_fixed(noise_db, 1)}dB:d=${std.text.fmt_f64_fixed(min_duration_s, 3)}"
+    let cmd = std.sys.command(ffmpeg.clone())
+    std.sys.arg(mut cmd, "-hide_banner".clone())
+    std.sys.arg(mut cmd, "-nostats".clone())
+    std.sys.arg(mut cmd, "-i".clone())
+    std.sys.arg(mut cmd, file.clone())
+    std.sys.arg(mut cmd, "-af".clone())
+    std.sys.arg(mut cmd, filter.clone())
+    std.sys.arg(mut cmd, "-f".clone())
+    std.sys.arg(mut cmd, "null".clone())
+    std.sys.arg(mut cmd, "-".clone())
+    let output = match run_capture(cmd) {
+        .Ok(o) => o,
+        .Err(e) => {
+            return .Err(widevideo.host.HostError.Media("failed to launch ${ffmpeg}: ${e}"))
+        },
+    }
+    let text = std.text.from_utf8_lossy(output.stderr.view_of())
+    if !exit_success(output.status.clone()) {
+        return .Err(widevideo.host.HostError.Media("ffmpeg silence detection failed: ${std.text.trim(text.clone())}"))
+    }
+    let starts: Vec<f64> = Vec.new()
+    let intervals: Vec<SilenceInterval> = Vec.new()
+    let lines = std.text.lines(text.clone())
+    let li: u64 = 0
+    while li < lines.len() {
+        let line = lines[li].clone()
+        match std.text.find_sub_in(line.clone(), 0, line.len(), "silence_".clone()) {
+            .Some(pos) => {
+                let rest = line[pos .. line.len()].clone()
+                if std.text.starts_with(rest.clone(), "silence_start:".clone()) {
+                    let raw = rest[14 .. rest.len()].clone()
+                    let words = std.text.split_whitespace(std.text.trim(raw.clone()))
+                    if words.len() > 0 {
+                        match parse_f64_opt(words[0].clone()) {
+                            .Some(start) => starts.push(start),
+                            .None => (),
+                        }
+                    }
+                } else if std.text.starts_with(rest.clone(), "silence_end:".clone()) {
+                    let raw = rest[12 .. rest.len()].clone()
+                    let pipe_parts = std.text.split(raw.clone(), "|".clone())
+                    let end_opt: Option<f64> = if pipe_parts.len() > 0 {
+                        parse_f64_opt(std.text.trim(pipe_parts[0].clone()))
+                    } else {
+                        Option.None
+                    }
+                    let duration_opt: Option<f64> = if pipe_parts.len() > 1 {
+                        let colon_parts = std.text.split(pipe_parts[1].clone(), ":".clone())
+                        if colon_parts.len() > 1 {
+                            parse_f64_opt(std.text.trim(colon_parts[1].clone()))
+                        } else {
+                            Option.None
+                        }
+                    } else {
+                        Option.None
+                    }
+                    match end_opt {
+                        .Some(end_val) => {
+                            let start_val: f64 = if starts.len() > 0 {
+                                let sv = starts[starts.len() - 1]
+                                starts.truncate(starts.len() - 1)
+                                sv
+                            } else {
+                                0.0
+                            }
+                            let duration_val = match duration_opt {
+                                .Some(d) => d,
+                                .None => {
+                                    let diff = end_val - start_val
+                                    if diff > 0.0 { diff } else { 0.0 }
+                                },
+                            }
+                            intervals.push(SilenceInterval {
+                                start_s: round3_f64(start_val),
+                                end_s: round3_f64(end_val),
+                                duration_s: round3_f64(duration_val),
+                            })
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        li += 1
+    }
+    let sum: f64 = 0.0
+    let ii: u64 = 0
+    while ii < intervals.len() {
+        sum += intervals[ii].duration_s
+        ii += 1
+    }
+    .Ok(SilenceReport {
+        noise_db: noise_db,
+        min_duration_s: min_duration_s,
+        intervals: intervals,
+        total_silence_s: round3_f64(sum),
+    })
+}
+
+pub struct SceneCut {
+    pub time_s: f64
+    pub score: f64
+}
+
+pub struct SceneReport {
+    pub threshold: f64
+    pub cuts: Vec<SceneCut>
+}
+
+pub fn detect_scenes(
+    ffmpeg: str,
+    file: str,
+    threshold: f64,
+) -> Result<SceneReport, widevideo.host.HostError> needs { std.sys.Process } {
+    if !std.f64.is_finite(threshold) || threshold < 0.0 || threshold > 1.0 {
+        return .Err(widevideo.host.HostError.Media("scene threshold must be between 0 and 1".clone()))
+    }
+    let filter = "select='gt(scene,${std.text.fmt_f64_fixed(threshold, 4)})',metadata=print:file=-"
+    let cmd = std.sys.command(ffmpeg.clone())
+    std.sys.arg(mut cmd, "-hide_banner".clone())
+    std.sys.arg(mut cmd, "-nostats".clone())
+    std.sys.arg(mut cmd, "-loglevel".clone())
+    std.sys.arg(mut cmd, "error".clone())
+    std.sys.arg(mut cmd, "-i".clone())
+    std.sys.arg(mut cmd, file.clone())
+    std.sys.arg(mut cmd, "-vf".clone())
+    std.sys.arg(mut cmd, filter.clone())
+    std.sys.arg(mut cmd, "-an".clone())
+    std.sys.arg(mut cmd, "-f".clone())
+    std.sys.arg(mut cmd, "null".clone())
+    std.sys.arg(mut cmd, "-".clone())
+    let output = match run_capture(cmd) {
+        .Ok(o) => o,
+        .Err(e) => {
+            return .Err(widevideo.host.HostError.Media("failed to launch ${ffmpeg}: ${e}"))
+        },
+    }
+    if !exit_success(output.status.clone()) {
+        let err_text = std.text.from_utf8_lossy(output.stderr.view_of())
+        return .Err(widevideo.host.HostError.Media("ffmpeg scene detection failed: ${std.text.trim(err_text.clone())}"))
+    }
+    let text = std.text.from_utf8_lossy(output.stdout.view_of())
+    let cuts: Vec<SceneCut> = Vec.new()
+    let pending_time: Option<f64> = Option.None
+    let lines = std.text.lines(text.clone())
+    let li: u64 = 0
+    while li < lines.len() {
+        let line = lines[li].clone()
+        match std.text.find_sub_in(line.clone(), 0, line.len(), "pts_time:".clone()) {
+            .Some(pos) => {
+                let rest = line[pos + 9 .. line.len()].clone()
+                let words = std.text.split_whitespace(rest.clone())
+                if words.len() > 0 {
+                    pending_time = parse_f64_opt(words[0].clone())
+                } else {
+                    pending_time = Option.None
+                }
+            },
+            .None => {
+                match std.text.find_sub_in(line.clone(), 0, line.len(), "lavfi.scene_score=".clone()) {
+                    .Some(pos) => {
+                        let rest = std.text.trim(line[pos + 18 .. line.len()].clone())
+                        let score_opt = parse_f64_opt(rest.clone())
+                        let time_opt = pending_time
+                        pending_time = Option.None
+                        match time_opt {
+                            .Some(time_s) => match score_opt {
+                                .Some(score) => {
+                                    cuts.push(SceneCut {
+                                        time_s: round3_f64(time_s),
+                                        score: round3_f64(score),
+                                    })
+                                },
+                                .None => (),
+                            },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+            },
+        }
+        li += 1
+    }
+    .Ok(SceneReport { threshold: threshold, cuts: cuts })
+}
+
+pub struct AnalyzeOptions {
+    pub noise_db: f64
+    pub silence_min_s: f64
+    pub scene_threshold: f64
+}
+
+pub fn AnalyzeOptions.default() -> AnalyzeOptions {
+    AnalyzeOptions {
+        noise_db: -40.0,
+        silence_min_s: 0.5,
+        scene_threshold: 0.3,
+    }
+}
+
+pub struct MediaAnalysis {
+    pub path: str
+    pub summary: MediaSummary
+    pub summary_line: str
+    pub silence: Option<SilenceReport>
+    pub scenes: Option<SceneReport>
+}
+
+pub fn analyze_media(
+    ffmpeg: str,
+    ffprobe: str,
+    file: str,
+    options: AnalyzeOptions,
+) -> Result<MediaAnalysis, widevideo.host.HostError> needs { std.sys.Fs, std.sys.Process } {
+    if !file_exists(file.clone()) {
+        return .Err(widevideo.host.HostError.Media("file not found: ${file}"))
+    }
+    let summary = match probe_media(ffprobe.clone(), file.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let silence: Option<SilenceReport> = Option.None
+    if summary.audio.is_some() {
+        match detect_silence(ffmpeg.clone(), file.clone(), options.noise_db, options.silence_min_s) {
+            .Ok(report) => silence = Option.Some(report.clone()),
+            .Err(e) => return .Err(e),
+        }
+    }
+    let scenes: Option<SceneReport> = Option.None
+    if summary.video.is_some() {
+        match detect_scenes(ffmpeg.clone(), file.clone(), options.scene_threshold) {
+            .Ok(report) => scenes = Option.Some(report.clone()),
+            .Err(e) => return .Err(e),
+        }
+    }
+    let summary_line = MediaSummary.summary_line(summary.clone())
+    .Ok(MediaAnalysis {
+        path: file.clone(),
+        summary: summary.clone(),
+        summary_line: summary_line,
+        silence: silence,
+        scenes: scenes,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Thumbnails.
+
+pub struct ThumbnailResult {
+    pub source: str
+    pub output: str
+    pub at_s: f64
+    pub max_width: u32
+    pub bytes: u64
+    pub elapsed_ms: u64
+}
+
+pub fn extract_thumbnail(
+    ffmpeg: str,
+    file: str,
+    out: str,
+    at_s: f64,
+    max_width: u32,
+) -> Result<ThumbnailResult, widevideo.host.HostError>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !file_exists(file.clone()) {
+        return .Err(widevideo.host.HostError.Media("file not found: ${file}"))
+    }
+    if !std.f64.is_finite(at_s) || at_s < 0.0 {
+        return .Err(widevideo.host.HostError.Media("thumbnail time must be >= 0".clone()))
+    }
+    if max_width < 16 || max_width > 3840 {
+        return .Err(widevideo.host.HostError.Media("thumbnail width must be between 16 and 3840".clone()))
+    }
+    match parent_path(out.clone()) {
+        .Some(parent) => {
+            if parent.len() > 0 {
+                match make_dir_all_host(parent.clone(), "failed to create thumbnail output dir") {
+                    .Ok(()) => (),
+                    .Err(e) => return .Err(e),
+                }
+            }
+        },
+        .None => (),
+    }
+    let timer = std.time.Timer.start()
+    let scale = "scale='min(${max_width},iw)':-2"
+    let cmd = std.sys.command(ffmpeg.clone())
+    std.sys.arg(mut cmd, "-y".clone())
+    std.sys.arg(mut cmd, "-v".clone())
+    std.sys.arg(mut cmd, "error".clone())
+    std.sys.arg(mut cmd, "-ss".clone())
+    std.sys.arg(mut cmd, std.text.fmt_f64_fixed(at_s, 3))
+    std.sys.arg(mut cmd, "-i".clone())
+    std.sys.arg(mut cmd, file.clone())
+    std.sys.arg(mut cmd, "-frames:v".clone())
+    std.sys.arg(mut cmd, "1".clone())
+    std.sys.arg(mut cmd, "-vf".clone())
+    std.sys.arg(mut cmd, scale.clone())
+    std.sys.arg(mut cmd, out.clone())
+    let output = match run_capture(cmd) {
+        .Ok(o) => o,
+        .Err(e) => {
+            return .Err(widevideo.host.HostError.Media("failed to launch ${ffmpeg}: ${e}"))
+        },
+    }
+    if !exit_success(output.status.clone()) {
+        let err_text = std.text.from_utf8_lossy(output.stderr.view_of())
+        return .Err(widevideo.host.HostError.Media("ffmpeg thumbnail failed: ${std.text.trim(err_text.clone())}"))
+    }
+    let bytes = match stat_opt(out.clone()) {
+        .Some(st) => st.len,
+        .None => {
+            return .Err(widevideo.host.HostError.Media("thumbnail ${out} missing: not found"))
+        },
+    }
+    if bytes == 0 {
+        return .Err(widevideo.host.HostError.Media("ffmpeg wrote an empty thumbnail".clone()))
+    }
+    let elapsed_ms = timer.elapsed_ms()
+    .Ok(ThumbnailResult {
+        source: file.clone(),
+        output: out.clone(),
+        at_s: at_s,
+        max_width: max_width,
+        bytes: bytes,
+        elapsed_ms: elapsed_ms,
+    })
+}
