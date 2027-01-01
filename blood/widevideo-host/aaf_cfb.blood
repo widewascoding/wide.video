@@ -1,0 +1,1009 @@
+namespace widevideo.host.aaf_cfb
+
+// Microsoft Compound File Binary (MS-CFB) container: the structured-storage
+// format AAF files live in (also called OLE2 / "AAF 4K" for version 4).
+// Port of crates/widevideo-host/src/aaf/cfb.rs.
+//
+// The writer always emits version 4 files (4096-byte sectors, 64-byte mini
+// sectors, 4096-byte mini-stream cutoff). The reader accepts both version 3 and
+// version 4.
+
+const FREESECT: u32 = 0xFFFFFFFF
+const ENDOFCHAIN: u32 = 0xFFFFFFFE
+const FATSECT: u32 = 0xFFFFFFFD
+const DIFSECT: u32 = 0xFFFFFFFC
+const NOSTREAM: u32 = 0xFFFFFFFF
+
+const TYPE_STORAGE: u8 = 1
+const TYPE_STREAM: u8 = 2
+const TYPE_ROOT: u8 = 5
+const RED: u8 = 0
+const BLACK: u8 = 1
+
+const SECTOR: u64 = 4096
+const MINI_SECTOR: u64 = 64
+const MINI_CUTOFF: u64 = 4096
+const ENTRIES_PER_SECTOR: u64 = 32
+const FAT_PER_SECTOR: u64 = 1024
+const HEADER_DIFAT_SLOTS: u64 = 109
+
+const BYTE_ZERO: u8 = 0
+const BYTE_FF: u8 = 255
+const BYTE_D0: u8 = 0xD0
+const BYTE_CF: u8 = 0xCF
+const BYTE_11: u8 = 0x11
+const BYTE_E0: u8 = 0xE0
+const BYTE_A1: u8 = 0xA1
+const BYTE_B1: u8 = 0xB1
+const BYTE_1A: u8 = 0x1A
+const BYTE_E1: u8 = 0xE1
+const U16_ZERO: u16 = 0
+const U16_FFFE: u16 = 0xFFFE
+const U32_ZERO: u32 = 0
+const U64_MASK32: u64 = 0xFFFFFFFF
+
+pub enum Child {
+    Storage(Storage)
+    Stream(Vec<u8>)
+}
+
+/// A directory entry of a compound file: a storage (folder) or a stream (file).
+pub struct Storage {
+    pub name: str
+    pub clsid: Vec<u8>
+    /// Child storages and streams in MS-CFB order (shorter UTF-16 name first,
+    /// then upper-cased UTF-16 code units).
+    children: Vec<(str, Child)>
+}
+
+struct SortKey {
+    len: u64
+    upper: Vec<u16>
+}
+
+fn char_is_forbidden(ch: std.text.Char) -> bool {
+    ch == 47 || ch == 92 || ch == 58 || ch == 33 || ch < 0x20
+}
+
+/// MS-CFB 2.6.4 ordering: shorter UTF-16 names first, then upper-cased UTF-16
+/// code units (a code point whose upper-case form is not a single character is
+/// compared unchanged).
+fn sort_key(name: str) -> SortKey {
+    let full = std.utf16.utf8_to_utf16(name.clone())
+    let len = full.len()
+    let upper: Vec<u16> = Vec.new()
+    for ch in name.clone().chars() {
+        let one = ""
+        std.text.push_scalar(mut one, ch)
+        let up = std.text.upper(one.clone())
+        let up_count: u64 = 0
+        for _ in up.clone().chars() {
+            up_count = up_count + 1
+        }
+        let units: Vec<u16> = Vec.new()
+        if up_count == 1 {
+            std.utf16.utf8_to_utf16_into(up.clone(), mut units)
+        } else {
+            std.utf16.utf8_to_utf16_into(one.clone(), mut units)
+        }
+        if units.len() == 0 {
+            units.push(U16_ZERO)
+        }
+        for i in 0..units.len() {
+            upper.push(units[i])
+        }
+    }
+    SortKey { len: len, upper: upper.clone() }
+}
+
+fn cmp_keys(a: SortKey, b: SortKey) -> std.Ordering {
+    if a.len < b.len {
+        return std.Ordering.Less
+    }
+    if a.len > b.len {
+        return std.Ordering.Greater
+    }
+    let n = if a.upper.len() < b.upper.len() { a.upper.len() } else { b.upper.len() }
+    for i in 0..n {
+        if a.upper[i] < b.upper[i] {
+            return std.Ordering.Less
+        }
+        if a.upper[i] > b.upper[i] {
+            return std.Ordering.Greater
+        }
+    }
+    if a.upper.len() < b.upper.len() {
+        std.Ordering.Less
+    } else if a.upper.len() > b.upper.len() {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+fn check_name(name: str) -> Result<(), str> {
+    let units = std.utf16.utf8_to_utf16(name.clone()).len()
+    if units == 0 || units > 31 {
+        return .Err("structured storage name ${std.text.fmt_quoted(name.clone())} must be 1-31 characters")
+    }
+    let bad: bool = false
+    for ch in name.clone().chars() {
+        if char_is_forbidden(ch) {
+            bad = true
+        }
+    }
+    if bad {
+        return .Err("structured storage name ${std.text.fmt_quoted(name.clone())} contains a forbidden character")
+    }
+    .Ok(())
+}
+
+pub fn Storage.new(name: str, clsid: Vec<u8>) -> Storage {
+    Storage {
+        name: name.clone(),
+        clsid: clsid.clone(),
+        children: Vec.new(),
+    }
+}
+
+/// Insertion position for a new child name; Err on an invalid or duplicate
+/// (case-insensitive) name.
+fn Storage.position(s: Storage, name: str) -> Result<u64, str> {
+    check_name(name.clone())?
+    let key = sort_key(name.clone())
+    for index in 0..s.children.len() {
+        let existing = s.children[index].0.clone()
+        if std.text.eq_ignore_ascii_case(existing.clone(), name.clone()) {
+            return .Err("${std.text.fmt_quoted(name.clone())} already exists in storage ${std.text.fmt_quoted(s.name.clone())}")
+        }
+        if cmp_keys(key, sort_key(existing.clone())) == std.Ordering.Less {
+            return .Ok(index)
+        }
+    }
+    .Ok(s.children.len())
+}
+
+pub fn Storage.add_storage(mut s: Storage, storage: Storage) -> Result<(), str> {
+    let index = Storage.position(s.clone(), storage.name.clone())?
+    s.children.insert(index, (storage.name.clone(), Child.Storage(storage.clone()))) ?? ()
+    .Ok(())
+}
+
+pub fn Storage.add_stream(mut s: Storage, name: str, data: Vec<u8>) -> Result<(), str> {
+    let index = Storage.position(s.clone(), name.clone())?
+    s.children.insert(index, (name.clone(), Child.Stream(data.clone()))) ?? ()
+    .Ok(())
+}
+
+pub fn Storage.storage(s: Storage, name: str) -> Option<Storage> {
+    for i in 0..s.children.len() {
+        let n = s.children[i].0.clone()
+        if std.text.eq_ignore_ascii_case(n, name.clone()) {
+            match s.children[i].1.clone() {
+                Child.Storage(inner) => return Option.Some(inner.clone()),
+                Child.Stream(_) => (),
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn Storage.stream(s: Storage, name: str) -> Option<Vec<u8>> {
+    for i in 0..s.children.len() {
+        let n = s.children[i].0.clone()
+        if std.text.eq_ignore_ascii_case(n, name.clone()) {
+            match s.children[i].1.clone() {
+                Child.Stream(data) => return Option.Some(data.clone()),
+                Child.Storage(_) => (),
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn Storage.children(s: Storage) -> Vec<(str, Child)> {
+    s.children.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Writer
+// ---------------------------------------------------------------------------
+
+struct Entry {
+    name: str
+    kind: u8
+    clsid: Vec<u8>
+    data: Vec<u8>
+    left: u32
+    right: u32
+    child: u32
+    color: u8
+    start: u32
+    size: u64
+}
+
+fn zero16() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for _ in 0..16 {
+        out.push(BYTE_ZERO)
+    }
+    out.clone()
+}
+
+fn Entry.new(name: str, kind: u8, clsid: Vec<u8>, data: Vec<u8>) -> Entry {
+    Entry {
+        name: name.clone(),
+        kind: kind,
+        clsid: clsid.clone(),
+        data: data.clone(),
+        left: NOSTREAM,
+        right: NOSTREAM,
+        child: NOSTREAM,
+        color: BLACK,
+        // MS-CFB 2.6.3: a storage's start sector is zero (streams and the
+        // root set their own below).
+        start: if kind == TYPE_STORAGE { U32_ZERO } else { ENDOFCHAIN },
+        size: 0,
+    }
+}
+
+fn Entry.pack(e: Entry) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(128, BYTE_ZERO)
+    let units = std.utf16.utf8_to_utf16(e.name.clone())
+    let count = if units.len() < 31 { units.len() } else { 31 }
+    for i in 0..count {
+        out.put_u16_le(i * 2, units[i])
+    }
+    let name_len = ((count + 1) * 2).to_u16()
+    out.put_u16_le(64, name_len)
+    out[66] = e.kind
+    out[67] = e.color
+    out.put_u32_le(68, e.left)
+    out.put_u32_le(72, e.right)
+    out.put_u32_le(76, e.child)
+    // 80..96 clsid; 96..100 state bits, 100..116 creation/modified times
+    for i in 0..e.clsid.len() {
+        if i < 16 {
+            out[80 + i] = e.clsid[i]
+        }
+    }
+    out.put_u32_le(116, e.start)
+    out.put_u64_le(120, e.size)
+    out.clone()
+}
+
+fn unused_entry() -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(128, BYTE_ZERO)
+    out[67] = RED
+    for i in 68..80 {
+        out[i] = BYTE_FF
+    }
+    out.clone()
+}
+
+fn div_ceil(a: u64, b: u64) -> u64 {
+    if a % b == 0 {
+        a / b
+    } else {
+        a / b + 1
+    }
+}
+
+fn depth_of(count: u64) -> u64 {
+    let depth: u64 = 0
+    let one: u64 = 1
+    while (one << depth) - 1 < count {
+        depth = depth + 1
+    }
+    depth
+}
+
+fn build_tree_part(
+    mut entries: Vec<Entry>,
+    ids: Vec<u64>,
+    from: u64,
+    to: u64,
+    level: u64,
+    total_depth: u64,
+    full: bool,
+) -> u32 {
+    if from >= to {
+        return NOSTREAM
+    }
+    let middle = from + (to - from) / 2
+    let id = ids[middle]
+    let left = build_tree_part(mut entries, ids, from, middle, level + 1, total_depth, full)
+    let right = build_tree_part(mut entries, ids, middle + 1, to, level + 1, total_depth, full)
+    entries[id].left = left
+    entries[id].right = right
+    entries[id].color = if !full && level == total_depth - 1 { RED } else { BLACK }
+    id.to_u32()
+}
+
+/// Link sorted entry ids as a balanced binary tree. Nodes on an incomplete
+/// last level are red, which keeps every root-to-leaf path at the same black
+/// height. Returns the root id.
+fn build_tree(mut entries: Vec<Entry>, ids: Vec<u64>) -> u32 {
+    if ids.len() == 0 {
+        return NOSTREAM
+    }
+    let total_depth = depth_of(ids.len())
+    let one: u64 = 1
+    let full = ((one << total_depth) - 1) == ids.len()
+    build_tree_part(mut entries, ids, 0, ids.len(), 0, total_depth, full)
+}
+
+fn walk_entries(storage: Storage, index: u64, mut entries: Vec<Entry>) -> Result<(), str> {
+    if entries.len() > 0x007FFFF0 {
+        return .Err("compound file has too many directory entries".clone())
+    }
+    let ids: Vec<u64> = Vec.new()
+    let child_list = storage.children.clone()
+    for i in 0..child_list.len() {
+        let name = child_list[i].0.clone()
+        match child_list[i].1.clone() {
+            Child.Storage(s) => {
+                entries.push(Entry.new(s.name.clone(), TYPE_STORAGE, s.clsid.clone(), Vec.new()))
+                let id = entries.len() - 1
+                ids.push(id)
+                walk_entries(s.clone(), id, mut entries)?
+            }
+            Child.Stream(data) => {
+                entries.push(Entry.new(name.clone(), TYPE_STREAM, zero16(), data.clone()))
+                ids.push(entries.len() - 1)
+            }
+        }
+    }
+    let tree = build_tree(mut entries, ids)
+    entries[index].child = tree
+    .Ok(())
+}
+
+fn chain(mut fat: Vec<u32>, first: u64, count: u64) {
+    for offset in 0..count {
+        fat[first + offset] = if offset + 1 < count {
+            (first + offset + 1).to_u32()
+        } else {
+            ENDOFCHAIN
+        }
+    }
+}
+
+/// Serialize root as a version 4 compound file whose root CLSID is
+/// root.clsid (the AAF SDK uses the "AAF 4K" signature there).
+pub fn write(root: Storage) -> Result<Vec<u8>, str> {
+    let entries: Vec<Entry> = Vec.new()
+    entries.push(Entry.new("Root Entry".clone(), TYPE_ROOT, root.clsid.clone(), Vec.new()))
+    walk_entries(root.clone(), 0, mut entries)?
+
+    // Small streams go to the mini stream; the rest to regular sectors.
+    let mini: Vec<u8> = Vec.new()
+    let minifat: Vec<u32> = Vec.new()
+    let big: Vec<u64> = Vec.new()
+    for index in 0..entries.len() {
+        if entries[index].kind != TYPE_STREAM {
+            continue
+        }
+        let size = entries[index].data.len()
+        entries[index].size = size
+        if size == 0 {
+            entries[index].start = ENDOFCHAIN
+        } else if size < MINI_CUTOFF {
+            let count = div_ceil(size, MINI_SECTOR)
+            let start = minifat.len().to_u32()
+            entries[index].start = start
+            for step in 1..count {
+                minifat.push(start + step.to_u32())
+            }
+            minifat.push(ENDOFCHAIN)
+            for b in 0..entries[index].data.len() {
+                mini.push(entries[index].data[b])
+            }
+            let padded = div_ceil(mini.len(), MINI_SECTOR) * MINI_SECTOR
+            mini.resize_u8(padded, BYTE_ZERO)
+        } else {
+            big.push(index)
+        }
+    }
+    let dir_sectors = div_ceil(entries.len(), ENTRIES_PER_SECTOR)
+    let minifat_sectors = div_ceil(minifat.len() * 4, SECTOR)
+    let mini_sectors = div_ceil(mini.len(), SECTOR)
+    let big_sectors: u64 = 0
+    for bi in 0..big.len() {
+        big_sectors = big_sectors + div_ceil(entries[big[bi]].data.len(), SECTOR)
+    }
+    let data_sectors = dir_sectors + minifat_sectors + mini_sectors + big_sectors
+    let fat_sectors: u64 = 1
+    let difat_sectors: u64 = 0
+    while true {
+        let need = div_ceil(data_sectors + fat_sectors + difat_sectors, FAT_PER_SECTOR)
+        let over = if need > HEADER_DIFAT_SLOTS { need - HEADER_DIFAT_SLOTS } else { 0 }
+        let need_difat = div_ceil(over, FAT_PER_SECTOR - 1)
+        if need == fat_sectors && need_difat == difat_sectors {
+            break
+        }
+        fat_sectors = need
+        difat_sectors = need_difat
+        if fat_sectors > 8000000 {
+            return .Err("compound file is too large".clone())
+        }
+    }
+    let total = fat_sectors + difat_sectors + data_sectors
+    let fat: Vec<u32> = Vec.filled(fat_sectors * FAT_PER_SECTOR, FREESECT)
+    let position: u64 = 0
+    let fat_ids: Vec<u32> = Vec.new()
+    for s in position..position + fat_sectors {
+        fat_ids.push(s.to_u32())
+    }
+    for i in 0..fat_ids.len() {
+        fat[fat_ids[i].to_u64()] = FATSECT
+    }
+    position = position + fat_sectors
+    let difat_ids: Vec<u32> = Vec.new()
+    for s in position..position + difat_sectors {
+        difat_ids.push(s.to_u32())
+    }
+    for i in 0..difat_ids.len() {
+        fat[difat_ids[i].to_u64()] = DIFSECT
+    }
+    position = position + difat_sectors
+
+    let dir_start = position
+    chain(mut fat, position, dir_sectors)
+    position = position + dir_sectors
+    let minifat_start: u32 = if minifat_sectors > 0 {
+        let start = position
+        chain(mut fat, position, minifat_sectors)
+        position = position + minifat_sectors
+        start.to_u32()
+    } else {
+        ENDOFCHAIN
+    }
+    if mini_sectors > 0 {
+        entries[0].start = position.to_u32()
+        entries[0].size = mini.len()
+        chain(mut fat, position, mini_sectors)
+        position = position + mini_sectors
+    } else {
+        entries[0].start = ENDOFCHAIN
+        entries[0].size = 0
+    }
+    for bi in 0..big.len() {
+        let index = big[bi]
+        let count = div_ceil(entries[index].data.len(), SECTOR)
+        entries[index].start = position.to_u32()
+        chain(mut fat, position, count)
+        position = position + count
+    }
+    if position != total {
+        return .Err("internal error: compound file sector accounting drifted".clone())
+    }
+
+    // Header sector.
+    let out: Vec<u8> = Vec.with_capacity((total + 1) * SECTOR)
+    out.push(BYTE_D0)
+    out.push(BYTE_CF)
+    out.push(BYTE_11)
+    out.push(BYTE_E0)
+    out.push(BYTE_A1)
+    out.push(BYTE_B1)
+    out.push(BYTE_1A)
+    out.push(BYTE_E1)
+    for i in 0..root.clsid.len() {
+        out.push(root.clsid[i])
+    }
+    out.push_u16_le(0x003E) // minor version 3.62
+    out.push_u16_le(4) // major version 4
+    out.push_u16_le(0xFFFE) // little endian
+    out.push_u16_le(12) // sector shift: 4096-byte sectors
+    out.push_u16_le(6) // mini sector shift: 64 bytes
+    for _ in 0..6 {
+        out.push(BYTE_ZERO)
+    }
+    out.push_u32_le(0) // number of directory sectors (0 for version 4)
+    out.push_u32_le(fat_sectors.to_u32())
+    out.push_u32_le(dir_start.to_u32())
+    out.push_u32_le(0) // transaction signature
+    out.push_u32_le(MINI_CUTOFF.to_u32())
+    out.push_u32_le(minifat_start)
+    out.push_u32_le(minifat_sectors.to_u32())
+    let first_difat_id = if difat_ids.len() > 0 { difat_ids[0] } else { ENDOFCHAIN }
+    out.push_u32_le(first_difat_id)
+    out.push_u32_le(difat_sectors.to_u32())
+    for slot in 0..HEADER_DIFAT_SLOTS {
+        let id = if slot < fat_ids.len() { fat_ids[slot] } else { FREESECT }
+        out.push_u32_le(id)
+    }
+    out.resize_u8(SECTOR, BYTE_ZERO)
+
+    // FAT sectors.
+    for i in 0..fat.len() {
+        out.push_u32_le(fat[i])
+    }
+    // DIFAT sectors list the FAT sectors past the 109 header slots.
+    for number in 0..difat_ids.len() {
+        let start = HEADER_DIFAT_SLOTS + number * (FAT_PER_SECTOR - 1)
+        for slot in 0..FAT_PER_SECTOR - 1 {
+            let at = start + slot
+            let id = if at < fat_ids.len() { fat_ids[at] } else { FREESECT }
+            out.push_u32_le(id)
+        }
+        let following = if number + 1 < difat_ids.len() { difat_ids[number + 1] } else { ENDOFCHAIN }
+        out.push_u32_le(following)
+    }
+    // Directory sectors.
+    for i in 0..entries.len() {
+        let packed = Entry.pack(entries[i].clone())
+        for b in 0..packed.len() {
+            out.push(packed[b])
+        }
+    }
+    for _ in entries.len()..dir_sectors * ENTRIES_PER_SECTOR {
+        let unused = unused_entry()
+        for b in 0..unused.len() {
+            out.push(unused[b])
+        }
+    }
+    // Mini FAT. Unused slots past the last used mini sector must be FREESECT:
+    // readers such as pyaaf2 derive the mini stream size from the last
+    // non-free slot.
+    for i in 0..minifat.len() {
+        out.push_u32_le(minifat[i])
+    }
+    for _ in minifat.len()..minifat_sectors * FAT_PER_SECTOR {
+        out.push_u32_le(FREESECT)
+    }
+    // Mini stream.
+    for i in 0..mini.len() {
+        out.push(mini[i])
+    }
+    let mini_pad = mini_sectors * SECTOR - mini.len()
+    for _ in 0..mini_pad {
+        out.push(BYTE_ZERO)
+    }
+    // Large streams.
+    for bi in 0..big.len() {
+        let index = big[bi]
+        let data_len = entries[index].data.len()
+        for b in 0..data_len {
+            out.push(entries[index].data[b])
+        }
+        let padded = div_ceil(data_len, SECTOR) * SECTOR
+        let pad = padded - data_len
+        for _ in 0..pad {
+            out.push(BYTE_ZERO)
+        }
+    }
+    let sectors_total = total + 1
+    if out.len() != sectors_total * SECTOR {
+        return .Err("internal error: compound file length ${out.len()} does not match $sectors_total sectors")
+    }
+    .Ok(out.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Reader
+// ---------------------------------------------------------------------------
+
+fn u16_at(data: [u8], at: u64) -> Option<u16> {
+    if at + 2 > data.len() {
+        return Option.None
+    }
+    Option.Some(data[at].to_u16() | (data[at + 1].to_u16() << 8))
+}
+
+fn u32_at(data: [u8], at: u64) -> Option<u32> {
+    if at + 4 > data.len() {
+        return Option.None
+    }
+    Option.Some(
+        data[at].to_u32()
+            | (data[at + 1].to_u32() << 8)
+            | (data[at + 2].to_u32() << 16)
+            | (data[at + 3].to_u32() << 24),
+    )
+}
+
+fn u64_at(data: [u8], at: u64) -> Option<u64> {
+    if at + 8 > data.len() {
+        return Option.None
+    }
+    Option.Some(
+        data[at].to_u64()
+            | (data[at + 1].to_u64() << 8)
+            | (data[at + 2].to_u64() << 16)
+            | (data[at + 3].to_u64() << 24)
+            | (data[at + 4].to_u64() << 32)
+            | (data[at + 5].to_u64() << 40)
+            | (data[at + 6].to_u64() << 48)
+            | (data[at + 7].to_u64() << 56),
+    )
+}
+
+fn header_u16(data: [u8], at: u64, message: str) -> Result<u16, str> {
+    match u16_at(data, at) {
+        Option.Some(v) => .Ok(v),
+        Option.None => .Err(message.clone()),
+    }
+}
+
+fn header_u32(data: [u8], at: u64, message: str) -> Result<u32, str> {
+    match u32_at(data, at) {
+        Option.Some(v) => .Ok(v),
+        Option.None => .Err(message.clone()),
+    }
+}
+
+struct DirEntry {
+    name: str
+    kind: u8
+    left: u32
+    right: u32
+    child: u32
+    clsid: Vec<u8>
+    start: u32
+    size: u64
+}
+
+struct ReadCtx {
+    fat: Vec<u32>
+    minifat: Vec<u32>
+    mini: Vec<u8>
+    cutoff: u64
+    sector: u64
+    mini_sector: u64
+}
+
+fn append_sector(bytes: [u8], sector: u64, id: u32, mut out: Vec<u8>) -> Result<(), str> {
+    let start = (id.to_u64() + 1) * sector
+    if start + sector > bytes.len() {
+        return .Err("compound file sector ${id} is outside the file")
+    }
+    for i in start..start + sector {
+        out.push(bytes[i])
+    }
+    .Ok(())
+}
+
+fn read_sector_chain(
+    bytes: [u8],
+    sector: u64,
+    fat: Vec<u32>,
+    first: u32,
+    max_len: Option<u64>,
+) -> Result<Vec<u8>, str> {
+    let out: Vec<u8> = Vec.new()
+    let current: u32 = first
+    let guard: u64 = 0
+    while current != ENDOFCHAIN && current != FREESECT {
+        let cu = current.to_u64()
+        if cu >= fat.len() {
+            return .Err("compound file chain points to sector ${current} beyond the FAT")
+        }
+        let next = fat[cu]
+        append_sector(bytes, sector, current, mut out)?
+        match max_len {
+            Option.Some(limit) => {
+                if out.len() >= limit {
+                    break
+                }
+            }
+            Option.None => (),
+        }
+        current = next
+        guard = guard + 1
+        if guard > fat.len() {
+            return .Err("compound file sector chain loops".clone())
+        }
+    }
+    .Ok(out.clone())
+}
+
+fn stream_bytes(entry: DirEntry, ctx: ReadCtx, bytes: [u8]) -> Result<Vec<u8>, str> {
+    if entry.size == 0 {
+        return .Ok(Vec.new())
+    }
+    let size = entry.size
+    let data: Vec<u8> = Vec.new()
+    if size < ctx.cutoff && entry.kind == TYPE_STREAM {
+        let current: u32 = entry.start
+        let guard: u64 = 0
+        while current != ENDOFCHAIN && current != FREESECT {
+            let index = current.to_u64()
+            if index >= ctx.minifat.len() {
+                return .Err("compound file mini-stream chain is out of range".clone())
+            }
+            let next = ctx.minifat[index]
+            let start = index * ctx.mini_sector
+            if start + ctx.mini_sector > ctx.mini.len() {
+                return .Err("compound file mini stream is truncated".clone())
+            }
+            for i in start..start + ctx.mini_sector {
+                data.push(ctx.mini[i])
+            }
+            current = next
+            guard = guard + 1
+            if guard > ctx.minifat.len() || data.len() >= size {
+                break
+            }
+        }
+    } else {
+        let chain_data = read_sector_chain(bytes, ctx.sector, ctx.fat.clone(), entry.start, Option.Some(size))?
+        for i in 0..chain_data.len() {
+            data.push(chain_data[i])
+        }
+    }
+    if data.len() < size {
+        return .Err("compound file stream ${std.text.fmt_quoted(entry.name.clone())} is truncated (${data.len()} of $size bytes)")
+    }
+    if data.len() > size {
+        data.truncate(size)
+    }
+    .Ok(data.clone())
+}
+
+fn collect_siblings(entries: Vec<DirEntry>, root_child: u32) -> Result<Vec<u32>, str> {
+    let out: Vec<u32> = Vec.new()
+    let stack: Vec<(u32, u64)> = Vec.new()
+    stack.push((root_child, 0))
+    while stack.len() > 0 {
+        let item = match stack.try_pop() {
+            Option.Some(v) => v,
+            Option.None => break,
+        }
+        let id = item.0
+        let depth = item.1
+        if id == NOSTREAM || id == FREESECT {
+            continue
+        }
+        if depth > 128 {
+            return .Err("compound file sibling tree is too deep".clone())
+        }
+        if id.to_u64() >= entries.len() {
+            return .Err("compound file sibling id out of range".clone())
+        }
+        out.push(id)
+        let entry = entries[id.to_u64()].clone()
+        stack.push((entry.left, depth + 1))
+        stack.push((entry.right, depth + 1))
+        if out.len() > entries.len() {
+            return .Err("compound file sibling tree loops".clone())
+        }
+    }
+    .Ok(out.clone())
+}
+
+fn build_storage(
+    entries: Vec<DirEntry>,
+    id: u32,
+    ctx: ReadCtx,
+    bytes: [u8],
+    depth: u64,
+) -> Result<Storage, str> {
+    if depth > 128 {
+        return .Err("compound file directory tree is too deep".clone())
+    }
+    if id.to_u64() >= entries.len() {
+        return .Err("compound file directory id out of range".clone())
+    }
+    let entry = entries[id.to_u64()].clone()
+    let storage = Storage.new(entry.name.clone(), entry.clsid.clone())
+    let siblings = collect_siblings(entries.clone(), entry.child)?
+    for si in 0..siblings.len() {
+        let child_id = siblings[si]
+        let child = entries[child_id.to_u64()].clone()
+        if child.kind == TYPE_STORAGE {
+            let nested = build_storage(entries.clone(), child_id, ctx.clone(), bytes, depth + 1)?
+            storage.children.push((nested.name.clone(), Child.Storage(nested.clone())))
+        } else if child.kind == TYPE_STREAM {
+            let data = stream_bytes(child.clone(), ctx.clone(), bytes)?
+            storage.children.push((child.name.clone(), Child.Stream(data.clone())))
+        }
+    }
+    storage.children.sort_by { a, b =>
+        cmp_keys(sort_key(a.0.clone()), sort_key(b.0.clone()))
+    }
+    .Ok(storage.clone())
+}
+
+/// Parse a compound file into its directory tree with every stream
+/// materialised. Accepts version 3 (512-byte sectors) and version 4
+/// (4096-byte sectors).
+pub fn read(bytes: [u8]) -> Result<Storage, str> {
+    if bytes.len() < 512
+        || bytes[0] != BYTE_D0
+        || bytes[1] != BYTE_CF
+        || bytes[2] != BYTE_11
+        || bytes[3] != BYTE_E0
+        || bytes[4] != BYTE_A1
+        || bytes[5] != BYTE_B1
+        || bytes[6] != BYTE_1A
+        || bytes[7] != BYTE_E1
+    {
+        return .Err("not a compound file (bad signature)".clone())
+    }
+    let major = header_u16(bytes, 26, "truncated compound file header".clone())?
+    if u16_at(bytes, 28) != Option.Some(U16_FFFE) {
+        return .Err("compound file is big-endian or corrupt".clone())
+    }
+    let sector_shift = header_u16(bytes, 30, "truncated header".clone())?.to_u64()
+    let mini_shift = header_u16(bytes, 32, "truncated header".clone())?.to_u64()
+    let supported = (major == 3 && sector_shift == 9 && mini_shift == 6)
+        || (major == 4 && sector_shift == 12 && mini_shift == 6)
+    if !supported {
+        return .Err("unsupported compound file version $major (sector shift $sector_shift, mini shift $mini_shift)")
+    }
+    let sector: u64 = 1 << sector_shift
+    let mini_sector: u64 = 1 << mini_shift
+    let cutoff = header_u32(bytes, 56, "truncated header".clone())?.to_u64()
+    let num_fat = header_u32(bytes, 44, "truncated header".clone())?.to_u64()
+    let first_dir = header_u32(bytes, 48, "truncated header".clone())?
+    let first_minifat = header_u32(bytes, 60, "truncated header".clone())?
+    let num_minifat = header_u32(bytes, 64, "truncated header".clone())?.to_u64()
+    let first_difat = header_u32(bytes, 68, "truncated header".clone())?
+    let num_difat = header_u32(bytes, 72, "truncated header".clone())?.to_u64()
+    if bytes.len() < sector {
+        return .Err("truncated compound file".clone())
+    }
+
+    // DIFAT: 109 ids in the header, then the DIFAT sector chain.
+    let fat_ids: Vec<u32> = Vec.with_capacity(num_fat)
+    for slot in 0..HEADER_DIFAT_SLOTS {
+        let id = header_u32(bytes, 76 + slot * 4, "truncated header".clone())?
+        if id != FREESECT && id != ENDOFCHAIN {
+            fat_ids.push(id)
+        }
+    }
+    let per_difat = sector / 4 - 1
+    let next_difat: u32 = first_difat
+    let seen_difat: u64 = 0
+    while next_difat != ENDOFCHAIN && next_difat != FREESECT && seen_difat < num_difat {
+        let block: Vec<u8> = Vec.new()
+        append_sector(bytes, sector, next_difat, mut block)?
+        for slot in 0..per_difat {
+            let id = match u32_at(block.view_of(), slot * 4) {
+                Option.Some(v) => v,
+                Option.None => return .Err("truncated DIFAT sector".clone()),
+            }
+            if id != FREESECT && id != ENDOFCHAIN {
+                fat_ids.push(id)
+            }
+        }
+        next_difat = match u32_at(block.view_of(), per_difat * 4) {
+            Option.Some(v) => v,
+            Option.None => return .Err("truncated DIFAT sector".clone()),
+        }
+        seen_difat = seen_difat + 1
+    }
+    if fat_ids.len() < num_fat || num_fat == 0 {
+        return .Err("compound file lists $num_fat FAT sectors but only ${fat_ids.len()} DIFAT entries resolve")
+    }
+    fat_ids.truncate(num_fat)
+    let fat: Vec<u32> = Vec.with_capacity(num_fat * (sector / 4))
+    for i in 0..fat_ids.len() {
+        let block: Vec<u8> = Vec.new()
+        append_sector(bytes, sector, fat_ids[i], mut block)?
+        let chunks = block.len() / 4
+        for c in 0..chunks {
+            let v = match u32_at(block.view_of(), c * 4) {
+                Option.Some(v) => v,
+                Option.None => U32_ZERO,
+            }
+            fat.push(v)
+        }
+    }
+
+    let dir_bytes = read_sector_chain(bytes, sector, fat.clone(), first_dir, Option.None)?
+    let entries: Vec<DirEntry> = Vec.new()
+    let dir_chunks = dir_bytes.len() / 128
+    for ci in 0..dir_chunks {
+        let base = ci * 128
+        let name_len = match u16_at(dir_bytes.view_of(), base + 64) {
+            Option.Some(v) => v.to_u64(),
+            Option.None => 0,
+        }
+        let half = name_len / 2
+        let units: u64 = 0
+        if half > 1 {
+            units = half - 1
+        }
+        if units > 31 {
+            units = 31
+        }
+        let name_units: Vec<u16> = Vec.new()
+        for ui in 0..units {
+            let b0 = dir_bytes[base + ui * 2].to_u16()
+            let b1 = dir_bytes[base + ui * 2 + 1].to_u16()
+            name_units.push(b0 | (b1 << 8))
+        }
+        let clsid: Vec<u8> = Vec.new()
+        for b in 80..96 {
+            clsid.push(dir_bytes[base + b])
+        }
+        let size_raw = match u64_at(dir_bytes.view_of(), base + 120) {
+            Option.Some(v) => v,
+            Option.None => 0,
+        }
+        let left = match u32_at(dir_bytes.view_of(), base + 68) {
+            Option.Some(v) => v,
+            Option.None => NOSTREAM,
+        }
+        let right = match u32_at(dir_bytes.view_of(), base + 72) {
+            Option.Some(v) => v,
+            Option.None => NOSTREAM,
+        }
+        let child = match u32_at(dir_bytes.view_of(), base + 76) {
+            Option.Some(v) => v,
+            Option.None => NOSTREAM,
+        }
+        let start = match u32_at(dir_bytes.view_of(), base + 116) {
+            Option.Some(v) => v,
+            Option.None => ENDOFCHAIN,
+        }
+        let size = if major == 3 {
+            size_raw & U64_MASK32
+        } else {
+            size_raw
+        }
+        entries.push(DirEntry {
+            name: std.utf16.utf16_to_utf8_lossy(name_units.view_of()),
+            kind: dir_bytes[base + 66],
+            left: left,
+            right: right,
+            child: child,
+            clsid: clsid.clone(),
+            start: start,
+            size: size,
+        })
+    }
+    if entries.len() == 0 || entries[0].kind != TYPE_ROOT {
+        return .Err("compound file has no root directory entry".clone())
+    }
+
+    // Mini FAT and the mini stream kept in the root entry.
+    let minifat: Vec<u32> = Vec.new()
+    if num_minifat > 0 && first_minifat != ENDOFCHAIN && first_minifat != FREESECT {
+        let raw = read_sector_chain(
+            bytes,
+            sector,
+            fat.clone(),
+            first_minifat,
+            Option.Some(num_minifat * sector),
+        )?
+        let max_chunks = num_minifat * (sector / 4)
+        let chunks = raw.len() / 4
+        let take = if chunks < max_chunks { chunks } else { max_chunks }
+        for c in 0..take {
+            let v = match u32_at(raw.view_of(), c * 4) {
+                Option.Some(v) => v,
+                Option.None => U32_ZERO,
+            }
+            minifat.push(v)
+        }
+    }
+    let mini: Vec<u8> = Vec.new()
+    if entries[0].size > 0 && entries[0].start != ENDOFCHAIN && entries[0].start != FREESECT {
+        let data = read_sector_chain(
+            bytes,
+            sector,
+            fat.clone(),
+            entries[0].start,
+            Option.Some(entries[0].size),
+        )?
+        let limit = entries[0].size
+        let take = if data.len() < limit { data.len() } else { limit }
+        for i in 0..take {
+            mini.push(data[i])
+        }
+    }
+
+    let ctx = ReadCtx {
+        fat: fat.clone(),
+        minifat: minifat.clone(),
+        mini: mini.clone(),
+        cutoff: cutoff,
+        sector: sector,
+        mini_sector: mini_sector,
+    }
+    build_storage(entries.clone(), 0, ctx.clone(), bytes, 0)
+}

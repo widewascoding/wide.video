@@ -1,0 +1,195 @@
+namespace widevideo.host.aaf_cfb
+
+// Ports of the cfb.rs unit tests.
+
+fn bytes_repeated(n: u64, value: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for _ in 0..n {
+        out.push(value)
+    }
+    out.clone()
+}
+
+fn single(value: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(value)
+    out.clone()
+}
+
+fn must_ok(r: Result<(), str>) {
+    if r.is_err() {
+        assert false
+    }
+}
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn hex_lower(n: u64) -> str {
+    if n == 0 {
+        return "0".clone()
+    }
+    let digits = "0123456789abcdef".clone()
+    let stack: Vec<u64> = Vec.new()
+    let x: u64 = n
+    while x > 0 {
+        stack.push(x % 16)
+        x = x / 16
+    }
+    let out = ""
+    while stack.len() > 0 {
+        let d = match stack.try_pop() {
+            Option.Some(v) => v,
+            Option.None => 0,
+        }
+        let b = std.text.byte(digits.clone(), d)
+        std.text.push_byte(mut out, b)
+    }
+    out.clone()
+}
+
+fn require_storage(s: Storage, name: str) -> Storage {
+    match s.storage(name.clone()) {
+        Option.Some(v) => v.clone(),
+        Option.None => {
+            assert false
+            Storage.new("".clone(), Vec.new())
+        }
+    }
+}
+
+fn require_stream(s: Storage, name: str) -> Vec<u8> {
+    match s.stream(name.clone()) {
+        Option.Some(v) => v.clone(),
+        Option.None => {
+            assert false
+            Vec.new()
+        }
+    }
+}
+
+test "version4_round_trip_preserves_tree_and_bytes" {
+    let root = sample_with_reference()
+    let bytes = write(root.clone()).value()?
+    assert bytes.len() % SECTOR == 0
+    assert bytes[0] == BYTE_D0
+    assert bytes[1] == BYTE_CF
+    assert bytes[2] == BYTE_11
+    assert bytes[3] == BYTE_E0
+    assert bytes[4] == BYTE_A1
+    assert bytes[5] == BYTE_B1
+    assert bytes[6] == BYTE_1A
+    assert bytes[7] == BYTE_E1
+    let major = match u16_at(bytes.view_of(), 26) {
+        Option.Some(v) => v,
+        Option.None => U16_ZERO,
+    }
+    assert major == 4
+    let shift = match u16_at(bytes.view_of(), 30) {
+        Option.Some(v) => v,
+        Option.None => U16_ZERO,
+    }
+    assert shift == 12
+
+    let back = read(bytes.view_of()).value()?
+    assert back.name == "Root Entry"
+    let clsid1 = bytes_repeated(16, 1)
+    assert bytes_equal(back.clsid.view_of(), clsid1.view_of())
+    let header = require_storage(back.clone(), "Header-2".clone())
+    let clsid2 = bytes_repeated(16, 2)
+    assert bytes_equal(header.clsid.view_of(), clsid2.view_of())
+    let props = require_stream(header.clone(), "properties".clone())
+    let expected_props = bytes_repeated(100, 7)
+    assert bytes_equal(props.view_of(), expected_props.view_of())
+    let big = require_stream(header.clone(), "big".clone())
+    let expected_big = bytes_repeated(10000, 9)
+    assert bytes_equal(big.view_of(), expected_big.view_of())
+    assert require_stream(header.clone(), "empty".clone()).len() == 0
+    let meta = require_storage(back.clone(), "MetaDictionary-1".clone())
+    for index in 0..40 {
+        let name = "Items{"
+        name.push(hex_lower(index))
+        name.push("}")
+        let child = require_storage(meta.clone(), name.clone())
+        let data = require_stream(child.clone(), "properties".clone())
+        let expected = std.bytes.of_str("item-$index".clone())
+        assert bytes_equal(data.view_of(), expected.view_of())
+    }
+    let ref_stream = require_stream(back.clone(), "referenced properties".clone())
+    let expected_refs: Vec<u8> = Vec.new()
+    let c4c: u8 = 0x4C
+    expected_refs.push(c4c)
+    for _ in 0..6 {
+        expected_refs.push(BYTE_ZERO)
+    }
+    assert bytes_equal(ref_stream.view_of(), expected_refs.view_of())
+    assert back.storage("missing".clone()).is_none()
+}
+
+fn sample_with_reference() -> Storage {
+    let root = Storage.new("Root Entry".clone(), bytes_repeated(16, 1))
+    let s1 = Storage.new("Header-2".clone(), bytes_repeated(16, 2))
+    must_ok(Storage.add_stream(mut s1, "properties".clone(), bytes_repeated(100, 7)))
+    must_ok(Storage.add_stream(mut s1, "big".clone(), bytes_repeated(10000, 9)))
+    must_ok(Storage.add_stream(mut s1, "empty".clone(), Vec.new()))
+    must_ok(Storage.add_storage(mut root, s1.clone()))
+    let s2 = Storage.new("MetaDictionary-1".clone(), bytes_repeated(16, 3))
+    for index in 0..40 {
+        let name = "Items{"
+        name.push(hex_lower(index))
+        name.push("}")
+        let child = Storage.new(name.clone(), bytes_repeated(16, 4))
+        let data = "item-${index}"
+        must_ok(Storage.add_stream(mut child, "properties".clone(), std.bytes.of_str(data.clone())))
+        must_ok(Storage.add_storage(mut s2, child.clone()))
+    }
+    must_ok(Storage.add_storage(mut root, s2.clone()))
+    let refs: Vec<u8> = Vec.new()
+    let c4c: u8 = 0x4C
+    refs.push(c4c)
+    for _ in 0..6 {
+        refs.push(BYTE_ZERO)
+    }
+    must_ok(Storage.add_stream(mut root, "referenced properties".clone(), refs.clone()))
+    root
+}
+
+test "rejects_bad_names_and_non_compound_data" {
+    let root = Storage.new("Root Entry".clone(), bytes_repeated(16, 0))
+    let one = single(1)
+    let bad1 = Storage.add_stream(mut root, "bad/name".clone(), one.clone())
+    assert bad1.is_err()
+    let bad2 = Storage.add_stream(mut root, "".clone(), one.clone())
+    assert bad2.is_err()
+    let long_name = std.text.repeat("x".clone(), 32)
+    let bad3 = Storage.add_stream(mut root, long_name.clone(), one.clone())
+    assert bad3.is_err()
+    must_ok(Storage.add_stream(mut root, "dup".clone(), one.clone()))
+    let two = bytes_repeated(1, 2)
+    let bad4 = Storage.add_stream(mut root, "DUP".clone(), two.clone())
+    assert bad4.is_err()
+    let wrote = write(root.clone())
+    assert wrote.is_ok()
+    let bad_data = std.bytes.of_str("not a compound file".clone())
+    assert read(bad_data.view_of()).is_err()
+    let sample_root = sample_with_reference()
+    let bytes = write(sample_root.clone()).value()?
+    let ten: u8 = 10
+    bytes[30] = ten
+    assert read(bytes.view_of()).is_err()
+    // Truncated file: sectors are missing.
+    let short: Vec<u8> = Vec.new()
+    for i in 0..SECTOR * 3 {
+        short.push(bytes[i])
+    }
+    assert read(short.view_of()).is_err()
+}
