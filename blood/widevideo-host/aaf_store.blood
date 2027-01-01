@@ -1,0 +1,2092 @@
+namespace widevideo.host.aaf_store
+
+// AAF objects in structured storage (the AAF stored format): every object is
+// a storage whose CLSID is its class AUID and whose "properties" stream lists
+// (pid, stored form, size) then the values. Strong references are child
+// storages; vectors and sets of them keep a "<name> index" stream. Weak
+// references name the target by its key and by an entry of the root's
+// "referenced properties" table (the property-id path of the target set).
+// Port of crates/widevideo-host/src/aaf/store.rs.
+
+pub const SF_DATA: u16 = 0x82
+pub const SF_DATA_STREAM: u16 = 0x42
+pub const SF_STRONG: u16 = 0x22
+pub const SF_STRONG_VECTOR: u16 = 0x32
+pub const SF_STRONG_SET: u16 = 0x3A
+pub const SF_WEAK: u16 = 0x02
+pub const SF_WEAK_VECTOR: u16 = 0x12
+pub const SF_WEAK_SET: u16 = 0x1A
+
+const BYTE_ORDER_LE: u8 = 0x4C
+const PROPERTY_VERSION: u8 = 0x20
+const BYTE_ZERO: u8 = 0
+const BYTE_ONE: u8 = 1
+const U16_ZERO: u16 = 0
+const U32_MAX: u32 = 0xFFFFFFFF
+const SF_DATA_SET: u16 = 0xDA
+const MAX_DEPTH: u64 = 128
+const MAX_OBJECTS: u64 = 2000000
+const MAX_COLLECTION: u32 = 1000000
+
+// Property ids used by the classes this module reads and writes (AAF
+// Object Specification local tags).
+pub const PID_ROOT_META_DICTIONARY: u16 = 0x0001
+pub const PID_ROOT_HEADER: u16 = 0x0002
+pub const PID_META_CLASS_DEFINITIONS: u16 = 0x0003
+pub const PID_META_TYPE_DEFINITIONS: u16 = 0x0004
+pub const PID_META_IDENTIFICATION: u16 = 0x0005
+pub const PID_META_NAME: u16 = 0x0006
+pub const PID_CLASS_PARENT: u16 = 0x0008
+pub const PID_CLASS_PROPERTIES: u16 = 0x0009
+pub const PID_CLASS_IS_CONCRETE: u16 = 0x000A
+pub const PID_PROP_TYPE: u16 = 0x000B
+pub const PID_PROP_IS_OPTIONAL: u16 = 0x000C
+pub const PID_PROP_LOCAL_ID: u16 = 0x000D
+pub const PID_PROP_IS_UNIQUE: u16 = 0x000E
+pub const PID_TYPEDEF_SIZE: u16 = 0x000F
+pub const PID_TYPEDEF_IS_SIGNED: u16 = 0x0010
+pub const PID_TYPEDEF_REFERENCED_TYPE: u16 = 0x0011
+pub const PID_TYPEDEF_TARGET_SET: u16 = 0x0013
+pub const PID_TYPEDEF_ELEMENT_COUNT: u16 = 0x0018
+pub const PID_TYPEDEF_ELEMENT_TYPE: u16 = 0x0019
+pub const PID_TYPEDEF_ELEMENT_NAMES: u16 = 0x0015
+pub const PID_TYPEDEF_ELEMENT_VALUES: u16 = 0x0016
+pub const PID_TYPEDEF_MEMBER_TYPES: u16 = 0x001C
+pub const PID_TYPEDEF_MEMBER_NAMES: u16 = 0x001D
+pub const PID_TYPEDEF_RENAMED_TYPE: u16 = 0x001E
+pub const PID_TYPEDEF_CHAR_SIZE: u16 = 0x0101
+pub const PID_BYTE_ORDER: u16 = 0x3B01
+pub const PID_LAST_MODIFIED: u16 = 0x3B02
+pub const PID_CONTENT: u16 = 0x3B03
+pub const PID_DICTIONARY: u16 = 0x3B04
+pub const PID_VERSION: u16 = 0x3B05
+pub const PID_IDENTIFICATION_LIST: u16 = 0x3B06
+pub const PID_OBJECT_MODEL_VERSION: u16 = 0x3B07
+pub const PID_OPERATIONAL_PATTERN: u16 = 0x3B09
+pub const PID_COMPANY_NAME: u16 = 0x3C01
+pub const PID_PRODUCT_NAME: u16 = 0x3C02
+pub const PID_PRODUCT_VERSION: u16 = 0x3C03
+pub const PID_PRODUCT_VERSION_STRING: u16 = 0x3C04
+pub const PID_PRODUCT_ID: u16 = 0x3C05
+pub const PID_DATE: u16 = 0x3C06
+pub const PID_PLATFORM: u16 = 0x3C08
+pub const PID_GENERATION_AUID: u16 = 0x3C09
+pub const PID_MOBS: u16 = 0x1901
+pub const PID_OPERATION_DEFINITIONS: u16 = 0x2603
+pub const PID_PARAMETER_DEFINITIONS: u16 = 0x2604
+pub const PID_DATA_DEFINITIONS: u16 = 0x2605
+pub const PID_CONTAINER_DEFINITIONS: u16 = 0x2608
+pub const PID_INTERPOLATION_DEFINITIONS: u16 = 0x2609
+pub const PID_IDENTIFICATION: u16 = 0x1B01
+pub const PID_NAME: u16 = 0x1B02
+pub const PID_OPDEF_DATA_DEFINITION: u16 = 0x1E01
+pub const PID_OPDEF_IS_TIME_WARP: u16 = 0x1E02
+pub const PID_OPDEF_NUMBER_INPUTS: u16 = 0x1E07
+pub const PID_OPDEF_PARAMETERS_DEFINED: u16 = 0x1E09
+pub const PID_MOB_ID: u16 = 0x4401
+pub const PID_MOB_NAME: u16 = 0x4402
+pub const PID_SLOTS: u16 = 0x4403
+pub const PID_MOB_LAST_MODIFIED: u16 = 0x4404
+pub const PID_MOB_CREATION_TIME: u16 = 0x4405
+pub const PID_MOB_USER_COMMENTS: u16 = 0x4406
+pub const PID_USAGE_CODE: u16 = 0x4408
+pub const PID_ESSENCE_DESCRIPTION: u16 = 0x4701
+pub const PID_SLOT_ID: u16 = 0x4801
+pub const PID_SLOT_NAME: u16 = 0x4802
+pub const PID_SEGMENT: u16 = 0x4803
+pub const PID_PHYSICAL_TRACK_NUMBER: u16 = 0x4804
+pub const PID_EDIT_RATE: u16 = 0x4B01
+pub const PID_ORIGIN: u16 = 0x4B02
+pub const PID_DATA_DEFINITION: u16 = 0x0201
+pub const PID_LENGTH: u16 = 0x0202
+pub const PID_COMPONENTS: u16 = 0x1001
+pub const PID_SOURCE_ID: u16 = 0x1101
+pub const PID_SOURCE_MOB_SLOT_ID: u16 = 0x1102
+pub const PID_START_TIME: u16 = 0x1201
+pub const PID_TC_START: u16 = 0x1501
+pub const PID_TC_FPS: u16 = 0x1502
+pub const PID_TC_DROP: u16 = 0x1503
+pub const PID_OPERATION_GROUP: u16 = 0x1801
+pub const PID_CUT_POINT: u16 = 0x1802
+pub const PID_OPERATION: u16 = 0x0B01
+pub const PID_INPUT_SEGMENTS: u16 = 0x0B02
+pub const PID_PARAMETERS: u16 = 0x0B03
+pub const PID_PARAMETER_DEFINITION: u16 = 0x4C01
+pub const PID_CONSTANT_VALUE: u16 = 0x4D01
+pub const PID_TAG_NAME: u16 = 0x5001
+pub const PID_TAG_VALUE: u16 = 0x5003
+pub const PID_LOCATOR: u16 = 0x2F01
+pub const PID_SAMPLE_RATE: u16 = 0x3001
+pub const PID_FILE_LENGTH: u16 = 0x3002
+pub const PID_CONTAINER_FORMAT: u16 = 0x3004
+pub const PID_STORED_HEIGHT: u16 = 0x3202
+pub const PID_STORED_WIDTH: u16 = 0x3203
+pub const PID_FRAME_LAYOUT: u16 = 0x320C
+pub const PID_VIDEO_LINE_MAP: u16 = 0x320D
+pub const PID_IMAGE_ASPECT_RATIO: u16 = 0x320E
+pub const PID_COMPONENT_WIDTH: u16 = 0x3301
+pub const PID_HORIZONTAL_SUBSAMPLING: u16 = 0x3302
+pub const PID_QUANTIZATION_BITS: u16 = 0x3D01
+pub const PID_AUDIO_SAMPLING_RATE: u16 = 0x3D03
+pub const PID_CHANNELS: u16 = 0x3D07
+pub const PID_WAVE_SUMMARY: u16 = 0x3801
+pub const PID_URL_STRING: u16 = 0x4001
+
+// ---------------------------------------------------------------------------
+// Byte helpers
+// ---------------------------------------------------------------------------
+
+fn u16_le(data: [u8], at: u64) -> u16 {
+    if at + 2 > data.len() {
+        return U16_ZERO
+    }
+    data[at].to_u16() | (data[at + 1].to_u16() << 8)
+}
+
+fn u32_le(data: [u8], at: u64) -> u32 {
+    if at + 4 > data.len() {
+        return 0u32
+    }
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+}
+
+fn u64_le(data: [u8], at: u64) -> u64 {
+    if at + 8 > data.len() {
+        return 0u64
+    }
+    data[at].to_u64()
+        | (data[at + 1].to_u64() << 8)
+        | (data[at + 2].to_u64() << 16)
+        | (data[at + 3].to_u64() << 24)
+        | (data[at + 4].to_u64() << 32)
+        | (data[at + 5].to_u64() << 40)
+        | (data[at + 6].to_u64() << 48)
+        | (data[at + 7].to_u64() << 56)
+}
+
+fn i32_le(data: [u8], at: u64) -> i64 {
+    u32_le(data, at).to_i32().to_i64()
+}
+
+fn hex_prefixed4(n: u16) -> str {
+    let out = "0x"
+    std.text.push_hex_u64(mut out, n.to_u64(), 4)
+    out.clone()
+}
+
+fn cmp_u16(a: u16, b: u16) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AUIDs
+// ---------------------------------------------------------------------------
+
+/// Parse an xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx AUID/GUID into its stored
+/// (GUID little-endian) 16 bytes.
+pub fn parse_auid(text: str) -> Result<Vec<u8>, str> {
+    let hex: Vec<u8> = Vec.new()
+    let dashes: u64 = 0
+    for ch in text.clone().chars() {
+        if ch == 45 {
+            dashes = dashes + 1
+            continue
+        }
+        if ch >= 48 && ch <= 57 {
+            hex.push((ch - 48).to_u8())
+        } else if ch >= 97 && ch <= 102 {
+            hex.push((ch - 97 + 10).to_u8())
+        } else if ch >= 65 && ch <= 70 {
+            hex.push((ch - 65 + 10).to_u8())
+        } else {
+            return .Err("invalid AUID ${std.text.fmt_quoted(text.clone())}")
+        }
+    }
+    if hex.len() != 32 || dashes != 4 {
+        return .Err("invalid AUID ${std.text.fmt_quoted(text.clone())}")
+    }
+    let raw: Vec<u8> = Vec.filled(16, BYTE_ZERO)
+    for index in 0..16 {
+        raw[index] = hex[index * 2] * 16 + hex[index * 2 + 1]
+    }
+    // Data1 (4 bytes), Data2 (2), Data3 (2) are stored little-endian.
+    let out: Vec<u8> = Vec.filled(16, BYTE_ZERO)
+    out[0] = raw[3]
+    out[1] = raw[2]
+    out[2] = raw[1]
+    out[3] = raw[0]
+    out[4] = raw[5]
+    out[5] = raw[4]
+    out[6] = raw[7]
+    out[7] = raw[6]
+    for i in 8..16 {
+        out[i] = raw[i]
+    }
+    .Ok(out.clone())
+}
+
+/// Format stored AUID bytes as a GUID text in the canonical form used by the
+/// baseline tables.
+pub fn auid_text(auid: Vec<u8>) -> str {
+    let raw: Vec<u8> = Vec.filled(16, BYTE_ZERO)
+    raw[0] = auid[3]
+    raw[1] = auid[2]
+    raw[2] = auid[1]
+    raw[3] = auid[0]
+    raw[4] = auid[5]
+    raw[5] = auid[4]
+    raw[6] = auid[7]
+    raw[7] = auid[6]
+    for i in 8..16 {
+        raw[i] = auid[i]
+    }
+    let out = ""
+    for index in 0..16 {
+        if index == 4 || index == 6 || index == 8 || index == 10 {
+            std.text.push(mut out, "-".clone())
+        }
+        std.text.push_hex_u64(mut out, raw[index].to_u64(), 2)
+    }
+    out.clone()
+}
+
+/// A constant AUID from a table definition string.
+pub fn auid_of(text: str) -> Vec<u8> {
+    match parse_auid(text.clone()) {
+        .Ok(v) => v.clone(),
+        .Err(_) => Vec.filled(16, BYTE_ZERO),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Object graph
+// ---------------------------------------------------------------------------
+
+/// One AAF object: its class AUID and property values.
+@derive(Eq)
+pub struct Obj {
+    pub class: Vec<u8>
+    pub props: Vec<(u16, Value)>
+}
+
+/// A property value. Data holds the encoded bytes of a scalar, string,
+/// record or array property.
+@derive(Eq)
+pub enum Value {
+    Data(Vec<u8>)
+    Strong(Obj)
+    StrongVec(Vec<Obj>)
+    StrongSet(Vec<Obj>)
+    Weak { path: Vec<u16>, key: Vec<u8> }
+    WeakVec { path: Vec<u16>, keys: Vec<Vec<u8>> }
+    Stream(Vec<u8>)
+}
+
+pub fn Obj.new(class_name: str) -> Result<Obj, str> {
+    let def = match widevideo.host.aaf_tables.class_by_name(class_name.clone()) {
+        Option.Some(d) => d.clone(),
+        Option.None => return .Err("unknown AAF class $class_name"),
+    }
+    if !def.concrete {
+        return .Err("AAF class $class_name is abstract")
+    }
+    .Ok(Obj { class: auid_of(def.auid.clone()), props: Vec.new() })
+}
+
+pub fn Obj.with_class(class: Vec<u8>) -> Obj {
+    Obj { class: class.clone(), props: Vec.new() }
+}
+
+pub fn Obj.class_name(obj: Obj) -> Option<str> {
+    widevideo.host.aaf_tables.class_name_by_auid(auid_text(obj.class.clone()))
+}
+
+pub fn Obj.is_a(obj: Obj, base: str) -> bool {
+    match Obj.class_name(obj.clone()) {
+        Option.Some(name) => model_is_a(name, base.clone()),
+        Option.None => false,
+    }
+}
+
+pub fn Obj.put(mut obj: Obj, pid: u16, value: Value) {
+    let found: bool = false
+    for i in 0..obj.props.len() {
+        if obj.props[i].0 == pid {
+            obj.props[i] = (pid, value.clone())
+            found = true
+            break
+        }
+    }
+    if !found {
+        obj.props.push((pid, value.clone()))
+    }
+}
+
+pub fn Obj.put_data(mut obj: Obj, pid: u16, data: Vec<u8>) {
+    Obj.put(mut obj, pid, Value.Data(data.clone()))
+}
+
+pub fn Obj.put_text(mut obj: Obj, pid: u16, text: str) {
+    Obj.put(mut obj, pid, Value.Data(enc_text(text.clone())))
+}
+
+pub fn Obj.put_u32(mut obj: Obj, pid: u16, value: u32) {
+    Obj.put(mut obj, pid, Value.Data(enc_u32(value)))
+}
+
+pub fn Obj.put_i64(mut obj: Obj, pid: u16, value: i64) {
+    Obj.put(mut obj, pid, Value.Data(enc_i64(value)))
+}
+
+pub fn Obj.put_bool(mut obj: Obj, pid: u16, value: bool) {
+    Obj.put(mut obj, pid, Value.Data(enc_bool_value(value)))
+}
+
+pub fn Obj.put_rational(mut obj: Obj, pid: u16, num: i64, den: i64) {
+    Obj.put(mut obj, pid, Value.Data(enc_rational(num, den)))
+}
+
+pub fn Obj.put_auid(mut obj: Obj, pid: u16, auid: Vec<u8>) {
+    Obj.put(mut obj, pid, Value.Data(auid.clone()))
+}
+
+pub fn Obj.get(obj: Obj, pid: u16) -> Option<Value> {
+    for i in 0..obj.props.len() {
+        if obj.props[i].0 == pid {
+            return Option.Some(obj.props[i].1.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn Obj.data(obj: Obj, pid: u16) -> Option<Vec<u8>> {
+    match Obj.get(obj.clone(), pid) {
+        Option.Some(v) => match v {
+            Value.Data(d) => Option.Some(d.clone()),
+            _ => Option.None,
+        },
+        Option.None => Option.None,
+    }
+}
+
+pub fn Obj.strong(obj: Obj, pid: u16) -> Option<Obj> {
+    match Obj.get(obj.clone(), pid) {
+        Option.Some(v) => match v {
+            Value.Strong(o) => Option.Some(o.clone()),
+            _ => Option.None,
+        },
+        Option.None => Option.None,
+    }
+}
+
+/// Members of a strong vector or set (empty when absent).
+pub fn Obj.objs(obj: Obj, pid: u16) -> Vec<Obj> {
+    match Obj.get(obj.clone(), pid) {
+        Option.Some(v) => match v {
+            Value.StrongVec(items) => items.clone(),
+            Value.StrongSet(items) => items.clone(),
+            _ => Vec.new(),
+        },
+        Option.None => Vec.new(),
+    }
+}
+
+pub fn Obj.u8(obj: Obj, pid: u16) -> Option<u8> {
+    match Obj.data(obj.clone(), pid) {
+        Option.Some(d) => if d.len() > 0 { Option.Some(d[0]) } else { Option.None },
+        Option.None => Option.None,
+    }
+}
+
+pub fn Obj.u16(obj: Obj, pid: u16) -> Option<u16> {
+    match Obj.data(obj.clone(), pid) {
+        Option.Some(d) => if d.len() >= 2 { Option.Some(u16_le(d.view_of(), 0)) } else { Option.None },
+        Option.None => Option.None,
+    }
+}
+
+pub fn Obj.u32(obj: Obj, pid: u16) -> Option<u32> {
+    match Obj.data(obj.clone(), pid) {
+        Option.Some(d) => if d.len() >= 4 { Option.Some(u32_le(d.view_of(), 0)) } else { Option.None },
+        Option.None => Option.None,
+    }
+}
+
+pub fn Obj.i64(obj: Obj, pid: u16) -> Option<i64> {
+    let d = match Obj.data(obj.clone(), pid) {
+        Option.Some(v) => v.clone(),
+        Option.None => return Option.None,
+    }
+    if d.len() >= 8 {
+        Option.Some(u64_le(d.view_of(), 0).to_i64())
+    } else if d.len() >= 4 {
+        Option.Some(i32_le(d.view_of(), 0))
+    } else {
+        Option.None
+    }
+}
+
+pub fn Obj.rational(obj: Obj, pid: u16) -> Option<(i64, i64)> {
+    let d = match Obj.data(obj.clone(), pid) {
+        Option.Some(v) => v.clone(),
+        Option.None => return Option.None,
+    }
+    if d.len() < 8 {
+        return Option.None
+    }
+    Option.Some((i32_le(d.view_of(), 0), i32_le(d.view_of(), 4)))
+}
+
+pub fn Obj.text(obj: Obj, pid: u16) -> Option<str> {
+    match Obj.data(obj.clone(), pid) {
+        Option.Some(d) => Option.Some(enc_decode_text(d.view_of())),
+        Option.None => Option.None,
+    }
+}
+
+pub fn Obj.auid(obj: Obj, pid: u16) -> Option<Vec<u8>> {
+    let d = match Obj.data(obj.clone(), pid) {
+        Option.Some(v) => v.clone(),
+        Option.None => return Option.None,
+    }
+    if d.len() < 16 {
+        return Option.None
+    }
+    let out: Vec<u8> = Vec.new()
+    for i in 0..16 {
+        out.push(d[i])
+    }
+    Option.Some(out.clone())
+}
+
+pub fn Obj.mob_id(obj: Obj, pid: u16) -> Option<Vec<u8>> {
+    let d = match Obj.data(obj.clone(), pid) {
+        Option.Some(v) => v.clone(),
+        Option.None => return Option.None,
+    }
+    if d.len() < 32 {
+        return Option.None
+    }
+    let out: Vec<u8> = Vec.new()
+    for i in 0..32 {
+        out.push(d[i])
+    }
+    Option.Some(out.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Data encoding helpers
+// ---------------------------------------------------------------------------
+
+/// A UTC wall-clock time as stored in an AAF TimeStamp.
+@derive(Eq)
+pub struct TimeStamp {
+    pub year: i16
+    pub month: u8
+    pub day: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+    pub tenths: u8
+}
+
+fn div_euclid(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0 {
+        if b > 0 {
+            q - 1
+        } else {
+            q + 1
+        }
+    } else {
+        q
+    }
+}
+
+fn rem_euclid(a: i64, b: i64) -> i64 {
+    a - div_euclid(a, b) * b
+}
+
+/// Convert a Unix timestamp in seconds to a UTC AAF TimeStamp.
+pub fn TimeStamp.from_unix_seconds(seconds: i64) -> TimeStamp {
+    let days = div_euclid(seconds, 86400)
+    let rem = rem_euclid(seconds, 86400)
+    let civil = civil_from_days(days)
+    let year = civil.0
+    let month = civil.1
+    let day = civil.2
+    TimeStamp {
+        year: year.to_i16(),
+        month: month.to_u8(),
+        day: day.to_u8(),
+        hour: (rem / 3600).to_u8(),
+        minute: ((rem % 3600) / 60).to_u8(),
+        second: (rem % 60).to_u8(),
+        tenths: BYTE_ZERO,
+    }
+}
+
+/// Days since 1970-01-01 to a proleptic Gregorian (year, month, day).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719468
+    let shifted = if z >= 0 { z } else { z - 146096 }
+    let era = shifted / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m.to_u32(), d.to_u32())
+}
+
+pub fn enc_text(value: str) -> Vec<u8> {
+    let units = std.utf16.utf8_to_utf16(value.clone())
+    let out: Vec<u8> = Vec.new()
+    for i in 0..units.len() {
+        out.push_u16_le(units[i])
+    }
+    out.push_u16_le(U16_ZERO)
+    out.clone()
+}
+
+pub fn enc_decode_text(data: [u8]) -> str {
+    let units: Vec<u16> = Vec.new()
+    let count = data.len() / 2
+    for i in 0..count {
+        let u = u16_le(data, i * 2)
+        if u == U16_ZERO {
+            break
+        }
+        units.push(u)
+    }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+pub fn enc_text_list(values: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..values.len() {
+        let one = enc_text(values[i].clone())
+        for b in 0..one.len() {
+            out.push(one[b])
+        }
+    }
+    out.clone()
+}
+
+pub fn enc_decode_text_list(data: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur: Vec<u16> = Vec.new()
+    let count = data.len() / 2
+    for i in 0..count {
+        let u = u16_le(data, i * 2)
+        if u == U16_ZERO {
+            if cur.len() > 0 {
+                out.push(std.utf16.utf16_to_utf8_lossy(cur.view_of()))
+                cur.clear()
+            }
+        } else {
+            cur.push(u)
+        }
+    }
+    if cur.len() > 0 {
+        out.push(std.utf16.utf16_to_utf8_lossy(cur.view_of()))
+    }
+    out.clone()
+}
+
+pub fn enc_u16v(value: u16) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_u16_le(value)
+    out.clone()
+}
+
+pub fn enc_u32(value: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_u32_le(value)
+    out.clone()
+}
+
+pub fn enc_i64(value: i64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_u64_le(value.to_u64())
+    out.clone()
+}
+
+pub fn enc_bool_value(value: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    if value {
+        out.push(BYTE_ONE)
+    } else {
+        out.push(BYTE_ZERO)
+    }
+    out.clone()
+}
+
+pub fn enc_rational(num: i64, den: i64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_u32_le(num.to_i32().to_u32())
+    out.push_u32_le(den.to_i32().to_u32())
+    out.clone()
+}
+
+pub fn enc_i64_list(values: Vec<i64>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(values.len() * 8)
+    for i in 0..values.len() {
+        out.push_u64_le(values[i].to_u64())
+    }
+    out.clone()
+}
+
+pub fn enc_auid_list(values: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(values.len() * 16)
+    for i in 0..values.len() {
+        let one = values[i].clone()
+        for b in 0..one.len() {
+            out.push(one[b])
+        }
+    }
+    out.clone()
+}
+
+pub fn enc_timestamp(ts: TimeStamp) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_u16_le(ts.year.to_u16())
+    out.push(ts.month)
+    out.push(ts.day)
+    out.push(ts.hour)
+    out.push(ts.minute)
+    out.push(ts.second)
+    out.push(ts.tenths)
+    out.clone()
+}
+
+/// VersionType: two signed 8-bit values.
+pub fn enc_version(major: u8, minor: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(major)
+    out.push(minor)
+    out.clone()
+}
+
+/// ProductVersion: major, minor, tertiary, patch (u16 each) and a
+/// ProductReleaseType (1 = VersionReleased).
+pub fn enc_product_version(major: u16, minor: u16, tertiary: u16, patch: u16, release: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(9)
+    out.push_u16_le(major)
+    out.push_u16_le(minor)
+    out.push_u16_le(tertiary)
+    out.push_u16_le(patch)
+    out.push(release)
+    out.clone()
+}
+
+pub fn enc_mob_id(id: Vec<u8>) -> Vec<u8> {
+    id.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Model lookup over the generated baseline tables
+// ---------------------------------------------------------------------------
+
+pub fn model_class(name: str) -> Option<widevideo.host.aaf_tables.ClassDef> {
+    widevideo.host.aaf_tables.class_by_name(name.clone())
+}
+
+pub fn model_class_by_auid(auid: Vec<u8>) -> Option<str> {
+    widevideo.host.aaf_tables.class_name_by_auid(auid_text(auid.clone()))
+}
+
+/// Class name and its ancestors (most derived first).
+pub fn model_lineage(name: str) -> Vec<str> {
+    let chain: Vec<str> = Vec.new()
+    let current: Option<str> = Option.Some(name.clone())
+    let done: bool = false
+    while !done {
+        match current.clone() {
+            Option.Some(n) => match model_class(n.clone()) {
+                Option.Some(def) => {
+                    chain.push(def.name.clone())
+                    current = def.parent.clone()
+                }
+                Option.None => done = true,
+            },
+            Option.None => done = true,
+        }
+    }
+    chain.clone()
+}
+
+fn list_contains_str(list: Vec<str>, needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+pub fn model_is_a(name: str, base: str) -> bool {
+    list_contains_str(model_lineage(name.clone()), base.clone())
+}
+
+/// Property definition for prop on class name, walking the bases.
+pub fn model_prop(name: str, prop: str) -> Option<(u64, widevideo.host.aaf_tables.PropDef)> {
+    let chain = model_lineage(name.clone())
+    for depth in 0..chain.len() {
+        match model_class(chain[depth].clone()) {
+            Option.Some(def) => {
+                for pi in 0..def.props.len() {
+                    if def.props[pi].name == prop {
+                        return Option.Some((depth, def.props[pi].clone()))
+                    }
+                }
+            }
+            Option.None => (),
+        }
+    }
+    Option.None
+}
+
+pub fn model_prop_by_pid(name: str, pid: u16) -> Option<(u64, widevideo.host.aaf_tables.PropDef)> {
+    let chain = model_lineage(name.clone())
+    for depth in 0..chain.len() {
+        match model_class(chain[depth].clone()) {
+            Option.Some(def) => {
+                for pi in 0..def.props.len() {
+                    if def.props[pi].pid == pid {
+                        return Option.Some((depth, def.props[pi].clone()))
+                    }
+                }
+            }
+            Option.None => (),
+        }
+    }
+    Option.None
+}
+
+pub fn model_type_def(name: str) -> Option<widevideo.host.aaf_tables.TypeDef> {
+    widevideo.host.aaf_tables.type_by_name(name.clone())
+}
+
+pub fn model_type_by_auid(auid: Vec<u8>) -> Option<widevideo.host.aaf_tables.TypeDef> {
+    let text = auid_text(auid.clone())
+    match widevideo.host.aaf_tables.type_name_by_auid(text.clone()) {
+        Option.Some(name) => model_type_def(name),
+        Option.None => Option.None,
+    }
+}
+
+/// Follow Rename type aliases to the underlying type.
+pub fn model_resolve(name: str) -> Option<widevideo.host.aaf_tables.TypeDef> {
+    let current = name.clone()
+    for _ in 0..16 {
+        match model_type_def(current.clone()) {
+            Option.Some(def) => match def.kind.clone() {
+                widevideo.host.aaf_tables.TypeKind.Rename(inner) => current = inner.clone(),
+                _ => return Option.Some(def.clone()),
+            },
+            Option.None => return Option.None,
+        }
+    }
+    Option.None
+}
+
+/// The class that owns the unique-identifier property of class_name:
+/// returns (pid, type name).
+pub fn model_unique_key(class_name: str) -> Result<(u16, str), str> {
+    let chain = model_lineage(class_name.clone())
+    for ci in 0..chain.len() {
+        match model_class(chain[ci].clone()) {
+            Option.Some(def) => {
+                for pi in 0..def.props.len() {
+                    if def.props[pi].unique {
+                        return .Ok((def.props[pi].pid, def.props[pi].typ.clone()))
+                    }
+                }
+            }
+            Option.None => (),
+        }
+    }
+    .Err("AAF class $class_name has no unique identifier")
+}
+
+/// Stored key size in bytes for keys of type_name (AUID = 16, MobID = 32).
+pub fn model_key_size(type_name: str) -> u64 {
+    let resolved = match model_resolve(type_name.clone()) {
+        Option.Some(d) => d.clone(),
+        Option.None => return 16,
+    }
+    match resolved.kind.clone() {
+        widevideo.host.aaf_tables.TypeKind.Record { members } => {
+            for i in 0..members.len() {
+                if members[i].0 == "SMPTELabel" && members[i].1 == "aafUInt8Array12" {
+                    return 32
+                }
+            }
+            16
+        }
+        widevideo.host.aaf_tables.TypeKind.Fixed { element, count } => {
+            model_size_of_type(element.clone()) * count.to_u64()
+        }
+        widevideo.host.aaf_tables.TypeKind.Int { size, signed: _ } => size.to_u64(),
+        widevideo.host.aaf_tables.TypeKind.VarArray(element) => model_size_of_type(element.clone()) * 16,
+        _ => 16,
+    }
+}
+
+fn model_size_of_type(type_name: str) -> u64 {
+    let resolved = match model_resolve(type_name.clone()) {
+        Option.Some(d) => d.clone(),
+        Option.None => return 1,
+    }
+    match resolved.kind.clone() {
+        widevideo.host.aaf_tables.TypeKind.Int { size, signed: _ } => size.to_u64(),
+        widevideo.host.aaf_tables.TypeKind.Fixed { element, count } => {
+            model_size_of_type(element.clone()) * count.to_u64()
+        }
+        _ => 1,
+    }
+}
+
+/// Target class and property-id path of a weak-reference type.
+pub fn model_weak_target(type_name: str) -> Result<(str, Vec<u16>), str> {
+    let def = match model_type_def(type_name.clone()) {
+        Option.Some(d) => d.clone(),
+        Option.None => return .Err("unknown AAF type $type_name"),
+    }
+    match def.kind.clone() {
+        widevideo.host.aaf_tables.TypeKind.WeakRef { target, path } => {
+            let pids: Vec<u16> = Vec.new()
+            for i in 0..path.len() {
+                let cls = path[i].0.clone()
+                let prop = path[i].1.clone()
+                if cls == "Root" {
+                    if prop == "MetaDictionary" {
+                        pids.push(PID_ROOT_META_DICTIONARY)
+                    } else if prop == "Header" {
+                        pids.push(PID_ROOT_HEADER)
+                    } else {
+                        return .Err("unknown Root property $prop")
+                    }
+                } else {
+                    match model_prop(cls.clone(), prop.clone()) {
+                        Option.Some(found) => pids.push(found.1.pid),
+                        Option.None => return .Err("weak reference path $cls.$prop is not in the baseline"),
+                    }
+                }
+            }
+            .Ok((target.clone(), pids.clone()))
+        }
+        _ => .Err("AAF type $type_name is not a weak reference"),
+    }
+}
+
+/// The stored form of a property of type_name.
+pub fn model_stored_form(type_name: str) -> Result<u16, str> {
+    let def = match model_resolve(type_name.clone()) {
+        Option.Some(d) => d.clone(),
+        Option.None => return .Err("unknown AAF type $type_name"),
+    }
+    match def.kind.clone() {
+        widevideo.host.aaf_tables.TypeKind.StrongRef(_) => .Ok(SF_STRONG),
+        widevideo.host.aaf_tables.TypeKind.WeakRef { target: _, path: _ } => .Ok(SF_WEAK),
+        widevideo.host.aaf_tables.TypeKind.VarArray(element) => {
+            match model_type_def(element.clone()) {
+                Option.Some(el) => match el.kind.clone() {
+                    widevideo.host.aaf_tables.TypeKind.StrongRef(_) => .Ok(SF_STRONG_VECTOR),
+                    widevideo.host.aaf_tables.TypeKind.WeakRef { target: _, path: _ } => .Ok(SF_WEAK_VECTOR),
+                    _ => .Ok(SF_DATA),
+                },
+                Option.None => .Ok(SF_DATA),
+            }
+        }
+        widevideo.host.aaf_tables.TypeKind.Set(element) => {
+            match model_type_def(element.clone()) {
+                Option.Some(el) => match el.kind.clone() {
+                    widevideo.host.aaf_tables.TypeKind.StrongRef(_) => .Ok(SF_STRONG_SET),
+                    widevideo.host.aaf_tables.TypeKind.WeakRef { target: _, path: _ } => .Ok(SF_WEAK_SET),
+                    _ => .Ok(SF_DATA_SET),
+                },
+                Option.None => .Ok(SF_DATA_SET),
+            }
+        }
+        widevideo.host.aaf_tables.TypeKind.Stream => .Ok(SF_DATA_STREAM),
+        _ => .Ok(SF_DATA),
+    }
+}
+
+/// Class definitions needed to describe a type in a MetaDictionary.
+pub fn model_type_class_name(def: widevideo.host.aaf_tables.TypeDef) -> str {
+    match def.kind.clone() {
+        widevideo.host.aaf_tables.TypeKind.Int { size: _, signed: _ } => "TypeDefinitionInteger".clone(),
+        widevideo.host.aaf_tables.TypeKind.Enum { element: _, values: _ } => "TypeDefinitionEnumeration".clone(),
+        widevideo.host.aaf_tables.TypeKind.ExtEnum { values: _ } => "TypeDefinitionExtendibleEnumeration".clone(),
+        widevideo.host.aaf_tables.TypeKind.Record { members: _ } => "TypeDefinitionRecord".clone(),
+        widevideo.host.aaf_tables.TypeKind.Fixed { element: _, count: _ } => "TypeDefinitionFixedArray".clone(),
+        widevideo.host.aaf_tables.TypeKind.VarArray(_) => "TypeDefinitionVariableArray".clone(),
+        widevideo.host.aaf_tables.TypeKind.Set(_) => "TypeDefinitionSet".clone(),
+        widevideo.host.aaf_tables.TypeKind.String(_) => "TypeDefinitionString".clone(),
+        widevideo.host.aaf_tables.TypeKind.Stream => "TypeDefinitionStream".clone(),
+        widevideo.host.aaf_tables.TypeKind.Opaque => "TypeDefinitionOpaque".clone(),
+        widevideo.host.aaf_tables.TypeKind.Char => "TypeDefinitionCharacter".clone(),
+        widevideo.host.aaf_tables.TypeKind.GenericChar(_) => "TypeDefinitionGenericCharacter".clone(),
+        widevideo.host.aaf_tables.TypeKind.Indirect => "TypeDefinitionIndirect".clone(),
+        widevideo.host.aaf_tables.TypeKind.Rename(_) => "TypeDefinitionRename".clone(),
+        widevideo.host.aaf_tables.TypeKind.StrongRef(_) => "TypeDefinitionStrongObjectReference".clone(),
+        widevideo.host.aaf_tables.TypeKind.WeakRef { target: _, path: _ } => "TypeDefinitionWeakObjectReference".clone(),
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Writer
+// ---------------------------------------------------------------------------
+
+fn hex_lower_u64(n: u64) -> str {
+    let out = ""
+    std.text.push_hex_u64(mut out, n, 1)
+    out.clone()
+}
+
+fn str_slice_bytes(name: str, from: u64, to: u64) -> str {
+    let out = ""
+    let end = if to < name.len() { to } else { name.len() }
+    let start = if from < end { from } else { end }
+    for i in start..end {
+        std.text.push_byte(mut out, std.text.byte(name.clone(), i))
+    }
+    out.clone()
+}
+
+fn mangle(name: str, pid: u16, size: u64) -> str {
+    let tag = hex_lower_u64(pid.to_u64())
+    let overhead = tag.len() + 2
+    let budget = if size > overhead { size - overhead } else { 0 }
+    let base = if name.len() <= budget {
+        name.clone()
+    } else {
+        let half = budget / 2
+        let tail_len = if budget > half + 1 { budget - half - 1 } else { 0 }
+        let head = str_slice_bytes(name.clone(), 0, half)
+        let tail = str_slice_bytes(name.clone(), name.len() - tail_len, name.len())
+        let joined = head.clone()
+        std.text.push(mut joined, "-".clone())
+        std.text.push(mut joined, tail.clone())
+        joined.clone()
+    }
+    let out = base.clone()
+    std.text.push(mut out, "-".clone())
+    std.text.push(mut out, tag.clone())
+    out.clone()
+}
+
+/// Writer state: the referenced-properties table and the keys each property
+/// set holds (for verifying weak references).
+struct Writer {
+    paths: Vec<Vec<u16>>
+    sets: Vec<(Vec<u16>, Vec<Vec<u8>>)>
+    weak: Vec<(Vec<u16>, Vec<u8>, str)>
+}
+
+fn Writer.tag(mut w: Writer, path: Vec<u16>) -> u16 {
+    for i in 0..w.paths.len() {
+        if w.paths[i] == path.clone() {
+            return i.to_u16()
+        }
+    }
+    w.paths.push(path.clone())
+    (w.paths.len() - 1).to_u16()
+}
+
+fn set_strong_element(type_name: str) -> str {
+    match model_resolve(type_name.clone()) {
+        Option.Some(d) => match d.kind.clone() {
+            widevideo.host.aaf_tables.TypeKind.Set(element) => match model_type_def(element.clone()) {
+                Option.Some(el) => match el.kind.clone() {
+                    widevideo.host.aaf_tables.TypeKind.StrongRef(target) => target.clone(),
+                    _ => "".clone(),
+                },
+                Option.None => "".clone(),
+            },
+            _ => "".clone(),
+        },
+        Option.None => "".clone(),
+    }
+}
+
+fn stored_mismatch(class_name: str, prop_name: str) -> str {
+    let out = class_name.clone()
+    std.text.push(mut out, ".".clone())
+    std.text.push(mut out, prop_name.clone())
+    std.text.push(mut out, " has a value that does not match its stored form".clone())
+    out.clone()
+}
+
+fn Writer.store(mut w: Writer, obj: Obj, mut storage: widevideo.host.aaf_cfb.Storage, path: Vec<u16>) -> Result<(), str> {
+    let class_name = match Obj.class_name(obj.clone()) {
+        Option.Some(n) => n.clone(),
+        Option.None => {
+            let out = "object class "
+            std.text.push(mut out, auid_text(obj.class.clone()))
+            std.text.push(mut out, " is not in the baseline tables".clone())
+            return .Err(out.clone())
+        }
+    }
+    // AAF requires every non-optional property to be present.
+    let lineage = model_lineage(class_name.clone())
+    for ci in 0..lineage.len() {
+        match model_class(lineage[ci].clone()) {
+            Option.Some(def) => {
+                for pi in 0..def.props.len() {
+                    let prop = def.props[pi].clone()
+                    // ObjClass is not a stream property: the object's class
+                    // travels in its storage's CLSID, as the AAF SDK does.
+                    if prop.name == "ObjClass" {
+                        continue
+                    }
+                    if !prop.optional && Obj.get(obj.clone(), prop.pid).is_none() {
+                        let out = class_name.clone()
+                        std.text.push(mut out, " is missing its required property ".clone())
+                        std.text.push(mut out, prop.name.clone())
+                        return .Err(out.clone())
+                    }
+                }
+            }
+            Option.None => (),
+        }
+    }
+    let entries: Vec<(u16, u16, Vec<u8>)> = Vec.new()
+    for ppi in 0..obj.props.len() {
+        let pid = obj.props[ppi].0
+        let value = obj.props[ppi].1.clone()
+        let prop = match model_prop_by_pid(class_name.clone(), pid) {
+            Option.Some(found) => found.1.clone(),
+            Option.None => {
+                let out = class_name.clone()
+                std.text.push(mut out, " has no property with local id ".clone())
+                std.text.push(mut out, hex_prefixed4(pid))
+                return .Err(out.clone())
+            }
+        }
+        let form = model_stored_form(prop.typ.clone())?
+        let here = path.clone()
+        here.push(pid)
+        let data: Vec<u8> = Vec.new()
+        if form == SF_DATA {
+            match value.clone() {
+                Value.Data(d) => {
+                    if d.len() > 65535 {
+                        let out = class_name.clone()
+                        std.text.push(mut out, ".".clone())
+                        std.text.push(mut out, prop.name.clone())
+                        std.text.push(mut out, " is larger than an AAF property can hold (64 KB)".clone())
+                        return .Err(out.clone())
+                    }
+                    for bi in 0..d.len() {
+                        data.push(d[bi])
+                    }
+                }
+                _ => return .Err(stored_mismatch(class_name.clone(), prop.name.clone())),
+            }
+        } else if form == SF_STRONG {
+            match value.clone() {
+                Value.Strong(child) => {
+                    let child_name = mangle(prop.name.clone(), pid, 32)
+                    let child_storage = widevideo.host.aaf_cfb.Storage.new(child_name.clone(), child.class.clone())
+                    Writer.store(mut w, child.clone(), mut child_storage, here.clone())?
+                    widevideo.host.aaf_cfb.Storage.add_storage(mut storage, child_storage)?
+                    let z = enc_text(child_name.clone())
+                    for bi in 0..z.len() {
+                        data.push(z[bi])
+                    }
+                }
+                _ => return .Err(stored_mismatch(class_name.clone(), prop.name.clone())),
+            }
+        } else if form == SF_STRONG_VECTOR || form == SF_STRONG_SET {
+            let is_set: bool = form == SF_STRONG_SET
+            let items: Vec<Obj> = match value.clone() {
+                Value.StrongVec(list) => list.clone(),
+                Value.StrongSet(list) => list.clone(),
+                _ => return .Err(stored_mismatch(class_name.clone(), prop.name.clone())),
+            }
+            let index_name = mangle(prop.name.clone(), pid, 22)
+            let element_class = set_strong_element(prop.typ.clone())
+            let key_pid: u16 = U16_ZERO
+            if is_set {
+                let uk = model_unique_key(element_class.clone())?
+                key_pid = uk.0
+            }
+            let key_size: u64 = 0
+            if is_set {
+                let have_key: bool = false
+                if items.len() > 0 {
+                    match Obj.data(items[0].clone(), key_pid) {
+                        Option.Some(key) => {
+                            key_size = key.len()
+                            have_key = true
+                        }
+                        Option.None => (),
+                    }
+                }
+                if !have_key {
+                    let uk = model_unique_key(element_class.clone())?
+                    key_size = model_key_size(uk.1.clone())
+                }
+            }
+            let index: Vec<u8> = Vec.new()
+            let item_count = items.len().to_u32()
+            index.push_u32_le(item_count)
+            index.push_u32_le(item_count)
+            index.push_u32_le(U32_MAX)
+            if is_set {
+                index.push_u16_le(key_pid)
+                index.push(key_size.to_u8())
+            }
+            let keys: Vec<Vec<u8>> = Vec.new()
+            for number in 0..items.len() {
+                let child_name = index_name.clone()
+                std.text.push(mut child_name, "{".clone())
+                std.text.push_hex_u64(mut child_name, number, 1)
+                std.text.push(mut child_name, "}".clone())
+                let child_storage = widevideo.host.aaf_cfb.Storage.new(child_name.clone(), items[number].class.clone())
+                Writer.store(mut w, items[number].clone(), mut child_storage, here.clone())?
+                widevideo.host.aaf_cfb.Storage.add_storage(mut storage, child_storage)?
+                index.push_u32_le(number.to_u32())
+                if is_set {
+                    let key_raw = match Obj.data(items[number].clone(), key_pid) {
+                        Option.Some(d) => d.clone(),
+                        Option.None => {
+                            let out = class_name.clone()
+                            std.text.push(mut out, ".".clone())
+                            std.text.push(mut out, prop.name.clone())
+                            std.text.push(mut out, " item has no key".clone())
+                            return .Err(out.clone())
+                        }
+                    }
+                    if key_raw.len() > key_size {
+                        let out = class_name.clone()
+                        std.text.push(mut out, ".".clone())
+                        std.text.push(mut out, prop.name.clone())
+                        std.text.push(mut out, " key is too long".clone())
+                        return .Err(out.clone())
+                    }
+                    let key: Vec<u8> = Vec.new()
+                    for bi in 0..key_size {
+                        if bi < key_raw.len() {
+                            key.push(key_raw[bi])
+                        } else {
+                            key.push(BYTE_ZERO)
+                        }
+                    }
+                    let duplicate: bool = false
+                    for ki in 0..keys.len() {
+                        if keys[ki] == key.clone() {
+                            duplicate = true
+                            break
+                        }
+                    }
+                    if duplicate {
+                        let out = class_name.clone()
+                        std.text.push(mut out, ".".clone())
+                        std.text.push(mut out, prop.name.clone())
+                        std.text.push(mut out, " holds two objects with one key".clone())
+                        return .Err(out.clone())
+                    }
+                    keys.push(key.clone())
+                    index.push_u32_le(1u32)
+                    for bi in 0..key.len() {
+                        index.push(key[bi])
+                    }
+                }
+            }
+            if is_set {
+                let merged: bool = false
+                for si in 0..w.sets.len() {
+                    if w.sets[si].0 == here.clone() {
+                        for ki in 0..keys.len() {
+                            w.sets[si].1.push(keys[ki].clone())
+                        }
+                        merged = true
+                        break
+                    }
+                }
+                if !merged {
+                    w.sets.push((here.clone(), keys.clone()))
+                }
+            }
+            let stream_name = index_name.clone()
+            std.text.push(mut stream_name, " index".clone())
+            widevideo.host.aaf_cfb.Storage.add_stream(mut storage, stream_name.clone(), index.clone())?
+            let z = enc_text(index_name.clone())
+            for bi in 0..z.len() {
+                data.push(z[bi])
+            }
+        } else if form == SF_WEAK {
+            match value.clone() {
+                Value.Weak { path: target, key } => {
+                    let tag = Writer.tag(mut w, target.clone())
+                    let (target_class, _) = model_weak_target(prop.typ.clone())?
+                    let uk = model_unique_key(target_class)?
+                    let key_pid = uk.0
+                    if key.len() > 255 {
+                        let out = class_name.clone()
+                        std.text.push(mut out, ".".clone())
+                        std.text.push(mut out, prop.name.clone())
+                        std.text.push(mut out, " weak key is too long".clone())
+                        return .Err(out.clone())
+                    }
+                    let where_ = class_name.clone()
+                    std.text.push(mut where_, ".".clone())
+                    std.text.push(mut where_, prop.name.clone())
+                    w.weak.push((target.clone(), key.clone(), where_.clone()))
+                    data.push_u16_le(tag)
+                    data.push_u16_le(key_pid)
+                    data.push(key.len().to_u8())
+                    for bi in 0..key.len() {
+                        data.push(key[bi])
+                    }
+                }
+                _ => return .Err(stored_mismatch(class_name.clone(), prop.name.clone())),
+            }
+        } else if form == SF_WEAK_VECTOR || form == SF_WEAK_SET {
+            match value.clone() {
+                Value.WeakVec { path: target, keys } => {
+                    let element_type: str = match model_resolve(prop.typ.clone()) {
+                        Option.Some(d) => match d.kind.clone() {
+                            widevideo.host.aaf_tables.TypeKind.VarArray(element) => element.clone(),
+                            widevideo.host.aaf_tables.TypeKind.Set(element) => element.clone(),
+                            _ => prop.typ.clone(),
+                        },
+                        Option.None => prop.typ.clone(),
+                    }
+                    let (target_class, _) = model_weak_target(element_type.clone())?
+                    let uk = model_unique_key(target_class)?
+                    let key_pid = uk.0
+                    let tag = Writer.tag(mut w, target.clone())
+                    let size: u64 = if keys.len() > 0 { keys[0].len() } else { 0 }
+                    let index_name = mangle(prop.name.clone(), pid, 22)
+                    let index: Vec<u8> = Vec.new()
+                    index.push_u32_le(keys.len().to_u32())
+                    index.push_u16_le(tag)
+                    index.push_u16_le(key_pid)
+                    index.push(size.to_u8())
+                    let where_ = class_name.clone()
+                    std.text.push(mut where_, ".".clone())
+                    std.text.push(mut where_, prop.name.clone())
+                    for ki in 0..keys.len() {
+                        let key = keys[ki].clone()
+                        if key.len() != size {
+                            let out = class_name.clone()
+                            std.text.push(mut out, ".".clone())
+                            std.text.push(mut out, prop.name.clone())
+                            std.text.push(mut out, " weak keys differ in size".clone())
+                            return .Err(out.clone())
+                        }
+                        w.weak.push((target.clone(), key.clone(), where_.clone()))
+                        for bi in 0..key.len() {
+                            index.push(key[bi])
+                        }
+                    }
+                    let stream_name = index_name.clone()
+                    std.text.push(mut stream_name, " index".clone())
+                    widevideo.host.aaf_cfb.Storage.add_stream(mut storage, stream_name.clone(), index.clone())?
+                    let z = enc_text(index_name.clone())
+                    for bi in 0..z.len() {
+                        data.push(z[bi])
+                    }
+                }
+                _ => return .Err(stored_mismatch(class_name.clone(), prop.name.clone())),
+            }
+        } else if form == SF_DATA_STREAM {
+            match value.clone() {
+                Value.Stream(sd) => {
+                    let stream_name = mangle(prop.name.clone(), pid, 32)
+                    widevideo.host.aaf_cfb.Storage.add_stream(mut storage, stream_name.clone(), sd.clone())?
+                    data.push(BYTE_ORDER_LE)
+                    let z = enc_text(stream_name.clone())
+                    for bi in 0..z.len() {
+                        data.push(z[bi])
+                    }
+                }
+                _ => return .Err(stored_mismatch(class_name.clone(), prop.name.clone())),
+            }
+        } else {
+            return .Err(stored_mismatch(class_name.clone(), prop.name.clone()))
+        }
+        entries.push((pid, form, data.clone()))
+    }
+    entries.sort_by { a, b => cmp_u16(a.0, b.0) }
+    let stream: Vec<u8> = Vec.new()
+    stream.push(BYTE_ORDER_LE)
+    stream.push(PROPERTY_VERSION)
+    stream.push_u16_le(entries.len().to_u16())
+    for ei in 0..entries.len() {
+        if entries[ei].2.len() > 65535 {
+            let out = class_name.clone()
+            std.text.push(mut out, " property ".clone())
+            std.text.push(mut out, hex_prefixed4(entries[ei].0))
+            std.text.push(mut out, " is larger than 64 KB".clone())
+            return .Err(out.clone())
+        }
+        stream.push_u16_le(entries[ei].0)
+        stream.push_u16_le(entries[ei].1)
+        stream.push_u16_le(entries[ei].2.len().to_u16())
+    }
+    for ei in 0..entries.len() {
+        let d = entries[ei].2.clone()
+        for bi in 0..d.len() {
+            stream.push(d[bi])
+        }
+    }
+    widevideo.host.aaf_cfb.Storage.add_stream(mut storage, "properties".clone(), stream.clone())?
+    .Ok(())
+}
+
+/// Classes (with bases) and types reachable from seeds through property types.
+fn type_closure(seeds: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let done_classes: Vec<str> = Vec.new()
+    let done_types: Vec<str> = Vec.new()
+    let work: Vec<str> = Vec.new()
+    for si in 0..seeds.len() {
+        work.push(seeds[si].clone())
+    }
+    let working: bool = true
+    while working {
+        let cls_opt = work.try_pop()
+        match cls_opt {
+            Option.Some(cls) => {
+                let lineage = model_lineage(cls.clone())
+                for li in 0..lineage.len() {
+                    let name = lineage[li].clone()
+                    if list_contains_str(done_classes.clone(), name.clone()) {
+                        continue
+                    }
+                    done_classes.push(name.clone())
+                    let types: Vec<str> = Vec.new()
+                    match model_class(name.clone()) {
+                        Option.Some(d) => {
+                            for pi in 0..d.props.len() {
+                                types.push(d.props[pi].typ.clone())
+                            }
+                        }
+                        Option.None => (),
+                    }
+                    let types_running: bool = true
+                    while types_running {
+                        match types.try_pop() {
+                            Option.Some(typ) => {
+                                if list_contains_str(done_types.clone(), typ.clone()) {
+                                    continue
+                                }
+                                done_types.push(typ.clone())
+                                match model_type_def(typ.clone()) {
+                                    Option.Some(row) => match row.kind.clone() {
+                                        widevideo.host.aaf_tables.TypeKind.Enum { element, values: _ } => {
+                                            types.push(element.clone())
+                                        }
+                                        widevideo.host.aaf_tables.TypeKind.Fixed { element, count: _ } => {
+                                            types.push(element.clone())
+                                        }
+                                        widevideo.host.aaf_tables.TypeKind.VarArray(element) => {
+                                            types.push(element.clone())
+                                        }
+                                        widevideo.host.aaf_tables.TypeKind.Set(element) => {
+                                            types.push(element.clone())
+                                        }
+                                        widevideo.host.aaf_tables.TypeKind.String(element) => {
+                                            types.push(element.clone())
+                                        }
+                                        widevideo.host.aaf_tables.TypeKind.Rename(element) => {
+                                            types.push(element.clone())
+                                        }
+                                        widevideo.host.aaf_tables.TypeKind.Record { members } => {
+                                            for mi in 0..members.len() {
+                                                types.push(members[mi].1.clone())
+                                            }
+                                        }
+                                        widevideo.host.aaf_tables.TypeKind.StrongRef(target) => {
+                                            work.push(target.clone())
+                                        }
+                                        widevideo.host.aaf_tables.TypeKind.WeakRef { target, path } => {
+                                            work.push(target.clone())
+                                            for pi in 0..path.len() {
+                                                if path[pi].0 != "Root" {
+                                                    work.push(path[pi].0.clone())
+                                                }
+                                            }
+                                        }
+                                        _ => (),
+                                    },
+                                    Option.None => (),
+                                }
+                            }
+                            Option.None => types_running = false,
+                        }
+                    }
+                }
+            }
+            Option.None => working = false,
+        }
+    }
+    (done_classes.clone(), done_types.clone())
+}
+
+fn join_class_prop(class_name: str, prop: str) -> str {
+    let out = class_name.clone()
+    std.text.push(mut out, ".".clone())
+    std.text.push(mut out, prop.clone())
+    out.clone()
+}
+
+fn put_type_prop(mut obj: Obj, class_name: str, prop: str, value: Value) -> Result<(), str> {
+    let found = match model_prop(class_name.clone(), prop.clone()) {
+        Option.Some(f) => f.1.clone(),
+        Option.None => {
+            let err = join_class_prop(class_name.clone(), prop.clone())
+            std.text.push(mut err, " is not in the baseline".clone())
+            return .Err(err.clone())
+        }
+    }
+    Obj.put(mut obj, found.pid, value.clone())
+    .Ok(())
+}
+
+fn type_definition(name: str) -> Result<Obj, str> {
+    let def = match model_type_def(name.clone()) {
+        Option.Some(d) => d.clone(),
+        Option.None => return .Err("unknown AAF type $name"),
+    }
+    let class_name = model_type_class_name(def.clone())
+    let obj = Obj.new(class_name.clone())?
+    put_type_prop(mut obj, class_name.clone(), "Identification".clone(), Value.Data(auid_of(def.auid.clone())))?
+    put_type_prop(mut obj, class_name.clone(), "Name".clone(), Value.Data(enc_text(def.name.clone())))?
+    match def.kind.clone() {
+        widevideo.host.aaf_tables.TypeKind.Int { size, signed } => {
+            let one: Vec<u8> = Vec.new()
+            one.push(size)
+            put_type_prop(mut obj, class_name.clone(), "Size".clone(), Value.Data(one.clone()))?
+            put_type_prop(mut obj, class_name.clone(), "IsSigned".clone(), Value.Data(enc_bool_value(signed)))?
+        }
+        widevideo.host.aaf_tables.TypeKind.Enum { element, values } => {
+            put_type_prop(mut obj, class_name.clone(), "ElementType".clone(), weak_type_ref(element.clone())?)?
+            let names: Vec<str> = Vec.new()
+            let vals: Vec<i64> = Vec.new()
+            for vi in 0..values.len() {
+                vals.push(values[vi].0)
+                names.push(values[vi].1.clone())
+            }
+            put_type_prop(mut obj, class_name.clone(), "ElementNames".clone(), Value.Data(enc_text_list(names.clone())))?
+            put_type_prop(mut obj, class_name.clone(), "ElementValues".clone(), Value.Data(enc_i64_list(vals.clone())))?
+        }
+        widevideo.host.aaf_tables.TypeKind.ExtEnum { values } => {
+            let names: Vec<str> = Vec.new()
+            let auids: Vec<Vec<u8>> = Vec.new()
+            for vi in 0..values.len() {
+                auids.push(auid_of(values[vi].0.clone()))
+                names.push(values[vi].1.clone())
+            }
+            put_type_prop(mut obj, class_name.clone(), "ElementNames".clone(), Value.Data(enc_text_list(names.clone())))?
+            put_type_prop(mut obj, class_name.clone(), "ElementValues".clone(), Value.Data(enc_auid_list(auids.clone())))?
+        }
+        widevideo.host.aaf_tables.TypeKind.Record { members } => {
+            let keys: Vec<Vec<u8>> = Vec.new()
+            for mi in 0..members.len() {
+                let auid_str = type_auid(members[mi].1.clone())?
+                keys.push(auid_of(auid_str.clone()))
+            }
+            let (_, target_path) = model_weak_target("TypeDefinitionWeakReference".clone())?
+            put_type_prop(mut obj, class_name.clone(), "MemberTypes".clone(), Value.WeakVec { path: target_path.clone(), keys: keys.clone() })?
+            let names: Vec<str> = Vec.new()
+            for mi in 0..members.len() {
+                names.push(members[mi].0.clone())
+            }
+            put_type_prop(mut obj, class_name.clone(), "MemberNames".clone(), Value.Data(enc_text_list(names.clone())))?
+        }
+        widevideo.host.aaf_tables.TypeKind.Fixed { element, count } => {
+            put_type_prop(mut obj, class_name.clone(), "ElementType".clone(), weak_type_ref(element.clone())?)?
+            put_type_prop(mut obj, class_name.clone(), "ElementCount".clone(), Value.Data(enc_u32(count)))?
+        }
+        widevideo.host.aaf_tables.TypeKind.VarArray(element) => {
+            put_type_prop(mut obj, class_name.clone(), "ElementType".clone(), weak_type_ref(element.clone())?)?
+        }
+        widevideo.host.aaf_tables.TypeKind.Set(element) => {
+            put_type_prop(mut obj, class_name.clone(), "ElementType".clone(), weak_type_ref(element.clone())?)?
+        }
+        widevideo.host.aaf_tables.TypeKind.String(element) => {
+            put_type_prop(mut obj, class_name.clone(), "ElementType".clone(), weak_type_ref(element.clone())?)?
+        }
+        widevideo.host.aaf_tables.TypeKind.GenericChar(size) => {
+            let one: Vec<u8> = Vec.new()
+            one.push(size.to_u8())
+            put_type_prop(mut obj, class_name.clone(), "CharacterSize".clone(), Value.Data(one.clone()))?
+        }
+        widevideo.host.aaf_tables.TypeKind.Rename(inner) => {
+            put_type_prop(mut obj, class_name.clone(), "RenamedType".clone(), weak_type_ref(inner.clone())?)?
+        }
+        widevideo.host.aaf_tables.TypeKind.StrongRef(target) => {
+            put_type_prop(mut obj, class_name.clone(), "ReferencedType".clone(), weak_class_ref(target.clone())?)?
+        }
+        widevideo.host.aaf_tables.TypeKind.WeakRef { target, path } => {
+            put_type_prop(mut obj, class_name.clone(), "ReferencedType".clone(), weak_class_ref(target.clone())?)?
+            let keys: Vec<Vec<u8>> = Vec.new()
+            for pi in 0..path.len() {
+                let cls = path[pi].0.clone()
+                let prop = path[pi].1.clone()
+                match model_prop(cls.clone(), prop.clone()) {
+                    Option.Some(found) => keys.push(auid_of(found.1.auid.clone())),
+                    Option.None => {
+                        let err = "weak reference path ".clone()
+                        std.text.push(mut err, cls.clone())
+                        std.text.push(mut err, ".".clone())
+                        std.text.push(mut err, prop.clone())
+                        std.text.push(mut err, " is not in the baseline".clone())
+                        return .Err(err.clone())
+                    }
+                }
+            }
+            put_type_prop(mut obj, class_name.clone(), "TargetSet".clone(), Value.Data(enc_auid_list(keys.clone())))?
+        }
+        widevideo.host.aaf_tables.TypeKind.Stream => (),
+        widevideo.host.aaf_tables.TypeKind.Opaque => (),
+        widevideo.host.aaf_tables.TypeKind.Char => (),
+        widevideo.host.aaf_tables.TypeKind.Indirect => (),
+    }
+    .Ok(obj.clone())
+}
+
+fn type_auid(name: str) -> Result<str, str> {
+    match model_type_def(name.clone()) {
+        Option.Some(d) => .Ok(d.auid.clone()),
+        Option.None => .Err("unknown AAF type $name"),
+    }
+}
+
+fn weak_type_ref(type_name: str) -> Result<Value, str> {
+    let (_, target_path) = model_weak_target("TypeDefinitionWeakReference".clone())?
+    let auid_str = type_auid(type_name.clone())?
+    .Ok(Value.Weak { path: target_path.clone(), key: auid_of(auid_str.clone()) })
+}
+
+fn weak_class_ref(class_name: str) -> Result<Value, str> {
+    let def = match model_class(class_name.clone()) {
+        Option.Some(d) => d.clone(),
+        Option.None => return .Err("unknown AAF class $class_name"),
+    }
+    let (_, target_path) = model_weak_target("ClassDefinitionWeakReference".clone())?
+    .Ok(Value.Weak { path: target_path.clone(), key: auid_of(def.auid.clone()) })
+}
+
+fn class_definition(name: str) -> Result<Obj, str> {
+    let def = match model_class(name.clone()) {
+        Option.Some(d) => d.clone(),
+        Option.None => return .Err("unknown AAF class $name"),
+    }
+    let obj = Obj.new("ClassDefinition".clone())?
+    Obj.put_data(mut obj, PID_META_IDENTIFICATION, auid_of(def.auid.clone()))
+    Obj.put_text(mut obj, PID_META_NAME, def.name.clone())
+    Obj.put_bool(mut obj, PID_CLASS_IS_CONCRETE, def.concrete)
+    let parent: str = match def.parent.clone() {
+        Option.Some(p) => p.clone(),
+        Option.None => def.name.clone(),
+    }
+    Obj.put(mut obj, PID_CLASS_PARENT, weak_class_ref(parent.clone())?)
+    if def.props.len() > 0 {
+        let properties: Vec<Obj> = Vec.new()
+        for pi in 0..def.props.len() {
+            let prop = def.props[pi].clone()
+            let p = Obj.new("PropertyDefinition".clone())?
+            Obj.put_data(mut p, PID_META_IDENTIFICATION, auid_of(prop.auid.clone()))
+            Obj.put_text(mut p, PID_META_NAME, prop.name.clone())
+            let typ_auid = type_auid(prop.typ.clone())?
+            Obj.put_data(mut p, PID_PROP_TYPE, auid_of(typ_auid.clone()))
+            Obj.put_bool(mut p, PID_PROP_IS_OPTIONAL, prop.optional)
+            Obj.put_data(mut p, PID_PROP_LOCAL_ID, enc_u16v(prop.pid))
+            if prop.unique {
+                Obj.put_bool(mut p, PID_PROP_IS_UNIQUE, true)
+            }
+            properties.push(p.clone())
+        }
+        Obj.put(mut obj, PID_CLASS_PROPERTIES, Value.StrongSet(properties.clone()))
+    }
+    .Ok(obj.clone())
+}
+
+fn graph_classes(obj: Obj, mut found: Vec<str>) -> Result<(), str> {
+    let name = match Obj.class_name(obj.clone()) {
+        Option.Some(n) => n.clone(),
+        Option.None => {
+            let out = "object class "
+            std.text.push(mut out, auid_text(obj.class.clone()))
+            std.text.push(mut out, " is not in the baseline tables".clone())
+            return .Err(out.clone())
+        }
+    }
+    if !list_contains_str(found.clone(), name.clone()) {
+        found.push(name.clone())
+    }
+    for pi in 0..obj.props.len() {
+        match obj.props[pi].1.clone() {
+            Value.Strong(child) => graph_classes(child.clone(), mut found)?
+            Value.StrongVec(items) => {
+                for ii in 0..items.len() {
+                    graph_classes(items[ii].clone(), mut found)?
+                }
+            }
+            Value.StrongSet(items) => {
+                for ii in 0..items.len() {
+                    graph_classes(items[ii].clone(), mut found)?
+                }
+            }
+            _ => (),
+        }
+    }
+    .Ok(())
+}
+
+/// Serialize the Header object graph as AAF structured storage bytes.
+pub fn write_file(header: Obj) -> Result<Vec<u8>, str> {
+    let header_name = match Obj.class_name(header.clone()) {
+        Option.Some(n) => n.clone(),
+        Option.None => "".clone(),
+    }
+    if header_name != "Header" {
+        return .Err("an AAF file starts at its Header object")
+    }
+    let used: Vec<str> = Vec.new()
+    graph_classes(header.clone(), mut used)?
+    let seeds: Vec<str> = Vec.new()
+    for ui in 0..used.len() {
+        seeds.push(used[ui].clone())
+    }
+    seeds.push("MetaDictionary".clone())
+    seeds.push("ClassDefinition".clone())
+    seeds.push("PropertyDefinition".clone())
+    let closure0 = type_closure(seeds.clone())
+    let classes = closure0.0
+    let types = closure0.1
+    for _round in 0..8 {
+        let more_seeds: Vec<str> = Vec.new()
+        for ci in 0..classes.len() {
+            more_seeds.push(classes[ci].clone())
+        }
+        for ti in 0..types.len() {
+            match model_type_def(types[ti].clone()) {
+                Option.Some(d) => more_seeds.push(model_type_class_name(d.clone())),
+                Option.None => (),
+            }
+        }
+        let closure = type_closure(more_seeds.clone())
+        let same: bool = closure.0.len() == classes.len() && closure.1.len() == types.len()
+        classes = closure.0
+        types = closure.1
+        if same {
+            break
+        }
+    }
+    let class_names: Vec<str> = Vec.new()
+    for ci in 0..classes.len() {
+        if classes[ci] != "Root" {
+            class_names.push(classes[ci].clone())
+        }
+    }
+    class_names.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+    let unique_classes: Vec<str> = Vec.new()
+    for ci in 0..class_names.len() {
+        if !list_contains_str(unique_classes.clone(), class_names[ci].clone()) {
+            unique_classes.push(class_names[ci].clone())
+        }
+    }
+    let type_names: Vec<str> = Vec.new()
+    for ti in 0..types.len() {
+        let t = types[ti].clone()
+        let excluded: bool = match model_type_def(t.clone()) {
+            Option.Some(d) => match d.kind.clone() {
+                widevideo.host.aaf_tables.TypeKind.StrongRef(target) => {
+                    (target == "Header" || target == "MetaDictionary")
+                        && t != "HeaderStrongRefence"
+                        && t != "MetaDictionaryStrongReference"
+                }
+                _ => false,
+            },
+            Option.None => false,
+        }
+        if !excluded {
+            type_names.push(t.clone())
+        }
+    }
+    type_names.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+    let unique_types: Vec<str> = Vec.new()
+    for ti in 0..type_names.len() {
+        if !list_contains_str(unique_types.clone(), type_names[ti].clone()) {
+            unique_types.push(type_names[ti].clone())
+        }
+    }
+
+    let metadict = Obj.new("MetaDictionary".clone())?
+    let class_defs: Vec<Obj> = Vec.new()
+    for ci in 0..unique_classes.len() {
+        class_defs.push(class_definition(unique_classes[ci].clone())?)
+    }
+    let type_defs: Vec<Obj> = Vec.new()
+    for ti in 0..unique_types.len() {
+        type_defs.push(type_definition(unique_types[ti].clone())?)
+    }
+    Obj.put(mut metadict, PID_META_CLASS_DEFINITIONS, Value.StrongSet(class_defs.clone()))
+    Obj.put(mut metadict, PID_META_TYPE_DEFINITIONS, Value.StrongSet(type_defs.clone()))
+
+    let writer = Writer { paths: Vec.new(), sets: Vec.new(), weak: Vec.new() }
+    let root = widevideo.host.aaf_cfb.Storage.new("Root Entry".clone(), auid_of(widevideo.host.aaf_tables.ROOT_CLASS.clone()))
+    let entries: Vec<(u16, u16, Vec<u8>)> = Vec.new()
+    let child0 = "MetaDictionary-1".clone()
+    let storage0 = widevideo.host.aaf_cfb.Storage.new(child0.clone(), metadict.class.clone())
+    let path0: Vec<u16> = Vec.new()
+    path0.push(PID_ROOT_META_DICTIONARY)
+    Writer.store(mut writer, metadict.clone(), mut storage0, path0.clone())?
+    widevideo.host.aaf_cfb.Storage.add_storage(mut root, storage0)?
+    entries.push((PID_ROOT_META_DICTIONARY, SF_STRONG, enc_text(child0.clone())))
+    let child1 = "Header-2".clone()
+    let storage1 = widevideo.host.aaf_cfb.Storage.new(child1.clone(), header.class.clone())
+    let path1: Vec<u16> = Vec.new()
+    path1.push(PID_ROOT_HEADER)
+    Writer.store(mut writer, header.clone(), mut storage1, path1.clone())?
+    widevideo.host.aaf_cfb.Storage.add_storage(mut root, storage1)?
+    entries.push((PID_ROOT_HEADER, SF_STRONG, enc_text(child1.clone())))
+    entries.sort_by { a, b => cmp_u16(a.0, b.0) }
+    let root_stream: Vec<u8> = Vec.new()
+    root_stream.push(BYTE_ORDER_LE)
+    root_stream.push(PROPERTY_VERSION)
+    root_stream.push_u16_le(entries.len().to_u16())
+    for ei in 0..entries.len() {
+        root_stream.push_u16_le(entries[ei].0)
+        root_stream.push_u16_le(entries[ei].1)
+        root_stream.push_u16_le(entries[ei].2.len().to_u16())
+    }
+    for ei in 0..entries.len() {
+        let d = entries[ei].2.clone()
+        for bi in 0..d.len() {
+            root_stream.push(d[bi])
+        }
+    }
+    widevideo.host.aaf_cfb.Storage.add_stream(mut root, "properties".clone(), root_stream.clone())?
+
+    // Every weak reference must name a member the file actually holds.
+    for wi in 0..writer.weak.len() {
+        let wpath = writer.weak[wi].0.clone()
+        let wkey = writer.weak[wi].1.clone()
+        let wname = writer.weak[wi].2.clone()
+        let held: bool = false
+        let have_set: bool = false
+        for si in 0..writer.sets.len() {
+            if writer.sets[si].0 == wpath.clone() {
+                have_set = true
+                for ki in 0..writer.sets[si].1.len() {
+                    if writer.sets[si].1[ki] == wkey.clone() {
+                        held = true
+                        break
+                    }
+                }
+                break
+            }
+        }
+        if !have_set || !held {
+            let out = wname.clone()
+            std.text.push(mut out, " refers to an object the file does not hold".clone())
+            return .Err(out.clone())
+        }
+    }
+    let pid_count: u64 = 0
+    for pi in 0..writer.paths.len() {
+        pid_count = pid_count + writer.paths[pi].len() + 1
+    }
+    let table: Vec<u8> = Vec.new()
+    table.push(BYTE_ORDER_LE)
+    table.push_u16_le(writer.paths.len().to_u16())
+    table.push_u32_le(pid_count.to_u32())
+    for pi in 0..writer.paths.len() {
+        let p = writer.paths[pi].clone()
+        for qi in 0..p.len() {
+            table.push_u16_le(p[qi])
+        }
+        table.push_u16_le(U16_ZERO)
+    }
+    widevideo.host.aaf_cfb.Storage.add_stream(mut root, "referenced properties".clone(), table.clone())?
+    widevideo.host.aaf_cfb.write(root)
+}
+
+
+// ---------------------------------------------------------------------------
+// Reader
+// ---------------------------------------------------------------------------
+
+struct Reader {
+    paths: Vec<Vec<u16>>
+    objects: u64
+    owned: Vec<Vec<str>>
+}
+
+fn Reader.path(r: Reader, tag: u16) -> Vec<u16> {
+    let t = tag.to_u64()
+    if t < r.paths.len() {
+        r.paths[t].clone()
+    } else {
+        Vec.new()
+    }
+}
+
+fn Reader.claim(mut r: Reader, marker: Vec<str>) -> bool {
+    for i in 0..r.owned.len() {
+        if r.owned[i] == marker.clone() {
+            return false
+        }
+    }
+    r.owned.push(marker.clone())
+    true
+}
+
+fn referenced_quoted(prefix: str, name: str, suffix: str) -> str {
+    let out = prefix.clone()
+    std.text.push(mut out, std.text.fmt_quoted(name.clone()))
+    std.text.push(mut out, suffix.clone())
+    out.clone()
+}
+
+fn Reader.obj(mut r: Reader, storage: widevideo.host.aaf_cfb.Storage, trail: Vec<str>, depth: u64) -> Result<Obj, str> {
+    if depth > MAX_DEPTH {
+        return .Err("AAF objects nested too deeply")
+    }
+    if !Reader.claim(mut r, trail.clone()) {
+        return .Err("a compound-file storage is owned by more than one reference")
+    }
+    r.objects = r.objects + 1
+    if r.objects > MAX_OBJECTS {
+        return .Err("too many AAF objects")
+    }
+    let object = Obj.with_class(storage.clsid.clone())
+    let props = match widevideo.host.aaf_cfb.Storage.stream(storage.clone(), "properties".clone()) {
+        Option.Some(p) => p.clone(),
+        Option.None => return .Err(referenced_quoted("AAF storage ".clone(), storage.name.clone(), " has no properties stream".clone())),
+    }
+    if props.len() < 4 {
+        return .Err(referenced_quoted("short properties stream in ".clone(), storage.name.clone(), "".clone()))
+    }
+    if props[0] != BYTE_ORDER_LE {
+        return .Err("big-endian AAF files are not supported")
+    }
+    let count = u16_le(props.view_of(), 2).to_u64()
+    let at: u64 = 4 + count * 6
+    if at > props.len() {
+        return .Err(referenced_quoted("truncated property index in ".clone(), storage.name.clone(), "".clone()))
+    }
+    let seen: Vec<u16> = Vec.new()
+    let cursor: u64 = at
+    for index in 0..count {
+        let base = 4 + index * 6
+        let pid = u16_le(props.view_of(), base)
+        let form = u16_le(props.view_of(), base + 2)
+        let len = u16_le(props.view_of(), base + 4).to_u64()
+        let dup: bool = false
+        for si in 0..seen.len() {
+            if seen[si] == pid {
+                dup = true
+                break
+            }
+        }
+        if dup {
+            let out = "duplicate property id ".clone()
+            std.text.push(mut out, hex_prefixed4(pid))
+            std.text.push(mut out, " in ".clone())
+            std.text.push(mut out, std.text.fmt_quoted(storage.name.clone()))
+            return .Err(out.clone())
+        }
+        seen.push(pid)
+        if cursor + len > props.len() {
+            return .Err(referenced_quoted("truncated property value in ".clone(), storage.name.clone(), "".clone()))
+        }
+        let value: Vec<u8> = Vec.with_capacity(len)
+        for bi in cursor..cursor + len {
+            value.push(props[bi])
+        }
+        cursor = cursor + len
+        if form == SF_STRONG {
+            let child_name = enc_decode_text(value.view_of())
+            let child = match widevideo.host.aaf_cfb.Storage.storage(storage.clone(), child_name.clone()) {
+                Option.Some(c) => c.clone(),
+                Option.None => return .Err(referenced_quoted("missing child storage ".clone(), child_name.clone(), "".clone())),
+            }
+            let next = trail.clone()
+            next.push(child_name.clone())
+            let inner = Reader.obj(mut r, child, next.clone(), depth + 1)?
+            Obj.put(mut object, pid, Value.Strong(inner.clone()))
+        } else if form == SF_STRONG_VECTOR || form == SF_STRONG_SET {
+            let name = enc_decode_text(value.view_of())
+            let idx_name = name.clone()
+            std.text.push(mut idx_name, " index".clone())
+            let idx = match widevideo.host.aaf_cfb.Storage.stream(storage.clone(), idx_name.clone()) {
+                Option.Some(s) => s.clone(),
+                Option.None => return .Err(referenced_quoted("missing collection index ".clone(), name.clone(), "".clone())),
+            }
+            if idx.len() < 12 {
+                return .Err("short collection index")
+            }
+            let item_count = u32_le(idx.view_of(), 0).to_u64()
+            if item_count > 1000000 {
+                return .Err("collection index is unreasonably large")
+            }
+            let items: Vec<Obj> = Vec.new()
+            if form == SF_STRONG_VECTOR {
+                for k in 0..item_count {
+                    let entry_at = 12 + k * 4
+                    if entry_at + 4 > idx.len() {
+                        return .Err("short vector index")
+                    }
+                    let key = u32_le(idx.view_of(), entry_at)
+                    let child_name = name.clone()
+                    std.text.push(mut child_name, "{".clone())
+                    std.text.push_hex_u64(mut child_name, key.to_u64(), 1)
+                    std.text.push(mut child_name, "}".clone())
+                    let child = match widevideo.host.aaf_cfb.Storage.storage(storage.clone(), child_name.clone()) {
+                        Option.Some(c) => c.clone(),
+                        Option.None => return .Err(referenced_quoted("missing collection member ".clone(), child_name.clone(), "".clone())),
+                    }
+                    let next = trail.clone()
+                    next.push(child_name.clone())
+                    items.push(Reader.obj(mut r, child, next.clone(), depth + 1)?)
+                }
+                Obj.put(mut object, pid, Value.StrongVec(items.clone()))
+            } else {
+                if idx.len() < 15 {
+                    return .Err("short set index")
+                }
+                let key_size = idx[14].to_u64()
+                let stride = 8 + key_size
+                for k in 0..item_count {
+                    let entry_at = 15 + k * stride
+                    if entry_at + 4 > idx.len() {
+                        return .Err("short set index")
+                    }
+                    let key = u32_le(idx.view_of(), entry_at)
+                    let child_name = name.clone()
+                    std.text.push(mut child_name, "{".clone())
+                    std.text.push_hex_u64(mut child_name, key.to_u64(), 1)
+                    std.text.push(mut child_name, "}".clone())
+                    let child = match widevideo.host.aaf_cfb.Storage.storage(storage.clone(), child_name.clone()) {
+                        Option.Some(c) => c.clone(),
+                        Option.None => return .Err(referenced_quoted("missing collection member ".clone(), child_name.clone(), "".clone())),
+                    }
+                    let next = trail.clone()
+                    next.push(child_name.clone())
+                    items.push(Reader.obj(mut r, child, next.clone(), depth + 1)?)
+                }
+                Obj.put(mut object, pid, Value.StrongSet(items.clone()))
+            }
+        } else if form == SF_WEAK {
+            if value.len() < 5 {
+                return .Err("short weak reference")
+            }
+            let tag = u16_le(value.view_of(), 0)
+            let size = value[4].to_u64()
+            if 5 + size > value.len() {
+                return .Err("short weak reference")
+            }
+            let key: Vec<u8> = Vec.new()
+            for bi in 5..5 + size {
+                key.push(value[bi])
+            }
+            let wpath = Reader.path(r.clone(), tag)
+            Obj.put(mut object, pid, Value.Weak { path: wpath.clone(), key: key.clone() })
+        } else if form == SF_WEAK_VECTOR || form == SF_WEAK_SET {
+            let name = enc_decode_text(value.view_of())
+            let idx_name = name.clone()
+            std.text.push(mut idx_name, " index".clone())
+            let idx = match widevideo.host.aaf_cfb.Storage.stream(storage.clone(), idx_name.clone()) {
+                Option.Some(s) => s.clone(),
+                Option.None => return .Err(referenced_quoted("missing weak collection index ".clone(), name.clone(), "".clone())),
+            }
+            if idx.len() < 9 {
+                return .Err("short weak collection index")
+            }
+            let item_count = u32_le(idx.view_of(), 0).to_u64()
+            let tag = u16_le(idx.view_of(), 4)
+            let size = idx[8].to_u64()
+            if item_count > 1000000 || item_count * size + 9 > idx.len() {
+                return .Err("short weak collection index")
+            }
+            let keys: Vec<Vec<u8>> = Vec.with_capacity(item_count)
+            for k in 0..item_count {
+                let key: Vec<u8> = Vec.new()
+                let from = 9 + k * size
+                for bi in from..from + size {
+                    key.push(idx[bi])
+                }
+                keys.push(key.clone())
+            }
+            let wpath = Reader.path(r.clone(), tag)
+            Obj.put(mut object, pid, Value.WeakVec { path: wpath.clone(), keys: keys.clone() })
+        } else if form == SF_DATA_STREAM {
+            if value.len() < 3 {
+                return .Err("short data stream property")
+            }
+            let body: Vec<u8> = Vec.new()
+            for bi in 1..value.len() {
+                body.push(value[bi])
+            }
+            let name = enc_decode_text(body.view_of())
+            let data = match widevideo.host.aaf_cfb.Storage.stream(storage.clone(), name.clone()) {
+                Option.Some(s) => s.clone(),
+                Option.None => return .Err(referenced_quoted("missing data stream ".clone(), name.clone(), "".clone())),
+            }
+            Obj.put(mut object, pid, Value.Stream(data.clone()))
+        } else {
+            Obj.put(mut object, pid, Value.Data(value.clone()))
+        }
+    }
+    .Ok(object.clone())
+}
+
+/// Parse an AAF compound file into its root object (the Root object holding
+/// the MetaDictionary and the Header).
+pub fn read_file(bytes: [u8]) -> Result<Obj, str> {
+    let root_storage = widevideo.host.aaf_cfb.read(bytes)?
+    let paths: Vec<Vec<u16>> = Vec.new()
+    match widevideo.host.aaf_cfb.Storage.stream(root_storage.clone(), "referenced properties".clone()) {
+        Option.Some(rp) => {
+            if rp.len() >= 7 {
+                let count = u16_le(rp.view_of(), 1).to_u64()
+                let current: Vec<u16> = Vec.new()
+                let off: u64 = 7
+                let done: bool = false
+                while off + 2 <= rp.len() && !done {
+                    let pid = u16_le(rp.view_of(), off)
+                    if pid == U16_ZERO {
+                        paths.push(current.clone())
+                        current = Vec.new()
+                        if paths.len() == count {
+                            done = true
+                        }
+                    } else {
+                        current.push(pid)
+                    }
+                    off = off + 2
+                }
+            }
+        }
+        Option.None => (),
+    }
+    let reader = Reader { paths: paths.clone(), objects: 0, owned: Vec.new() }
+    let trail: Vec<str> = Vec.new()
+    trail.push("Root Entry".clone())
+    Reader.obj(mut reader, root_storage, trail.clone(), 0)
+}

@@ -1,0 +1,212 @@
+namespace widevideo.host.aaf_store
+
+// Ports of the store.rs unit tests.
+
+fn expect_obj(class_name: str) -> Obj {
+    match Obj.new(class_name.clone()) {
+        .Ok(o) => o.clone(),
+        .Err(_) => {
+            assert false
+            Obj.with_class(Vec.new())
+        }
+    }
+}
+
+fn expect_written(header: Obj) -> Vec<u8> {
+    match write_file(header.clone()) {
+        .Ok(b) => b.clone(),
+        .Err(_) => {
+            assert false
+            Vec.new()
+        }
+    }
+}
+
+fn expect_read(bytes: Vec<u8>) -> Obj {
+    match read_file(bytes.view_of()) {
+        .Ok(o) => o.clone(),
+        .Err(_) => {
+            assert false
+            Obj.with_class(Vec.new())
+        }
+    }
+}
+
+fn expect_write_err(header: Obj) -> str {
+    match write_file(header.clone()) {
+        .Ok(_) => {
+            assert false
+            "".clone()
+        }
+        .Err(e) => e.clone(),
+    }
+}
+
+fn expect_strong(obj: Obj, pid: u16) -> Obj {
+    match Obj.strong(obj.clone(), pid) {
+        Option.Some(o) => o.clone(),
+        Option.None => {
+            assert false
+            Obj.with_class(Vec.new())
+        }
+    }
+}
+
+fn class_is(obj: Obj, name: str) -> bool {
+    match Obj.class_name(obj.clone()) {
+        Option.Some(n) => n == name,
+        Option.None => false,
+    }
+}
+
+fn text_is(value: Option<str>, expected: str) -> bool {
+    match value {
+        Option.Some(v) => v == expected,
+        Option.None => false,
+    }
+}
+
+fn u16_is(value: Option<u16>, expected: u16) -> bool {
+    match value {
+        Option.Some(v) => v == expected,
+        Option.None => false,
+    }
+}
+
+fn text_contains(haystack: str, needle: str) -> bool {
+    match std.text.find_sub_in(haystack.clone(), 0, haystack.len(), needle.clone()) {
+        Option.Some(_) => true,
+        Option.None => false,
+    }
+}
+
+fn weak_path(type_name: str) -> Vec<u16> {
+    match model_weak_target(type_name.clone()) {
+        .Ok(v) => v.1.clone(),
+        .Err(_) => {
+            assert false
+            Vec.new()
+        }
+    }
+}
+
+test "auid_round_trips_and_civil_dates_are_correct" {
+    let a = auid_of("0d010101-0101-2f00-060e-2b3402060101".clone())
+    assert auid_text(a.clone()) == "0d010101-0101-2f00-060e-2b3402060101"
+    assert parse_auid("not-an-auid".clone()).is_err()
+    let ts = TimeStamp.from_unix_seconds(0)
+    assert ts.year == 1970
+    assert ts.month == 1
+    assert ts.day == 1
+    let ts2 = TimeStamp.from_unix_seconds(1797724799)
+    assert ts2.year == 2026
+    assert ts2.month == 12
+    assert ts2.day == 19
+    assert ts2.hour == 23
+    assert ts2.minute == 59
+    assert ts2.second == 59
+    let ts3 = TimeStamp.from_unix_seconds(951782400)
+    assert ts3.year == 2000
+    assert ts3.month == 2
+    assert ts3.day == 29
+}
+
+test "minimal_header_round_trips_through_compound_file" {
+    let ts = TimeStamp.from_unix_seconds(1797724799)
+    let identification = expect_obj("Identification".clone())
+    Obj.put_text(mut identification, PID_COMPANY_NAME, "wide.video".clone())
+    Obj.put_text(mut identification, PID_PRODUCT_NAME, "wide.video".clone())
+    Obj.put_text(mut identification, PID_PRODUCT_VERSION_STRING, "0.1.0".clone())
+    Obj.put_auid(mut identification, PID_PRODUCT_ID, auid_of("a63c3d1d-71b3-4d0c-9b8c-5f0e8c3b6a11".clone()))
+    Obj.put_data(mut identification, PID_DATE, enc_timestamp(ts))
+    Obj.put_auid(mut identification, PID_GENERATION_AUID, auid_of("11111111-2222-3333-4444-555555555555".clone()))
+    let content = expect_obj("ContentStorage".clone())
+    Obj.put(mut content, PID_MOBS, Value.StrongSet(Vec.new()))
+    let dictionary = expect_obj("Dictionary".clone())
+    let data_def = expect_obj("DataDefinition".clone())
+    Obj.put_auid(mut data_def, PID_IDENTIFICATION, auid_of(widevideo.host.aaf_tables.DEF_DATADEF_SOUND.clone()))
+    Obj.put_text(mut data_def, PID_NAME, "Sound".clone())
+    let sound_defs: Vec<Obj> = Vec.new()
+    sound_defs.push(data_def.clone())
+    Obj.put(mut dictionary, PID_DATA_DEFINITIONS, Value.StrongSet(sound_defs.clone()))
+    let header = expect_obj("Header".clone())
+    Obj.put_data(mut header, PID_BYTE_ORDER, enc_u16v(0x4949))
+    Obj.put_data(mut header, PID_LAST_MODIFIED, enc_timestamp(ts))
+    Obj.put(mut header, PID_CONTENT, Value.Strong(content.clone()))
+    Obj.put(mut header, PID_DICTIONARY, Value.Strong(dictionary.clone()))
+    Obj.put_data(mut header, PID_VERSION, enc_version(1, 1))
+    let ident_list: Vec<Obj> = Vec.new()
+    ident_list.push(identification.clone())
+    Obj.put(mut header, PID_IDENTIFICATION_LIST, Value.StrongVec(ident_list.clone()))
+    Obj.put_data(mut header, PID_OBJECT_MODEL_VERSION, enc_u32(1))
+    Obj.put_auid(mut header, PID_OPERATIONAL_PATTERN, auid_of("0d011201-0100-0000-060e-2b3404010105".clone()))
+    let bytes = expect_written(header.clone())
+    let root = expect_read(bytes.clone())
+    assert class_is(root.clone(), "Root".clone())
+    assert Obj.data(root.clone(), PID_ROOT_HEADER).is_none()
+    let back = expect_strong(root.clone(), PID_ROOT_HEADER)
+    assert class_is(back.clone(), "Header".clone())
+    assert u16_is(Obj.u16(back.clone(), PID_BYTE_ORDER), 0x4949)
+    let ids = Obj.objs(back.clone(), PID_IDENTIFICATION_LIST)
+    assert ids.len() == 1
+    assert text_is(Obj.text(ids[0].clone(), PID_PRODUCT_NAME), "wide.video".clone())
+    let content_back = expect_strong(back.clone(), PID_CONTENT)
+    assert Obj.objs(content_back.clone(), PID_MOBS).len() == 0
+    let dictionary_back = expect_strong(back.clone(), PID_DICTIONARY)
+    let defs = Obj.objs(dictionary_back.clone(), PID_DATA_DEFINITIONS)
+    assert defs.len() == 1
+    assert text_is(Obj.text(defs[0].clone(), PID_NAME), "Sound".clone())
+    let meta = expect_strong(root.clone(), PID_ROOT_META_DICTIONARY)
+    assert class_is(meta.clone(), "MetaDictionary".clone())
+    assert Obj.objs(meta.clone(), PID_META_CLASS_DEFINITIONS).len() > 20
+    assert Obj.objs(meta.clone(), PID_META_TYPE_DEFINITIONS).len() > 50
+}
+
+test "writer_rejects_missing_required_properties_and_dangling_weak_refs" {
+    let header = expect_obj("Header".clone())
+    let err = expect_write_err(header.clone())
+    assert text_contains(err.clone(), "missing its required property".clone())
+    // A ContainerDefinition weak reference to a definition that is not in the dictionary.
+    let ts = TimeStamp.from_unix_seconds(0)
+    let identification = expect_obj("Identification".clone())
+    Obj.put_text(mut identification, PID_COMPANY_NAME, "c".clone())
+    Obj.put_text(mut identification, PID_PRODUCT_NAME, "p".clone())
+    Obj.put_text(mut identification, PID_PRODUCT_VERSION_STRING, "1".clone())
+    Obj.put_auid(mut identification, PID_PRODUCT_ID, Vec.filled(16, BYTE_ZERO))
+    Obj.put_data(mut identification, PID_DATE, enc_timestamp(ts))
+    Obj.put_auid(mut identification, PID_GENERATION_AUID, Vec.filled(16, BYTE_ZERO))
+    let descriptor = expect_obj("WAVEDescriptor".clone())
+    Obj.put_rational(mut descriptor, PID_SAMPLE_RATE, 48000, 1)
+    Obj.put_i64(mut descriptor, PID_FILE_LENGTH, 100)
+    Obj.put_data(mut descriptor, PID_WAVE_SUMMARY, Vec.filled(16, BYTE_ZERO))
+    Obj.put(mut descriptor, PID_CONTAINER_FORMAT, Value.Weak {
+        path: weak_path("ContainerDefinitionWeakReference".clone()),
+        key: auid_of(widevideo.host.aaf_tables.DEF_CONTAINERDEF_EXTERNAL.clone()),
+    })
+    let dictionary = expect_obj("Dictionary".clone())
+    Obj.put(mut dictionary, PID_DATA_DEFINITIONS, Value.StrongSet(Vec.new()))
+    // A descriptor whose ContainerFormat names a definition the file does
+    // not hold must be refused rather than written as a dangling reference.
+    let mob = expect_obj("SourceMob".clone())
+    Obj.put_data(mut mob, PID_MOB_ID, Vec.filled(32, 7u8))
+    Obj.put(mut mob, PID_SLOTS, Value.StrongVec(Vec.new()))
+    Obj.put_data(mut mob, PID_MOB_LAST_MODIFIED, enc_timestamp(ts))
+    Obj.put_data(mut mob, PID_MOB_CREATION_TIME, enc_timestamp(ts))
+    Obj.put(mut mob, PID_ESSENCE_DESCRIPTION, Value.Strong(descriptor.clone()))
+    let content = expect_obj("ContentStorage".clone())
+    let mobs: Vec<Obj> = Vec.new()
+    mobs.push(mob.clone())
+    Obj.put(mut content, PID_MOBS, Value.StrongSet(mobs.clone()))
+    let header2 = expect_obj("Header".clone())
+    Obj.put_data(mut header2, PID_BYTE_ORDER, enc_u16v(0x4949))
+    Obj.put_data(mut header2, PID_LAST_MODIFIED, enc_timestamp(ts))
+    Obj.put(mut header2, PID_CONTENT, Value.Strong(content.clone()))
+    Obj.put(mut header2, PID_DICTIONARY, Value.Strong(dictionary.clone()))
+    Obj.put_data(mut header2, PID_VERSION, enc_version(1, 1))
+    let ident_list: Vec<Obj> = Vec.new()
+    ident_list.push(identification.clone())
+    Obj.put(mut header2, PID_IDENTIFICATION_LIST, Value.StrongVec(ident_list.clone()))
+    Obj.put_data(mut header2, PID_OBJECT_MODEL_VERSION, enc_u32(1))
+    let err2 = expect_write_err(header2.clone())
+    assert text_contains(err2.clone(), "refers to an object the file does not hold".clone())
+}
