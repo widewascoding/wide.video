@@ -1,0 +1,270 @@
+namespace widevideo.host.aaf_util
+
+// Shared helpers for AAF timeline export and import: identifier generation,
+// edit-unit conversions and media URL handling.
+// Port of crates/widevideo-host/src/aaf/util.rs.
+
+/// Sample rate at which audio tracks and sound descriptors are written. The
+/// project model stores audio clip times in frames and does not record a file
+/// sample rate, so audio slots use a fixed 48 kHz edit rate.
+pub const AAF_AUDIO_SAMPLE_RATE: u32 = 48000
+
+fn div_round_i64(value: i64, divisor: i64) -> i64 {
+    let d = if divisor < 1 { 1 } else { divisor }
+    if value >= 0 {
+        (value + d / 2) / d
+    } else {
+        -(((-value) + d / 2) / d)
+    }
+}
+
+fn div_round_f64(value: f64, divisor: f64) -> i64 {
+    let d = if divisor < 1.0 { 1.0 } else { divisor }
+    if value >= 0.0 {
+        ((value + d / 2.0) / d).to_i64()
+    } else {
+        -(((-value) + d / 2.0) / d).to_i64()
+    }
+}
+
+fn mul3_checked(a: i64, b: i64, c: i64) -> Option<i64> {
+    let out: Option<i64> = try {
+        .Some(a.checked_mul(b)?.checked_mul(c)?)
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+fn mul2_checked(a: i64, b: i64) -> Option<i64> {
+    let out: Option<i64> = try {
+        .Some(a.checked_mul(b)?)
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+/// Convert a frame position at rate to 48 kHz audio samples.
+pub fn frame_to_samples(frame: i64, rate: widevideo.core.FrameRate) -> i64 {
+    let num: i64 = if rate.num > 0 { rate.num.to_i64() } else { 1 }
+    let den: i64 = if rate.den > 0 { rate.den.to_i64() } else { 1 }
+    match mul3_checked(frame, AAF_AUDIO_SAMPLE_RATE.to_i64(), den) {
+        Option.Some(product) => div_round_i64(product, num),
+        Option.None => div_round_f64(frame.to_f64() * AAF_AUDIO_SAMPLE_RATE.to_f64() * den.to_f64(), num.to_f64()),
+    }
+}
+
+/// Convert 48 kHz audio samples back to frames at rate.
+pub fn samples_to_frame(samples: i64, rate: widevideo.core.FrameRate) -> i64 {
+    let num: i64 = if rate.num > 0 { rate.num.to_i64() } else { 1 }
+    let den: i64 = if rate.den > 0 { rate.den.to_i64() } else { 1 }
+    match mul2_checked(samples, num) {
+        Option.Some(product) => match mul2_checked(AAF_AUDIO_SAMPLE_RATE.to_i64(), den) {
+            Option.Some(divisor) => div_round_i64(product, divisor),
+            Option.None => div_round_f64(product.to_f64(), AAF_AUDIO_SAMPLE_RATE.to_f64() * den.to_f64()),
+        },
+        Option.None => div_round_f64(samples.to_f64() * num.to_f64(), AAF_AUDIO_SAMPLE_RATE.to_f64() * den.to_f64()),
+    }
+}
+
+/// Convert a position in edit units at edit_rate (numerator/denominator
+/// edits per second) to project frames at project_rate.
+pub fn units_to_frames(units: i64, edit_rate: (i64, i64), project_rate: widevideo.core.FrameRate) -> Option<i64> {
+    let ernum = edit_rate.0
+    let erden = edit_rate.1
+    if ernum <= 0 || erden <= 0 || project_rate.num == 0 || project_rate.den == 0 {
+        return Option.None
+    }
+    let pnum: i64 = project_rate.num.to_i64()
+    let pden: i64 = project_rate.den.to_i64()
+    match mul3_checked(units, erden, pnum) {
+        Option.Some(product) => match mul2_checked(ernum, pden) {
+            Option.Some(divisor) => Option.Some(div_round_i64(product, divisor)),
+            Option.None => Option.Some(div_round_f64(product.to_f64(), ernum.to_f64() * pden.to_f64())),
+        },
+        Option.None => Option.Some(div_round_f64(units.to_f64() * erden.to_f64() * pnum.to_f64(), ernum.to_f64() * pden.to_f64())),
+    }
+}
+
+fn fnv1a(bytes: [u8], basis: u64) -> u64 {
+    let hash: u64 = basis
+    for i in 0..bytes.len() {
+        hash = hash ^ bytes[i].to_u64()
+        hash = std.u64.wrapping_mul(hash, 0x00000100000001b3)
+    }
+    hash
+}
+
+/// A deterministic, well-formed looking 16-byte AUID derived from seed.
+pub fn hash16(seed: str) -> Vec<u8> {
+    let seed_bytes = std.bytes.of_str(seed.clone())
+    let a = fnv1a(seed_bytes.view_of(), 0xcbf29ce484222325)
+    let b = fnv1a(seed_bytes.view_of(), a ^ 0x9e3779b97f4a7c15)
+    let out: Vec<u8> = Vec.new()
+    out.push_u64_le(a)
+    out.push_u64_le(b)
+    out.clone()
+}
+
+/// A deterministic 32-byte MobID for seed: a 12-byte SMPTE UMID label and
+/// material-number header followed by 16 bytes of material derived from the
+/// seed.
+pub fn mob_id(seed: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(32, 0u8)
+    out[0] = 0x06
+    out[1] = 0x0a
+    out[2] = 0x2b
+    out[3] = 0x34
+    out[4] = 0x01
+    out[5] = 0x01
+    out[6] = 0x01
+    out[7] = 0x01
+    out[8] = 0x01
+    out[9] = 0x01
+    out[10] = 0x0f
+    out[11] = 0x00
+    out[12] = 0x13
+    let material = hash16(seed.clone())
+    for i in 0..16 {
+        out[16 + i] = material[i]
+    }
+    out.clone()
+}
+
+/// A weak reference to a definition/mob collection member keyed by key.
+pub fn weak_ref(type_name: str, key: Vec<u8>) -> Result<widevideo.host.aaf_store.Value, str> {
+    let target = widevideo.host.aaf_store.model_weak_target(type_name.clone())?
+    .Ok(widevideo.host.aaf_store.Value.Weak { path: target.1.clone(), key: key.clone() })
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    if byte >= 48 && byte <= 57 {
+        Option.Some(byte - 48)
+    } else if byte >= 97 && byte <= 102 {
+        Option.Some(byte - 97 + 10)
+    } else if byte >= 65 && byte <= 70 {
+        Option.Some(byte - 65 + 10)
+    } else {
+        Option.None
+    }
+}
+
+pub fn percent_decode(input: str) -> str {
+    let bytes = std.bytes.of_str(input.clone())
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let index: u64 = 0
+    while index < bytes.len() {
+        if bytes[index] == 37 && index + 2 < bytes.len() {
+            let high = hex_value(bytes[index + 1])
+            let low = hex_value(bytes[index + 2])
+            let decoded: bool = false
+            match high {
+                Option.Some(h) => match low {
+                    Option.Some(l) => {
+                        out.push(h * 16 + l)
+                        index = index + 3
+                        decoded = true
+                    }
+                    Option.None => (),
+                },
+                Option.None => (),
+            }
+            if decoded {
+                continue
+            }
+        }
+        out.push(bytes[index])
+        index = index + 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Convert a media resource path to a file:// URL for a NetworkLocator.
+/// Relative paths are made absolute-looking so the URL stays well formed;
+/// Windows drive paths become file:///C:/...
+pub fn path_to_url(resource: str) -> str {
+    let trimmed = std.text.trim(resource.clone())
+    let normalised = std.text.replace(trimmed.clone(), "\\".clone(), "/".clone())
+    if std.text.starts_with(normalised.clone(), "file:".clone()) {
+        return normalised
+    }
+    let encoded = ""
+    for ch in normalised.clone().chars() {
+        if ch == 32 {
+            std.text.push(mut encoded, "%20".clone())
+        } else if ch == 37 {
+            std.text.push(mut encoded, "%25".clone())
+        } else if ch == 35 {
+            std.text.push(mut encoded, "%23".clone())
+        } else if ch == 63 {
+            std.text.push(mut encoded, "%3F".clone())
+        } else if ch == 34 {
+            std.text.push(mut encoded, "%22".clone())
+        } else {
+            std.text.push_scalar(mut encoded, ch)
+        }
+    }
+    if std.text.starts_with(encoded.clone(), "/".clone()) {
+        let out = "file://".clone()
+        std.text.push(mut out, encoded.clone())
+        out.clone()
+    } else {
+        let out = "file:///".clone()
+        std.text.push(mut out, encoded.clone())
+        out.clone()
+    }
+}
+
+fn is_alpha_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn drop_first_char(s: str) -> str {
+    let out = ""
+    let skipped: bool = false
+    for ch in s.clone().chars() {
+        if !skipped {
+            skipped = true
+            continue
+        }
+        std.text.push_scalar(mut out, ch)
+    }
+    out.clone()
+}
+
+/// Convert a NetworkLocator URL (or a plain path) to a filesystem path.
+/// Returns None for unsupported URI schemes.
+pub fn url_to_path(src: str) -> Option<str> {
+    let raw = std.text.trim(src.clone())
+    if raw.len() == 0 {
+        return Option.None
+    }
+    let after: str = ""
+    if !std.text.starts_with(raw.clone(), "file://".clone()) {
+        if std.text.contains(raw.clone(), "://".clone()) {
+            return Option.None
+        }
+        return Option.Some(percent_decode(raw.clone()))
+    }
+    after = std.text.strip_prefix(raw.clone(), "file://".clone()) ?? "".clone()
+    after = std.text.strip_prefix(after.clone(), "localhost".clone()) ?? after.clone()
+    let decoded = percent_decode(after.clone())
+    let bytes = std.bytes.of_str(decoded.clone())
+    // Windows drive URL: /D:/media/... -> D:/media/...
+    if bytes.len() >= 3 && bytes[0] == 47 && is_alpha_byte(bytes[1]) && bytes[2] == 58 {
+        return Option.Some(drop_first_char(decoded.clone()))
+    }
+    // Windows drive URL without the third slash: file://D:/media/...
+    if bytes.len() >= 2 && is_alpha_byte(bytes[0]) && bytes[1] == 58 {
+        return Option.Some(decoded.clone())
+    }
+    // UNC share: server/share/... -> \\server\share\...
+    if !std.text.starts_with(decoded.clone(), "/".clone()) && std.text.contains(decoded.clone(), "/".clone()) {
+        let replaced = std.text.replace(decoded.clone(), "/".clone(), "\\".clone())
+        let out = "\\\\".clone()
+        std.text.push(mut out, replaced.clone())
+        return Option.Some(out.clone())
+    }
+    Option.Some(decoded.clone())
+}

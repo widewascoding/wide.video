@@ -1,0 +1,85 @@
+namespace widevideo.host.aaf_util
+
+// Ports of the util.rs unit tests.
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn option_i64_is(v: Option<i64>, expected: i64) -> bool {
+    match v {
+        Option.Some(x) => x == expected,
+        Option.None => false,
+    }
+}
+
+fn option_i64_none(v: Option<i64>) -> bool {
+    match v {
+        Option.Some(_) => false,
+        Option.None => true,
+    }
+}
+
+fn option_str_is(v: Option<str>, expected: str) -> bool {
+    match v {
+        Option.Some(x) => x == expected,
+        Option.None => false,
+    }
+}
+
+fn option_str_none(v: Option<str>) -> bool {
+    match v {
+        Option.Some(_) => false,
+        Option.None => true,
+    }
+}
+
+test "frame_and_sample_conversions_round_trip" {
+    let pal = widevideo.core.FrameRate.new(25, 1).value()?
+    assert frame_to_samples(25, pal) == 48000
+    assert samples_to_frame(48000, pal) == 25
+    let ntsc = widevideo.core.FrameRate.new(30000, 1001).value()?
+    let frames: Vec<i64> = Vec.new()
+    frames.push(0)
+    frames.push(1)
+    frames.push(2)
+    frames.push(25)
+    frames.push(1001)
+    frames.push(108000)
+    for i in 0..frames.len() {
+        let frame = frames[i]
+        let samples = frame_to_samples(frame, ntsc)
+        assert samples_to_frame(samples, ntsc) == frame
+    }
+    assert option_i64_is(units_to_frames(48000, (48000, 1), pal), 25)
+    assert option_i64_is(units_to_frames(25, (1, 1), pal), 625)
+    assert option_i64_none(units_to_frames(1, (0, 1), pal))
+}
+
+test "urls_and_identifiers_are_well_formed" {
+    assert path_to_url("C:\\media\\Shot One.mov".clone()) == "file:///C:/media/Shot%20One.mov".clone()
+    assert option_str_is(url_to_path("file:///C:/media/Shot%20One.mov".clone()), "C:/media/Shot One.mov".clone())
+    assert option_str_is(url_to_path("file://C:/media/Shot%20One.mov".clone()), "C:/media/Shot One.mov".clone())
+    assert option_str_is(url_to_path("file://localhost/C:/media/a.mov".clone()), "C:/media/a.mov".clone())
+    assert option_str_none(url_to_path("https://example.com/a.mov".clone()))
+    let a = mob_id("one".clone())
+    let b = mob_id("two".clone())
+    assert a.len() == 32
+    assert a != b
+    let other = mob_id("other".clone())
+    let a12: Vec<u8> = Vec.new()
+    let o12: Vec<u8> = Vec.new()
+    for i in 0..12 {
+        a12.push(a[i])
+        o12.push(other[i])
+    }
+    assert bytes_equal(a12.view_of(), o12.view_of())
+}
