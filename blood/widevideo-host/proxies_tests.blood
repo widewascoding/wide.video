@@ -1,0 +1,272 @@
+namespace widevideo.host.proxies
+
+// Ports of the proxies.rs unit tests.
+
+fn record(id: str, resource: str, proxy: str) -> ProxyRecord {
+    ProxyRecord {
+        source_id: id.clone(),
+        resource: resource.clone(),
+        proxy: proxy.clone(),
+        target_height: 480,
+        width: 600,
+        height: 480,
+        original_bytes: 100,
+        original_mtime_ns: Option.None,
+        proxy_bytes: 20,
+        generated_at: 1,
+    }
+}
+
+fn write_text(path: str, text: str) needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(text.clone()))?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match res {
+        .Ok(()) => (),
+        .Err(_) => assert false,
+    }
+}
+
+test "target_height_auto_and_explicit" {
+    assert target_height(2160, Option.None) == 540
+    assert target_height(1080, Option.None) == 540
+    assert target_height(1080, Option.Some(720)) == 720
+    assert target_height(576, Option.None) == 480
+    assert target_height(480, Option.None) == 480
+    assert target_height(576, Option.Some(2160)) == 576
+    assert target_height(1080, Option.Some(10)) == 64
+    assert target_height(0, Option.Some(360)) == 360
+}
+
+test "proxy_candidates_skip_generators" {
+    assert is_proxy_candidate(r#"C:\media\clip.mp4"#.clone())
+    assert is_proxy_candidate("media/clip.mp4".clone())
+    assert !is_proxy_candidate("".clone())
+    assert !is_proxy_candidate("<producer>".clone())
+    assert !is_proxy_candidate("black".clone())
+    assert !is_proxy_candidate("0".clone())
+    assert !is_proxy_candidate("https://example.com/a.mp4".clone())
+    // Audio-only media has no picture to proxy.
+    assert !is_proxy_candidate(r#"C:\media\voice.wav"#.clone())
+    assert !is_proxy_candidate("music/theme.MP3".clone())
+}
+
+test "project_swap_rewrites_only_proxied_resources" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let xml = r#"<kdenlive><property name="resource">C:\a &amp; b\clip.mp4</property><property name="resource">other.mp4</property><property name="resource">C:\a &amp; b\clip.mp4</property></kdenlive>"#.clone()
+        let missing = record("s1".clone(), r#"C:\a & b\clip.mp4"#.clone(), r#"C:\does-not-exist\proxy.mp4"#.clone())
+        // A record whose proxy file is missing never rewrites anything.
+        let recs: Vec<ProxyRecord> = Vec.new()
+        recs.push(missing.clone())
+        let unchanged_result = proxy_project_xml(xml.clone(), recs)
+        assert unchanged_result.1 == 0
+        assert unchanged_result.0 == xml
+
+        // A record whose proxy file exists rewrites every matching resource.
+        let t = std.test.TempDir.with_prefix("widevideo-proxy-swap-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let proxy_file = std.path.join(dir.clone(), "s1-480p.mp4".clone())
+        write_text(proxy_file.clone(), "x".clone())
+        let proxy_text = proxy_file.clone()
+        let existing = record("s1".clone(), r#"C:\a & b\clip.mp4"#.clone(), proxy_text.clone())
+        let existing_recs: Vec<ProxyRecord> = Vec.new()
+        existing_recs.push(existing.clone())
+        let out_result = proxy_project_xml(xml.clone(), existing_recs)
+        let out = out_result.0
+        assert out_result.1 == 2
+        assert out.contains("<property name=\"resource\">${proxy_text}</property>".clone())
+        assert out.contains("<property name=\"resource\">other.mp4</property>".clone())
+        assert !out.contains("clip.mp4".clone())
+    }
+}
+
+test "project_swap_rewrites_timewarp_producers" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-proxy-timewarp-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let proxy_file = std.path.join(dir.clone(), "s1-480p.mp4".clone())
+        write_text(proxy_file.clone(), "x".clone())
+        let proxy_text = proxy_file.clone()
+        let existing = record("s1".clone(), r#"C:\a & b\clip.mp4"#.clone(), proxy_text.clone())
+        let xml = r#"<kdenlive><producer id="producer6"><property name="resource">2:C:\a &amp; b\clip.mp4</property><property name="mlt_service">timewarp</property><property name="warp_resource">C:\a &amp; b\clip.mp4</property></producer><producer id="producer7"><property name="resource">fast:C:\a &amp; b\clip.mp4</property><property name="warp_resource">C:\a &amp; b\clip.mp4</property></producer></kdenlive>"#.clone()
+        let recs: Vec<ProxyRecord> = Vec.new()
+        recs.push(existing.clone())
+        let result = proxy_project_xml(xml.clone(), recs)
+        let out = result.0
+        assert result.1 == 1
+        let escaped_proxy = std.text.replace(proxy_text.clone(), "&".clone(), "&amp;".clone())
+        assert out.contains("<property name=\"resource\">2:${escaped_proxy}</property>".clone())
+        assert std.text.count(out.clone(), "<property name=\"warp_resource\">${escaped_proxy}</property>".clone()) == 1
+        // A non-numeric prefix is not a timewarp speed and stays untouched,
+        // including its warp_resource.
+        assert out.contains(r#"<property name="resource">fast:C:\a &amp; b\clip.mp4</property>"#.clone())
+        assert !out.contains(r#"2:C:\a &amp; b\clip.mp4"#.clone())
+    }
+}
+
+test "merge_records_replaces_by_source_and_keeps_others" {
+    let existing: Vec<ProxyRecord> = Vec.new()
+    existing.push(record("s1".clone(), "a.mp4".clone(), "p/a.mp4".clone()))
+    existing.push(record("s2".clone(), "b.mp4".clone(), "p/b.mp4".clone()))
+    let updated = record("s1".clone(), "a.mp4".clone(), "p/a2.mp4".clone())
+    updated.height = 720
+    let fresh: Vec<ProxyRecord> = Vec.new()
+    fresh.push(updated.clone())
+    merge_records(mut existing, fresh)
+    assert existing.len() == 2
+    assert existing[0].proxy == "p/a2.mp4"
+    assert existing[0].height == 720
+    assert existing[1].source_id == "s2"
+
+    // A re-imported source under the same id supersedes the stale entry.
+    let moved = record("s1".clone(), "moved.mp4".clone(), "p/moved.mp4".clone())
+    let moved_fresh: Vec<ProxyRecord> = Vec.new()
+    moved_fresh.push(moved.clone())
+    merge_records(mut existing, moved_fresh)
+    assert existing.len() == 2
+    let has_moved = false
+    let has_s2 = false
+    let i: u64 = 0
+    while i < existing.len() {
+        if existing[i].source_id == "s1" && existing[i].resource == "moved.mp4" {
+            has_moved = true
+        }
+        if existing[i].source_id == "s2" {
+            has_s2 = true
+        }
+        i += 1
+    }
+    assert has_moved
+    assert has_s2
+}
+
+test "index_roundtrips_and_tolerates_corruption" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-proxy-index-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        assert load_index(dir.clone()).len() == 0
+
+        let records: Vec<ProxyRecord> = Vec.new()
+        records.push(record("s1".clone(), "a.mp4".clone(), "p/a.mp4".clone()))
+        match save_index(dir.clone(), records.clone()) {
+            .Ok(()) => (),
+            .Err(_) => assert false,
+        }
+        let loaded = load_index(dir.clone())
+        assert loaded.len() == 1
+        assert loaded[0].source_id == "s1"
+        assert loaded[0].resource == "a.mp4"
+        assert loaded[0].proxy == "p/a.mp4"
+        assert loaded[0].target_height == 480
+        assert loaded[0].width == 600
+        assert loaded[0].height == 480
+        assert loaded[0].original_bytes == 100
+        assert loaded[0].original_mtime_ns.is_none()
+        assert loaded[0].proxy_bytes == 20
+        assert loaded[0].generated_at == 1
+
+        let index_file = std.path.join(proxy_dir(dir.clone()), "index.json".clone())
+        write_text(index_file.clone(), "{not json".clone())
+        assert load_index(dir.clone()).len() == 0
+    }
+}
+
+test "freshness_detects_changed_size_and_mtime" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-proxy-fresh-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let original = std.path.join(dir.clone(), "orig.mp4".clone())
+        let proxy_file = std.path.join(dir.clone(), "s1-480p.mp4".clone())
+        write_text(original.clone(), "abc".clone())
+        write_text(proxy_file.clone(), "p".clone())
+        let rec = record("s1".clone(), "orig.mp4".clone(), proxy_file.clone())
+        rec.original_bytes = 3
+        rec.original_mtime_ns = file_modified_ns(original.clone())
+
+        // Matching size and mtime: fresh.
+        assert record_freshness(rec.clone(), original.clone()) == .Fresh
+
+        // A different recorded mtime is stale even when the size matches.
+        let old_mtime = rec.clone()
+        let base_ns = match rec.original_mtime_ns {
+            .Some(n) => n,
+            .None => 0,
+        }
+        old_mtime.original_mtime_ns = Option.Some(base_ns + 1)
+        assert record_freshness(old_mtime.clone(), original.clone()) == .Stale
+
+        // A size change is stale.
+        let wrong_size = rec.clone()
+        wrong_size.original_bytes = 4
+        assert record_freshness(wrong_size.clone(), original.clone()) == .Stale
+
+        // Legacy records without a fingerprint only compare the size.
+        let legacy = rec.clone()
+        legacy.original_mtime_ns = Option.None
+        assert record_freshness(legacy.clone(), original.clone()) == .Fresh
+
+        // Missing proxy file -> Missing; missing original leaves proxy usable.
+        remove_quiet(proxy_file.clone())
+        assert record_freshness(rec.clone(), original.clone()) == .Missing
+        write_text(proxy_file.clone(), "p".clone())
+        remove_quiet(original.clone())
+        assert record_freshness(rec.clone(), original.clone()) == .Fresh
+
+        // Rewriting the same-size original after a pause changes its mtime.
+        write_text(original.clone(), "abc".clone())
+        rec.original_mtime_ns = file_modified_ns(original.clone())
+        std.sys.Clock.sleep(std.time.Duration { ns: 30000000 })
+        write_text(original.clone(), "abc".clone())
+        assert record_freshness(rec.clone(), original.clone()) == .Stale
+    }
+}
+
+test "delete_proxies_removes_records_files_and_orphans" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("widevideo-proxy-del-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let pdir = proxy_dir(dir.clone())
+        let made: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.make_dir_all(pdir.clone())?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        match made { .Ok(()) => (), .Err(_) => assert false }
+        let s1_480 = std.path.join(pdir.clone(), "s1-480p.mp4".clone())
+        let s1_240 = std.path.join(pdir.clone(), "s1-240p.mp4".clone())
+        let s2_480 = std.path.join(pdir.clone(), "s2-480p.mp4".clone())
+        write_text(s1_480.clone(), "aaaa".clone())
+        write_text(s1_240.clone(), "bb".clone())
+        write_text(s2_480.clone(), "cccc".clone())
+        let records: Vec<ProxyRecord> = Vec.new()
+        records.push(record("s1".clone(), "a.mp4".clone(), s1_480.clone()))
+        records.push(record("s2".clone(), "b.mp4".clone(), s2_480.clone()))
+        // Also leave an unrelated non-proxy file that must survive.
+        write_text(std.path.join(pdir.clone(), "s1-notes.txt".clone()), "keep".clone())
+
+        let removal = delete_proxies(dir.clone(), "s1".clone(), mut records)
+        assert removal.removed_records == 1
+        assert removal.removed_files.len() == 2
+        assert removal.freed_bytes == 6
+        assert !path_exists(s1_480.clone()) && !path_exists(s1_240.clone())
+        assert path_exists(s2_480.clone())
+        assert path_exists(std.path.join(pdir.clone(), "s1-notes.txt".clone()))
+        assert records.len() == 1
+        assert records[0].source_id == "s2"
+
+        // Deleting a source with no proxy is a quiet no-op.
+        let none = delete_proxies(dir.clone(), "s9".clone(), mut records)
+        assert none.removed_records == 0
+        assert none.removed_files.len() == 0
+        assert none.freed_bytes == 0
+    }
+}

@@ -1,0 +1,1069 @@
+namespace widevideo.host.proxies
+
+// Editing proxies: small FFmpeg transcodes of heavy bin media.
+// Port of crates/widevideo-host/src/proxies.rs.
+
+pub const PROXY_DIR: str = "proxies"
+const INDEX_FILE: str = "index.json"
+
+@derive(Eq)
+pub struct ProxyRecord {
+    pub source_id: str
+    /// Resource string as stored in the project bin (used to locate it in XML).
+    pub resource: str
+    pub proxy: str
+    pub target_height: u32
+    pub width: u32
+    pub height: u32
+    pub original_bytes: u64
+    /// Modification time of the original when the proxy was built (nanoseconds
+    /// since the Unix epoch). Missing on records written before freshness
+    /// tracking existed; those fall back to comparing original_bytes.
+    pub original_mtime_ns: Option<u64>
+    pub proxy_bytes: u64
+    pub generated_at: u64
+}
+
+/// Whether an indexed proxy still matches the source media on disk.
+@derive(Copy, Eq)
+pub enum ProxyFreshness {
+    Fresh,
+    Stale,
+    Missing,
+}
+
+@derive(Eq)
+pub struct ProxyRemoval {
+    pub removed_records: u64
+    pub removed_files: Vec<str>
+    pub freed_bytes: u64
+}
+
+pub struct ProxyBuild {
+    pub record: ProxyRecord
+    pub replaced_existing: bool
+}
+
+// ---------------------------------------------------------------------------
+// Paths and filesystem helpers.
+
+pub fn proxy_dir(session_dir: str) -> str {
+    std.path.join(session_dir.clone(), PROXY_DIR.clone())
+}
+
+fn index_path(session_dir: str) -> str {
+    std.path.join(proxy_dir(session_dir.clone()), INDEX_FILE.clone())
+}
+
+fn is_absolute_path(path: str) -> bool {
+    if path.len() == 0 {
+        return false
+    }
+    let first = path.byte(0)
+    if first == 47 || first == 92 {
+        return true
+    }
+    if path.len() >= 3 && path.byte(1) == 58 && (path.byte(2) == 92 || path.byte(2) == 47) {
+        return true
+    }
+    false
+}
+
+pub fn resolve_source_path(source_dir: str, resource: str) -> str {
+    if is_absolute_path(resource.clone()) {
+        resource.clone()
+    } else {
+        std.path.join(source_dir.clone(), resource.clone())
+    }
+}
+
+fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    let out: bool = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        _ => false,
+    }
+    out
+}
+
+fn stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let out: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path.clone())?)
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+fn file_len_or_zero(path: str) -> u64 needs { std.sys.Fs } {
+    match stat_opt(path.clone()) {
+        .Some(st) => st.len,
+        .None => 0,
+    }
+}
+
+/// Modification time of path in nanoseconds since the Unix epoch.
+pub fn file_modified_ns(path: str) -> Option<u64> needs { std.sys.Fs } {
+    match stat_opt(path.clone()) {
+        .Some(st) => {
+            let ns = st.modified.ns
+            if ns >= 0 {
+                Option.Some(ns.to_u64())
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON codecs mirroring the serde formats.
+
+pub fn proxy_record_to_json(record: ProxyRecord) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("source_id".clone(), std.json.Value.Str { value: record.source_id.clone() }))
+    entries.push(("resource".clone(), std.json.Value.Str { value: record.resource.clone() }))
+    entries.push(("proxy".clone(), std.json.Value.Str { value: record.proxy.clone() }))
+    entries.push(("target_height".clone(), std.json.Value.from_u64(record.target_height.to_u64())))
+    entries.push(("width".clone(), std.json.Value.from_u64(record.width.to_u64())))
+    entries.push(("height".clone(), std.json.Value.from_u64(record.height.to_u64())))
+    entries.push(("original_bytes".clone(), std.json.Value.from_u64(record.original_bytes)))
+    let mtime_value: std.json.Value = match record.original_mtime_ns {
+        .Some(ns) => std.json.Value.from_u64(ns),
+        .None => std.json.Value.Null,
+    }
+    entries.push(("original_mtime_ns".clone(), mtime_value))
+    entries.push(("proxy_bytes".clone(), std.json.Value.from_u64(record.proxy_bytes)))
+    entries.push(("generated_at".clone(), std.json.Value.from_u64(record.generated_at)))
+    widevideo.host.codec.json_obj(entries)
+}
+
+/// JSON view used by media.proxies / media.proxy.
+pub fn proxies_json(proxies: Vec<ProxyRecord>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    let i: u64 = 0
+    while i < proxies.len() {
+        items.push(proxy_record_to_json(proxies[i].clone()))
+        i += 1
+    }
+    widevideo.host.codec.json_list(items)
+}
+
+pub fn proxy_removal_to_json(removal: ProxyRemoval) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("removed_records".clone(), std.json.Value.from_u64(removal.removed_records)))
+    let files: Vec<std.json.Value> = Vec.new()
+    let i: u64 = 0
+    while i < removal.removed_files.len() {
+        files.push(std.json.Value.Str { value: removal.removed_files[i].clone() })
+        i += 1
+    }
+    entries.push(("removed_files".clone(), widevideo.host.codec.json_list(files)))
+    entries.push(("freed_bytes".clone(), std.json.Value.from_u64(removal.freed_bytes)))
+    widevideo.host.codec.json_obj(entries)
+}
+
+pub fn proxy_freshness_str(freshness: ProxyFreshness) -> str {
+    match freshness {
+        .Fresh => "fresh".clone(),
+        .Stale => "stale".clone(),
+        .Missing => "missing".clone(),
+    }
+}
+
+fn get_u64_field(v: std.json.Value, key: str) -> Option<u64> {
+    match widevideo.host.codec.json_get(v.clone(), key.clone()) {
+        .Some(field) => field.as_u64(),
+        .None => Option.None,
+    }
+}
+
+fn get_u32_field(v: std.json.Value, key: str) -> Option<u32> {
+    match get_u64_field(v.clone(), key.clone()) {
+        .Some(n) => {
+            if n > 4294967295 {
+                Option.None
+            } else {
+                Option.Some(n.to_u32())
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+fn get_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match widevideo.host.codec.json_get(v.clone(), key.clone()) {
+        .Some(field) => match field.as_str() {
+            .Some(s) => Option.Some(s.clone()),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+fn record_from_json(v: std.json.Value) -> Option<ProxyRecord> {
+    if !std.json.Value.is_object(v.clone()) {
+        return Option.None
+    }
+    let source_id = match get_str_field(v.clone(), "source_id".clone()) {
+        .Some(s) => s,
+        .None => return Option.None,
+    }
+    let resource = match get_str_field(v.clone(), "resource".clone()) {
+        .Some(s) => s,
+        .None => return Option.None,
+    }
+    let proxy = match get_str_field(v.clone(), "proxy".clone()) {
+        .Some(s) => s,
+        .None => return Option.None,
+    }
+    let target_height = match get_u32_field(v.clone(), "target_height".clone()) {
+        .Some(n) => n,
+        .None => return Option.None,
+    }
+    let width = match get_u32_field(v.clone(), "width".clone()) {
+        .Some(n) => n,
+        .None => return Option.None,
+    }
+    let height = match get_u32_field(v.clone(), "height".clone()) {
+        .Some(n) => n,
+        .None => return Option.None,
+    }
+    let original_bytes = match get_u64_field(v.clone(), "original_bytes".clone()) {
+        .Some(n) => n,
+        .None => return Option.None,
+    }
+    let mtime_opt: Option<Option<u64>> = match widevideo.host.codec.json_get(v.clone(), "original_mtime_ns".clone()) {
+        .None => Option.Some(Option.None),
+        .Some(field) => {
+            if field.is_null() {
+                Option.Some(Option.None)
+            } else {
+                match field.as_u64() {
+                    .Some(n) => Option.Some(Option.Some(n)),
+                    .None => Option.None,
+                }
+            }
+        },
+    }
+    let original_mtime_ns = match mtime_opt {
+        .Some(m) => m,
+        .None => return Option.None,
+    }
+    let proxy_bytes = match get_u64_field(v.clone(), "proxy_bytes".clone()) {
+        .Some(n) => n,
+        .None => return Option.None,
+    }
+    let generated_at = match get_u64_field(v.clone(), "generated_at".clone()) {
+        .Some(n) => n,
+        .None => return Option.None,
+    }
+    Option.Some(ProxyRecord {
+        source_id: source_id.clone(),
+        resource: resource.clone(),
+        proxy: proxy.clone(),
+        target_height: target_height,
+        width: width,
+        height: height,
+        original_bytes: original_bytes,
+        original_mtime_ns: original_mtime_ns,
+        proxy_bytes: proxy_bytes,
+        generated_at: generated_at,
+    })
+}
+
+fn parse_index_value(root: std.json.Value) -> Option<Vec<ProxyRecord>> {
+    if !std.json.Value.is_object(root.clone()) {
+        return Option.None
+    }
+    match widevideo.host.codec.json_get(root.clone(), "version".clone()) {
+        .None => (),
+        .Some(version_value) => {
+            if version_value.as_u64().is_none() {
+                return Option.None
+            }
+        },
+    }
+    let proxies_opt: Option<Vec<std.json.Value>> = match widevideo.host.codec.json_get(root.clone(), "proxies".clone()) {
+        .None => Option.Some(Vec.new()),
+        .Some(field) => match widevideo.host.codec.json_items(field.clone()) {
+            .Some(items) => Option.Some(items.clone()),
+            .None => Option.None,
+        },
+    }
+    let items = match proxies_opt {
+        .Some(list) => list,
+        .None => return Option.None,
+    }
+    let records: Vec<ProxyRecord> = Vec.new()
+    let i: u64 = 0
+    while i < items.len() {
+        match record_from_json(items[i].clone()) {
+            .Some(record) => records.push(record.clone()),
+            .None => return Option.None,
+        }
+        i += 1
+    }
+    Option.Some(records)
+}
+
+/// Load the proxy index. A missing index is an empty list; a corrupt index is
+/// treated as empty too (proxies are a cache, never project data).
+pub fn load_index(session_dir: str) -> Vec<ProxyRecord> needs { std.sys.Fs } {
+    let text_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(index_path(session_dir.clone()))?)
+    } catch {
+        _ => .None,
+    }
+    let bytes = match text_opt {
+        .Some(data) => data,
+        .None => return Vec.new(),
+    }
+    let root_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse_bytes(bytes.view_of())?)
+    } catch {
+        _ => .None,
+    }
+    let root = match root_opt {
+        .Some(v) => v,
+        .None => return Vec.new(),
+    }
+    match parse_index_value(root) {
+        .Some(records) => records,
+        .None => Vec.new(),
+    }
+}
+
+pub fn save_index(session_dir: str, proxies: Vec<ProxyRecord>) -> Result<(), widevideo.host.HostError> needs { std.sys.Fs } {
+    let dir = proxy_dir(session_dir.clone())
+    let made: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match made {
+        .Ok(()) => (),
+        .Err(err) => {
+            return .Err(widevideo.host.HostError.io("failed to create proxy dir".clone(), "${err}"))
+        },
+    }
+    let items: Vec<std.json.Value> = Vec.new()
+    let i: u64 = 0
+    while i < proxies.len() {
+        items.push(proxy_record_to_json(proxies[i].clone()))
+        i += 1
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("version".clone(), std.json.Value.from_u64(1)))
+    entries.push(("proxies".clone(), widevideo.host.codec.json_list(items)))
+    let index_value = widevideo.host.codec.json_obj(entries)
+    let text = std.json.encode_pretty(index_value)
+    let tmp = std.path.join(dir.clone(), "index.json.tmp".clone())
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write(tmp.clone(), std.bytes.of_str(text.clone()))?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match wrote {
+        .Ok(()) => (),
+        .Err(err) => {
+            return .Err(widevideo.host.HostError.io("failed to write proxy index".clone(), "${err}"))
+        },
+    }
+    let renamed: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename(tmp.clone(), index_path(session_dir.clone()))?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match renamed {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(widevideo.host.HostError.io("failed to replace proxy index".clone(), "${err}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Candidate detection and freshness.
+
+fn lower_str(s: str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        std.text.push_char(mut out, std.text.lower_char(ch))
+    }
+    out
+}
+
+fn extension_lower(path: str) -> str {
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            cut = i + 1
+        }
+        i += 1
+    }
+    let base = path[cut..path.len()].clone()
+    let dot: i64 = -1
+    let j: u64 = 0
+    while j < base.len() {
+        if base.byte(j) == 46 {
+            dot = j.to_i64()
+        }
+        j += 1
+    }
+    if dot <= 0 {
+        return "".clone()
+    }
+    let d = dot.to_u64()
+    lower_str(base[d + 1..base.len()].clone())
+}
+
+fn is_audio_extension(ext: str) -> bool {
+    ext == "wav"
+        || ext == "mp3"
+        || ext == "flac"
+        || ext == "m4a"
+        || ext == "ogg"
+        || ext == "aac"
+        || ext == "opus"
+        || ext == "aiff"
+        || ext == "aif"
+        || ext == "wma"
+}
+
+fn is_generator_name(name: str) -> bool {
+    name == "black"
+        || name == "white"
+        || name == "red"
+        || name == "green"
+        || name == "blue"
+        || name == "yellow"
+        || name == "transparent"
+        || name == "0"
+}
+
+/// True when a bin resource looks like a decodable media file rather than a
+/// generator (<producer>, black, colour names).
+pub fn is_proxy_candidate(resource: str) -> bool {
+    let r = std.text.trim(resource.clone())
+    if r.len() == 0 || std.text.starts_with(r.clone(), "<".clone()) || std.text.contains(r.clone(), "://".clone()) {
+        return false
+    }
+    let extension = extension_lower(r.clone())
+    if is_audio_extension(extension.clone()) {
+        return false
+    }
+    !is_generator_name(lower_str(r.clone()))
+}
+
+/// Compare an indexed proxy with its source media. A proxy is stale when the
+/// original's size changed or its modification time no longer matches the
+/// recorded fingerprint. Records without a recorded mtime (older indexes) only
+/// check the size. A missing original leaves the proxy usable for preview.
+pub fn record_freshness(record: ProxyRecord, original: str) -> ProxyFreshness needs { std.sys.Fs } {
+    if record.proxy.len() == 0 || !path_exists(record.proxy.clone()) {
+        return .Missing
+    }
+    if !path_exists(original.clone()) {
+        return .Fresh
+    }
+    let current_bytes = file_len_or_zero(original.clone())
+    if current_bytes != record.original_bytes {
+        return .Stale
+    }
+    match record.original_mtime_ns {
+        .Some(recorded_ns) => {
+            match file_modified_ns(original.clone()) {
+                .Some(ns) => if ns != recorded_ns { return .Stale },
+                .None => return .Stale,
+            }
+        },
+        .None => (),
+    }
+    .Fresh
+}
+
+fn sanitize_id(id: str) -> str {
+    let cleaned = ""
+    for ch in id.chars() {
+        let value = ch
+        let alnum = (value >= 48 && value <= 57) || (value >= 65 && value <= 90) || (value >= 97 && value <= 122)
+        if alnum || value == 45 || value == 95 {
+            std.text.push_char(mut cleaned, ch)
+        } else {
+            std.text.push_char(mut cleaned, std.text.Char(95))
+        }
+    }
+    if cleaned.len() == 0 {
+        "source".clone()
+    } else {
+        cleaned
+    }
+}
+
+/// Proxy height for a source with original_height: an explicit request wins
+/// (clamped to 64..=2160 and never above the source), otherwise 540p for
+/// 1080p+ media, 480p for anything above 540 lines, and no downscale for small
+/// clips.
+pub fn target_height(original_height: u32, requested: Option<u32>) -> u32 {
+    let auto: u32 = if original_height >= 1080 {
+        540
+    } else if original_height > 540 {
+        480
+    } else {
+        original_height
+    }
+    let wanted: u32 = match requested {
+        .Some(h) => {
+            if h < 64 {
+                64
+            } else if h > 2160 {
+                2160
+            } else {
+                h
+            }
+        },
+        .None => auto,
+    }
+    let limited: u32 = if original_height > 0 && wanted > original_height {
+        original_height
+    } else {
+        wanted
+    }
+    let even = limited / 2 * 2
+    if even < 2 { 2 } else { even }
+}
+
+// ---------------------------------------------------------------------------
+// Materialised XML proxy swap.
+
+fn xml_escape(text: str) -> str {
+    let out = ""
+    for ch in text.chars() {
+        if ch == 38 {
+            out.push("&amp;")
+        } else if ch == 60 {
+            out.push("&lt;")
+        } else if ch == 62 {
+            out.push("&gt;")
+        } else if ch == 34 {
+            out.push("&quot;")
+        } else if ch == 39 {
+            out.push("&apos;")
+        } else {
+            std.text.push_char(mut out, ch)
+        }
+    }
+    out
+}
+
+fn find_sub_in(hay: str, from: u64, to: u64, needle: str) -> Option<u64> {
+    std.text.find_sub_in(hay.clone(), from, to, needle.clone())
+}
+
+fn rfind_opt(hay: str, needle: str) -> Option<u64> {
+    let out: Option<u64> = try {
+        .Some(std.text.rfind(hay.clone(), needle.clone())?)
+    } catch {
+        _ => .None,
+    }
+    out
+}
+
+fn parse_f64_ok(s: str) -> bool {
+    let out: bool = try {
+        let _parsed = std.num.parse_f64(s.clone())?
+        true
+    } catch {
+        _ => false,
+    }
+    out
+}
+
+/// Rewrite resource properties of timewarp producers that look like
+/// <speed>:<escaped_resource>. Returns the number of properties rewritten.
+fn swap_timewarp_resources(out: str, escaped_resource: str, escaped_proxy: str) -> (str, u64) {
+    let open = "<property name=\"resource\">".clone()
+    let suffix = ":${escaped_resource}</property>".clone()
+    let current = out.clone()
+    let search_from: u64 = 0
+    let hits: u64 = 0
+    while true {
+        let suffix_opt = find_sub_in(current.clone(), search_from, current.len(), suffix.clone())
+        match suffix_opt {
+            .None => break,
+            .Some(suffix_start) => {
+                let suffix_end = suffix_start + suffix.len()
+                let prefix = current[0..suffix_start].clone()
+                match rfind_opt(prefix.clone(), open.clone()) {
+                    .None => break,
+                    .Some(open_rel) => {
+                        let speed_start = open_rel + open.len()
+                        let speed = current[speed_start..suffix_start].clone()
+                        if speed.len() > 0 && parse_f64_ok(speed.clone()) {
+                            let replacement = "${open}${speed}:${escaped_proxy}</property>".clone()
+                            current = "${current[0..open_rel].clone()}${replacement}${current[suffix_end..current.len()].clone()}".clone()
+                            hits += 1
+                            search_from = open_rel + replacement.len()
+                        } else {
+                            search_from = suffix_end
+                        }
+                    },
+                }
+            },
+        }
+    }
+    (current, hits)
+}
+
+/// Rewrite timewarp producers that reference escaped_resource. Each producer
+/// gets its speed-prefixed resource and companion warp_resource swapped
+/// together; returns the rewritten XML and the number of producers swapped.
+fn swap_timewarp_producers(xml: str, escaped_resource: str, escaped_proxy: str) -> (str, u64) {
+    let result = ""
+    let rest = xml.clone()
+    let hits: u64 = 0
+    while true {
+        match find_sub_in(rest.clone(), 0, rest.len(), "<producer ".clone()) {
+            .None => break,
+            .Some(open) => {
+                let tail = rest[open..rest.len()].clone()
+                match find_sub_in(tail.clone(), 0, tail.len(), "</producer>".clone()) {
+                    .None => break,
+                    .Some(end_rel) => {
+                        let end = open + end_rel + 11
+                        let before = rest[0..open].clone()
+                        let block = rest[open..end].clone()
+                        result.push(before)
+                        let swapped = swap_timewarp_resources(block.clone(), escaped_resource.clone(), escaped_proxy.clone())
+                        let block_hits = swapped.1
+                        let new_block = swapped.0
+                        if block_hits > 0 {
+                            let warp_needle = "<property name=\"warp_resource\">${escaped_resource}</property>".clone()
+                            let warp_replacement = "<property name=\"warp_resource\">${escaped_proxy}</property>".clone()
+                            let replaced = std.text.replace(new_block.clone(), warp_needle.clone(), warp_replacement.clone())
+                            result.push(replaced)
+                            hits += block_hits
+                        } else {
+                            result.push(new_block.clone())
+                        }
+                        rest = rest[end..rest.len()].clone()
+                    },
+                }
+            },
+        }
+    }
+    result.push(rest.clone())
+    (result, hits)
+}
+
+/// Rewrite every bin resource that has a proxy to its proxy file. Returns the
+/// rewritten XML plus the number of resource properties swapped.
+pub fn proxy_project_xml(xml: str, proxies: Vec<ProxyRecord>) -> (str, u64) needs { std.sys.Fs } {
+    let out = xml.clone()
+    let swapped: u64 = 0
+    let i: u64 = 0
+    while i < proxies.len() {
+        let record = proxies[i].clone()
+        i += 1
+        if record.resource.len() == 0 || record.proxy.len() == 0 {
+            continue
+        }
+        // The proxy must have been built from this exact resource string and
+        // still exist on disk.
+        if !path_exists(record.proxy.clone()) {
+            continue
+        }
+        let escaped_source = xml_escape(record.resource.clone())
+        let escaped_proxy = xml_escape(record.proxy.clone())
+        let needle = "<property name=\"resource\">${escaped_source}</property>".clone()
+        let replacement = "<property name=\"resource\">${escaped_proxy}</property>".clone()
+        let hits = std.text.count(out.clone(), needle.clone())
+        if hits > 0 {
+            out = std.text.replace(out.clone(), needle.clone(), replacement.clone())
+            swapped += hits
+        }
+        // Speed-changed clips are stored by Kdenlive as timewarp producers
+        // whose resource carries a numeric speed prefix (2:<resource>) and
+        // whose warp_resource holds the plain path. Swap both so proxy
+        // playback covers them too; each producer counts as one swap.
+        let rewritten = swap_timewarp_producers(out.clone(), escaped_source.clone(), escaped_proxy.clone())
+        out = rewritten.0
+        swapped += rewritten.1
+    }
+    (out.clone(), swapped)
+}
+
+pub fn proxy_file_path(session_dir: str, source_id: str, height: u32) -> str {
+    std.path.join(proxy_dir(session_dir.clone()), "${sanitize_id(source_id.clone())}-${height}p.mp4".clone())
+}
+
+fn with_extension(path: str, extension: str) -> str {
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            cut = i + 1
+        }
+        i += 1
+    }
+    let base = path[cut..path.len()].clone()
+    let dot: i64 = -1
+    let j: u64 = 0
+    while j < base.len() {
+        if base.byte(j) == 46 {
+            dot = j.to_i64()
+        }
+        j += 1
+    }
+    if dot < 0 {
+        return "${path}.${extension}".clone()
+    }
+    let d = dot.to_u64()
+    let stem = path[0..cut + d].clone()
+    "${stem}.${extension}".clone()
+}
+
+fn exit_success(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path.clone())? } catch { _ => () }
+}
+
+// ---------------------------------------------------------------------------
+// Building, merging and deleting proxies.
+
+/// Build (or reuse) a proxy for one bin source.
+pub fn build_proxy(
+    session_dir: str,
+    source_id: str,
+    resource: str,
+    original: str,
+    explicit_height: Option<u32>,
+    force: bool,
+    existing: Vec<ProxyRecord>,
+    now_unix: u64,
+) -> Result<ProxyBuild, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !is_proxy_candidate(resource.clone()) {
+        return .Err("not a file-backed media source".clone())
+    }
+    if !path_exists(original.clone()) {
+        return .Err("source file not found: ${original}".clone())
+    }
+    let ffprobe = widevideo.host.media.resolve_tool(
+        Option.None,
+        "WIDEVIDEO_FFPROBE".clone(),
+        "ffprobe.exe".clone(),
+        "ffprobe.exe".clone(),
+    )
+    let summary = match widevideo.host.media.probe_media(ffprobe.clone(), original.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(widevideo.host.HostError.message(e)),
+    }
+    let video = match summary.video.clone() {
+        .Some(v) => v,
+        .None => return .Err("source has no video stream".clone()),
+    }
+    let orig_height: u32 = match video.height {
+        .Some(h) => h,
+        .None => 0,
+    }
+    let height = target_height(orig_height, explicit_height)
+    let proxy_path = proxy_file_path(session_dir.clone(), source_id.clone(), height)
+
+    let cached: Option<ProxyRecord> = Option.None
+    let ei: u64 = 0
+    while ei < existing.len() {
+        if cached.is_none() {
+            let p = existing[ei].clone()
+            if p.source_id == source_id
+                && p.resource == resource
+                && p.target_height == height
+                && path_exists(p.proxy.clone()) {
+                cached = Option.Some(p.clone())
+            }
+        }
+        ei += 1
+    }
+    match cached.clone() {
+        .Some(record) => {
+            // A proxy whose source changed since it was generated is rebuilt
+            // even without force; only fresh proxies are reused.
+            if !force && record_freshness(record.clone(), original.clone()) == .Fresh {
+                return .Ok(ProxyBuild {
+                    record: record.clone(),
+                    replaced_existing: false,
+                })
+            }
+        },
+        .None => (),
+    }
+
+    let ffmpeg = widevideo.host.media.resolve_sibling_tool(
+        Option.None,
+        "WIDEVIDEO_FFMPEG".clone(),
+        "ffmpeg.exe".clone(),
+        ffprobe.clone(),
+    )
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(proxy_path.clone())?)
+    } catch {
+        _ => .None,
+    }
+    match parent_opt {
+        .Some(parent) => {
+            if parent.len() > 0 {
+                let made: Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.make_dir_all(parent.clone())?
+                    .Ok(())
+                } catch {
+                    e => .Err(e)
+                }
+                match made {
+                    .Ok(()) => (),
+                    .Err(e) => return .Err("failed to create proxy dir: ${e}".clone()),
+                }
+            }
+        },
+        .None => (),
+    }
+    let tmp_path = with_extension(proxy_path.clone(), "tmp.mp4".clone())
+    let scale = "scale=-2:${height}".clone()
+    let cmd = std.sys.command(ffmpeg.clone())
+    std.sys.arg(mut cmd, "-hide_banner".clone())
+    std.sys.arg(mut cmd, "-loglevel".clone())
+    std.sys.arg(mut cmd, "error".clone())
+    std.sys.arg(mut cmd, "-y".clone())
+    std.sys.arg(mut cmd, "-i".clone())
+    std.sys.arg(mut cmd, original.clone())
+    std.sys.arg(mut cmd, "-map".clone())
+    std.sys.arg(mut cmd, "0:v:0".clone())
+    std.sys.arg(mut cmd, "-map".clone())
+    std.sys.arg(mut cmd, "0:a:0?".clone())
+    std.sys.arg(mut cmd, "-vf".clone())
+    std.sys.arg(mut cmd, scale.clone())
+    std.sys.arg(mut cmd, "-c:v".clone())
+    std.sys.arg(mut cmd, "libx264".clone())
+    std.sys.arg(mut cmd, "-preset".clone())
+    std.sys.arg(mut cmd, "veryfast".clone())
+    std.sys.arg(mut cmd, "-crf".clone())
+    std.sys.arg(mut cmd, "26".clone())
+    std.sys.arg(mut cmd, "-pix_fmt".clone())
+    std.sys.arg(mut cmd, "yuv420p".clone())
+    std.sys.arg(mut cmd, "-c:a".clone())
+    std.sys.arg(mut cmd, "aac".clone())
+    std.sys.arg(mut cmd, "-b:a".clone())
+    std.sys.arg(mut cmd, "128k".clone())
+    std.sys.arg(mut cmd, "-movflags".clone())
+    std.sys.arg(mut cmd, "+faststart".clone())
+    std.sys.arg(mut cmd, tmp_path.clone())
+    let run_res: Result<std.sys.BytesOutput, std.sys.IoError> = try {
+        .Ok(std.sys.run_bytes(cmd, 0)?)
+    } catch {
+        e => .Err(e)
+    }
+    let output = match run_res {
+        .Ok(o) => o,
+        .Err(e) => return .Err("failed to launch ${ffmpeg}: ${e}".clone()),
+    }
+    if !exit_success(output.status) {
+        remove_quiet(tmp_path.clone())
+        let err_text = std.text.from_utf8_lossy(output.stderr.view_of())
+        return .Err("ffmpeg proxy transcode failed: ${std.text.trim(err_text.clone())}".clone())
+    }
+    if path_exists(proxy_path.clone()) {
+        let removed: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.remove(proxy_path.clone())?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        match removed {
+            .Ok(()) => (),
+            .Err(e) => return .Err("failed to replace old proxy: ${e}".clone()),
+        }
+    }
+    let renamed: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename(tmp_path.clone(), proxy_path.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match renamed {
+        .Ok(()) => (),
+        .Err(e) => return .Err("failed to place proxy: ${e}".clone()),
+    }
+
+    let proxy_summary: Option<widevideo.host.media.MediaSummary> = match widevideo.host.media.probe_media(ffprobe.clone(), proxy_path.clone()) {
+        .Ok(s) => Option.Some(s),
+        .Err(_) => Option.None,
+    }
+    let proxy_width: u32 = 0
+    let proxy_height: u32 = height
+    match proxy_summary.clone() {
+        .Some(s) => match s.video.clone() {
+            .Some(v) => {
+                match v.width { .Some(w) => proxy_width = w, .None => () }
+                match v.height { .Some(h) => proxy_height = h, .None => () }
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    let proxy_bytes = file_len_or_zero(proxy_path.clone())
+    let record = ProxyRecord {
+        source_id: source_id.clone(),
+        resource: resource.clone(),
+        proxy: proxy_path.clone(),
+        target_height: height,
+        width: proxy_width,
+        height: proxy_height,
+        original_bytes: file_len_or_zero(original.clone()),
+        original_mtime_ns: file_modified_ns(original.clone()),
+        proxy_bytes: proxy_bytes,
+        generated_at: now_unix,
+    }
+    .Ok(ProxyBuild {
+        record: record.clone(),
+        replaced_existing: cached.is_some(),
+    })
+}
+
+/// Upsert records by source id (and resource); keeps unrelated entries.
+pub fn merge_records(mut existing: Vec<ProxyRecord>, fresh: Vec<ProxyRecord>) {
+    let fi: u64 = 0
+    while fi < fresh.len() {
+        let record = fresh[fi].clone()
+        fi += 1
+        let found: i64 = -1
+        let ei: u64 = 0
+        while ei < existing.len() {
+            let p = existing[ei].clone()
+            if found < 0 && p.source_id == record.source_id && p.resource == record.resource {
+                found = ei.to_i64()
+            }
+            ei += 1
+        }
+        if found >= 0 {
+            existing[found.to_u64()] = record.clone()
+        } else {
+            // A re-imported source under the same id with a new resource
+            // supersedes stale entries for that id.
+            let kept: Vec<ProxyRecord> = Vec.new()
+            let ri: u64 = 0
+            while ri < existing.len() {
+                let p = existing[ri].clone()
+                if p.source_id != record.source_id {
+                    kept.push(p.clone())
+                }
+                ri += 1
+            }
+            existing.clear()
+            let ki: u64 = 0
+            while ki < kept.len() {
+                existing.push(kept[ki].clone())
+                ki += 1
+            }
+            existing.push(record.clone())
+        }
+    }
+}
+
+/// Delete the proxy files and index records for one source id.
+pub fn delete_proxies(
+    session_dir: str,
+    source_id: str,
+    mut records: Vec<ProxyRecord>,
+) -> ProxyRemoval needs { std.sys.Fs } {
+    let candidates: Vec<str> = Vec.new()
+    let removed_records: u64 = 0
+    let kept: Vec<ProxyRecord> = Vec.new()
+    let ri: u64 = 0
+    while ri < records.len() {
+        let record = records[ri].clone()
+        ri += 1
+        if record.source_id == source_id {
+            removed_records += 1
+            if record.proxy.len() > 0 {
+                candidates.push(record.proxy.clone())
+            }
+        } else {
+            kept.push(record.clone())
+        }
+    }
+    records.clear()
+    let ki: u64 = 0
+    while ki < kept.len() {
+        records.push(kept[ki].clone())
+        ki += 1
+    }
+    let prefix = "${sanitize_id(source_id.clone())}-".clone()
+    let pdir = proxy_dir(session_dir.clone())
+    let listed: Option<Vec<std.sys.DirEntry>> = try {
+        Option.Some(std.sys.Fs.list(pdir.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    match listed {
+        .Some(entries) => {
+            let li: u64 = 0
+            while li < entries.len() {
+                let name = entries[li].name.clone()
+                if std.text.starts_with(name.clone(), prefix.clone()) && std.text.ends_with(name.clone(), ".mp4".clone()) {
+                    candidates.push(std.path.join(pdir.clone(), name.clone()))
+                }
+                li += 1
+            }
+        },
+        .None => (),
+    }
+    let removed_files: Vec<str> = Vec.new()
+    let freed_bytes: u64 = 0
+    let ci: u64 = 0
+    while ci < candidates.len() {
+        let path = candidates[ci].clone()
+        ci += 1
+        let seen = false
+        let rfi: u64 = 0
+        while rfi < removed_files.len() {
+            if removed_files[rfi] == path {
+                seen = true
+            }
+            rfi += 1
+        }
+        if seen {
+            continue
+        }
+        let meta = stat_opt(path.clone())
+        let stat = match meta {
+            .Some(st) => st,
+            .None => continue,
+        }
+        let removed_ok: bool = try {
+            std.sys.Fs.remove(path.clone())?
+            true
+        } catch {
+            _ => false,
+        }
+        if removed_ok {
+            freed_bytes += stat.len
+            removed_files.push(path.clone())
+        }
+    }
+    ProxyRemoval {
+        removed_records: removed_records,
+        removed_files: removed_files,
+        freed_bytes: freed_bytes,
+    }
+}
