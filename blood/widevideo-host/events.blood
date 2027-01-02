@@ -168,6 +168,32 @@ fn parse_event_line(line: str) -> Option<EventRecord> {
     })
 }
 
+/// Event as a JSON value for RPC responses (serde-compatible field layout).
+pub fn event_to_json(e: EventRecord) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("seq".clone(), std.json.Value.from_u64(e.seq)))
+    entries.push(("timestamp".clone(), std.json.Value.from_u64(e.timestamp)))
+    entries.push(("kind".clone(), std.json.Value.Str { value: e.kind.clone() }))
+    match e.revision {
+        .Some(r) => entries.push(("revision".clone(), std.json.Value.from_u64(r))),
+        .None => (),
+    }
+    match e.actor {
+        .Some(a) => entries.push(("actor".clone(), std.json.Value.Str { value: a.clone() })),
+        .None => (),
+    }
+    match e.label {
+        .Some(a) => entries.push(("label".clone(), std.json.Value.Str { value: a.clone() })),
+        .None => (),
+    }
+    match e.transaction_id {
+        .Some(a) => entries.push(("transaction_id".clone(), std.json.Value.Str { value: a.clone() })),
+        .None => (),
+    }
+    entries.push(("data".clone(), e.data.clone()))
+    json_obj(entries)
+}
+
 fn event_json(e: EventRecord) -> str {
     let entries: Vec<(str, std.json.Value)> = Vec.new()
     entries.push(("seq".clone(), std.json.Value.from_u64(e.seq)))

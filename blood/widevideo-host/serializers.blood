@@ -1,0 +1,657 @@
+namespace widevideo.host.rpc
+
+// JSON serializers for host RPC responses. Every response Value is passed
+// through canonical() before encoding so object keys match serde_json's
+// sorted-map output byte for byte.
+
+pub fn canonical(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            for i in 0..keys.len() {
+                entries.push((keys[i].clone(), canonical(values[i].clone())))
+            }
+            entries.sort_by { a, b => std.text.cmp(a.0.clone(), b.0.clone()) }
+            widevideo.host.codec.json_obj(entries)
+        },
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.new()
+            for i in 0..items.len() {
+                out.push(canonical(items[i].clone()))
+            }
+            widevideo.host.codec.json_list(out)
+        },
+        _ => v.clone(),
+    }
+}
+
+fn obj(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    widevideo.host.codec.json_obj(entries)
+}
+
+fn jstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+fn jbool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+fn ju64(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+fn ji64(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+fn jf64(n: f64) -> std.json.Value {
+    std.json.Value.from_f64(n)
+}
+
+fn jf32(n: f32) -> std.json.Value {
+    std.json.Value.from_f64(std.f32.to_f64(n))
+}
+
+fn opt_u64_json(v: Option<u64>) -> std.json.Value {
+    match v {
+        .Some(x) => ju64(x),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn opt_u32_json(v: Option<u32>) -> std.json.Value {
+    match v {
+        .Some(x) => ju64(x.to_u64()),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn opt_i64_json(v: Option<i64>) -> std.json.Value {
+    match v {
+        .Some(x) => ji64(x),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn opt_str_json(v: Option<str>) -> std.json.Value {
+    match v {
+        .Some(s) => jstr(s.clone()),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn str_list_json(items: Vec<str>) -> std.json.Value {
+    widevideo.host.codec.string_list_to_json(items)
+}
+
+fn u64_list_json(items: Vec<u64>) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new()
+    for i in 0..items.len() {
+        out.push(ju64(items[i]))
+    }
+    widevideo.host.codec.json_list(out)
+}
+
+fn u32_list_json(items: Vec<u32>) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new()
+    for i in 0..items.len() {
+        out.push(ju64(items[i].to_u64()))
+    }
+    widevideo.host.codec.json_list(out)
+}
+
+fn i64_list_json(items: Vec<i64>) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new()
+    for i in 0..items.len() {
+        out.push(ji64(items[i]))
+    }
+    widevideo.host.codec.json_list(out)
+}
+
+fn f32_list_json(items: Vec<f32>) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new()
+    for i in 0..items.len() {
+        out.push(jf32(items[i]))
+    }
+    widevideo.host.codec.json_list(out)
+}
+
+fn f32_pair_list_json(items: Vec<[f32; 2]>) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new()
+    for i in 0..items.len() {
+        let pair: Vec<std.json.Value> = Vec.new()
+        pair.push(jf32(items[i][0]))
+        pair.push(jf32(items[i][1]))
+        out.push(widevideo.host.codec.json_list(pair))
+    }
+    widevideo.host.codec.json_list(out)
+}
+
+// ---------------------------------------------------------------------------
+// Session.
+
+pub fn session_status_to_json(s: widevideo.host.session.SessionStatus) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("session".clone(), jstr(s.session.clone())))
+    entries.push(("project".clone(), jstr(s.project.clone())))
+    entries.push(("project_id".clone(), jstr(s.project_id.clone())))
+    entries.push(("name".clone(), jstr(s.name.clone())))
+    entries.push(("revision".clone(), ju64(s.revision)))
+    entries.push(("undo_depth".clone(), ju64(s.undo_depth)))
+    entries.push(("redo_depth".clone(), ju64(s.redo_depth)))
+    match s.undo_label {
+        .Some(v) => entries.push(("undo_label".clone(), jstr(v.clone()))),
+        .None => (),
+    }
+    match s.redo_label {
+        .Some(v) => entries.push(("redo_label".clone(), jstr(v.clone()))),
+        .None => (),
+    }
+    entries.push(("journal_entries".clone(), ju64(s.journal_entries)))
+    entries.push(("profile".clone(), widevideo.host.codec.profile_to_json(s.profile.clone())))
+    entries.push(("duration_frames".clone(), ji64(s.duration_frames)))
+    match s.zone {
+        .Some(z) => entries.push(("zone".clone(), widevideo.host.codec.time_range_to_json(z))),
+        .None => entries.push(("zone".clone(), std.json.Value.Null)),
+    }
+    let tracks: Vec<std.json.Value> = Vec.new()
+    for i in 0..s.tracks.len() {
+        tracks.push(widevideo.host.codec.track_to_json(s.tracks[i].clone()))
+    }
+    entries.push(("tracks".clone(), widevideo.host.codec.json_list(tracks)))
+    let sources: Vec<std.json.Value> = Vec.new()
+    for i in 0..s.sources.len() {
+        sources.push(widevideo.host.codec.source_to_json(s.sources[i].clone()))
+    }
+    entries.push(("sources".clone(), widevideo.host.codec.json_list(sources)))
+    let transitions: Vec<std.json.Value> = Vec.new()
+    for i in 0..s.transitions.len() {
+        transitions.push(widevideo.host.codec.transition_to_json(s.transitions[i].clone()))
+    }
+    entries.push(("transitions".clone(), widevideo.host.codec.json_list(transitions)))
+    let mix_entries: Vec<(str, std.json.Value)> = Vec.new()
+    let raw_mix = s.track_mix.entries()
+    for i in 0..raw_mix.len() {
+        mix_entries.push((
+            raw_mix[i].0.clone(),
+            widevideo.host.codec.track_mix_to_json(raw_mix[i].1.clone()),
+        ))
+    }
+    entries.push(("track_mix".clone(), widevideo.host.codec.json_obj(mix_entries)))
+    let markers: Vec<std.json.Value> = Vec.new()
+    for i in 0..s.markers.len() {
+        markers.push(widevideo.host.codec.marker_to_json(s.markers[i].clone()))
+    }
+    entries.push(("markers".clone(), widevideo.host.codec.json_list(markers)))
+    let cats: Vec<std.json.Value> = Vec.new()
+    for i in 0..s.marker_categories.len() {
+        cats.push(widevideo.host.codec.marker_category_to_json(s.marker_categories[i].clone()))
+    }
+    entries.push(("marker_categories".clone(), widevideo.host.codec.json_list(cats)))
+    obj(entries)
+}
+
+pub fn commit_result_to_json(r: widevideo.host.session.CommitResult) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    match widevideo.host.journal.entry_value_to_json(r.entry.clone()) {
+        .Some(v) => entries.push(("entry".clone(), v)),
+        .None => entries.push(("entry".clone(), std.json.Value.Null)),
+    }
+    entries.push(("undo_depth".clone(), ju64(r.undo_depth)))
+    entries.push(("redo_depth".clone(), ju64(r.redo_depth)))
+    entries.push(("duration_frames".clone(), ji64(r.duration_frames)))
+    entries.push(("idempotent_replay".clone(), jbool(r.idempotent_replay)))
+    obj(entries)
+}
+
+pub fn save_result_to_json(r: widevideo.host.session.SaveResult) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("output".clone(), jstr(r.output.clone())))
+    entries.push(("revision".clone(), ju64(r.revision)))
+    entries.push(("journal_entries".clone(), ju64(r.journal_entries)))
+    entries.push(("bytes".clone(), ju64(r.bytes)))
+    match r.backup {
+        .Some(b) => entries.push(("backup".clone(), jstr(b.clone()))),
+        .None => (),
+    }
+    obj(entries)
+}
+
+pub fn autosave_meta_to_json(m: widevideo.host.session.AutosaveMeta) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("revision".clone(), ju64(m.revision)))
+    entries.push(("journal_entries".clone(), ju64(m.journal_entries)))
+    entries.push(("timestamp".clone(), ju64(m.timestamp)))
+    entries.push(("name".clone(), jstr(m.name.clone())))
+    obj(entries)
+}
+
+pub fn autosave_result_to_json(r: widevideo.host.session.AutosaveResult) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("written".clone(), jbool(r.written)))
+    entries.push(("revision".clone(), ju64(r.revision)))
+    entries.push(("journal_entries".clone(), ju64(r.journal_entries)))
+    entries.push(("timestamp".clone(), ju64(r.timestamp)))
+    entries.push(("path".clone(), jstr(r.path.clone())))
+    entries.push(("bytes".clone(), ju64(r.bytes)))
+    match r.previous_revision {
+        .Some(v) => entries.push(("previous_revision".clone(), ju64(v))),
+        .None => (),
+    }
+    obj(entries)
+}
+
+pub fn pending_recovery_to_json(p: widevideo.host.session.PendingRecovery) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("pending".clone(), jbool(p.pending)))
+    match p.autosave {
+        .Some(a) => entries.push(("autosave".clone(), autosave_meta_to_json(a.clone()))),
+        .None => (),
+    }
+    entries.push(("autosave_current".clone(), jbool(p.autosave_current)))
+    entries.push(("torn_journal_bytes".clone(), ju64(p.torn_journal_bytes)))
+    entries.push(("stale_temp_files".clone(), str_list_json(p.stale_temp_files.clone())))
+    entries.push(("working_stale".clone(), jbool(p.working_stale)))
+    entries.push(("note".clone(), jstr(p.note.clone())))
+    obj(entries)
+}
+
+pub fn snapshot_info_to_json(info: widevideo.host.session.SnapshotInfo) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("id".clone(), jstr(info.id.clone())))
+    entries.push(("name".clone(), jstr(info.name.clone())))
+    entries.push(("note".clone(), jstr(info.note.clone())))
+    entries.push(("revision".clone(), ju64(info.revision)))
+    entries.push(("created_at".clone(), ju64(info.created_at)))
+    entries.push(("bytes".clone(), ju64(info.bytes)))
+    entries.push(("path".clone(), jstr(info.path.clone())))
+    obj(entries)
+}
+
+pub fn recover_result_to_json(r: widevideo.host.session.RecoverResult) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("recovered".clone(), jbool(r.recovered)))
+    entries.push(("detail".clone(), jstr(r.detail.clone())))
+    entries.push(("revision".clone(), ju64(r.revision)))
+    entries.push(("journal_entries".clone(), ju64(r.journal_entries)))
+    entries.push(("torn_journal_bytes".clone(), ju64(r.torn_journal_bytes)))
+    entries.push(("stale_temp_files".clone(), str_list_json(r.stale_temp_files.clone())))
+    entries.push(("working_rewritten".clone(), jbool(r.working_rewritten)))
+    entries.push(("working_was_stale".clone(), jbool(r.working_was_stale)))
+    match r.autosave_revision {
+        .Some(v) => entries.push(("autosave_revision".clone(), ju64(v))),
+        .None => (),
+    }
+    match r.autosave_archived {
+        .Some(v) => entries.push(("autosave_archived".clone(), jstr(v.clone()))),
+        .None => (),
+    }
+    obj(entries)
+}
+
+pub fn history_entry_to_json(e: widevideo.host.journal.JournalEntry) -> Option<std.json.Value> {
+    widevideo.host.journal.entry_value_to_json(e)
+}
+
+pub fn token_list_to_json(tokens: Vec<widevideo.host.control.TokenInfo>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    for i in 0..tokens.len() {
+        items.push(widevideo.host.control.token_info_to_json(tokens[i].clone()))
+    }
+    widevideo.host.codec.json_list(items)
+}
+
+// ---------------------------------------------------------------------------
+// Media.
+
+fn video_stream_to_json(v: widevideo.host.media.VideoStreamInfo) -> std.json.Value {
+    {
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("codec".clone(), opt_str_json(v.codec.clone())))
+        entries.push(("width".clone(), opt_u32_json(v.width)))
+        entries.push(("height".clone(), opt_u32_json(v.height)))
+        entries.push(("pix_fmt".clone(), opt_str_json(v.pix_fmt.clone())))
+        entries.push(("avg_frame_rate".clone(), opt_str_json(v.avg_frame_rate.clone())))
+        entries.push(("nb_frames".clone(), opt_u64_json(v.nb_frames)))
+        entries.push(("duration".clone(), match v.duration { .Some(d) => jf64(d), .None => std.json.Value.Null }))
+        obj(entries)
+    }
+}
+
+fn audio_stream_to_json(a: widevideo.host.media.AudioStreamInfo) -> std.json.Value {
+    {
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("codec".clone(), opt_str_json(a.codec.clone())))
+        entries.push(("sample_rate".clone(), opt_u32_json(a.sample_rate)))
+        entries.push(("channels".clone(), opt_u32_json(a.channels)))
+        entries.push(("duration".clone(), match a.duration { .Some(d) => jf64(d), .None => std.json.Value.Null }))
+        obj(entries)
+    }
+}
+
+pub fn media_summary_to_json(s: widevideo.host.media.MediaSummary) -> std.json.Value {
+    let video = match s.video {
+        .Some(v) => video_stream_to_json(v.clone()),
+        .None => std.json.Value.Null,
+    }
+    let audio = match s.audio {
+        .Some(a) => audio_stream_to_json(a.clone()),
+        .None => std.json.Value.Null,
+    }
+    {
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("format_name".clone(), opt_str_json(s.format_name.clone())))
+        entries.push(("duration".clone(), match s.duration { .Some(d) => jf64(d), .None => std.json.Value.Null }))
+        entries.push(("size_bytes".clone(), opt_u64_json(s.size_bytes)))
+        entries.push(("bit_rate".clone(), opt_u64_json(s.bit_rate)))
+        entries.push(("video".clone(), video))
+        entries.push(("audio".clone(), audio))
+        obj(entries)
+    }
+}
+
+pub fn render_result_to_json(r: widevideo.host.media.RenderResult) -> std.json.Value {
+    let summary = match r.profile_summary {
+        .Some(s) => media_summary_to_json(s.clone()),
+        .None => std.json.Value.Null,
+    }
+    {
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("project".clone(), jstr(r.project.clone())))
+        entries.push(("output".clone(), jstr(r.output.clone())))
+        entries.push(("melt".clone(), jstr(r.melt.clone())))
+        entries.push(("start".clone(), ji64(r.start)))
+        entries.push(("frames".clone(), ji64(r.frames)))
+        entries.push(("end_inclusive".clone(), ji64(r.end_inclusive)))
+        entries.push(("profile_summary".clone(), summary))
+        entries.push(("output_bytes".clone(), ju64(r.output_bytes)))
+        entries.push(("elapsed_ms".clone(), ju64(r.elapsed_ms)))
+        entries.push(("format".clone(), jstr(r.format.clone())))
+        entries.push(("outputs".clone(), ju64(r.outputs)))
+        obj(entries)
+    }
+}
+
+pub fn frame_result_to_json(r: widevideo.host.media.FrameResult) -> std.json.Value {
+    {
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("project".clone(), jstr(r.project.clone())))
+        entries.push(("output".clone(), jstr(r.output.clone())))
+        entries.push(("frame".clone(), ji64(r.frame)))
+        entries.push(("output_bytes".clone(), ju64(r.output_bytes)))
+        entries.push(("elapsed_ms".clone(), ju64(r.elapsed_ms)))
+        obj(entries)
+    }
+}
+
+pub fn contact_sheet_result_to_json(r: widevideo.host.media.ContactSheetResult) -> std.json.Value {
+    {
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("project".clone(), jstr(r.project.clone())))
+        entries.push(("output".clone(), jstr(r.output.clone())))
+        entries.push(("frames".clone(), i64_list_json(r.frames.clone())))
+        entries.push(("columns".clone(), ju64(r.columns)))
+        entries.push(("rows".clone(), ju64(r.rows)))
+        entries.push(("tile_width".clone(), ju64(r.tile_width.to_u64())))
+        entries.push(("tile_height".clone(), ju64(r.tile_height.to_u64())))
+        entries.push(("sheet_width".clone(), ju64(r.sheet_width.to_u64())))
+        entries.push(("sheet_height".clone(), ju64(r.sheet_height.to_u64())))
+        entries.push(("tiles".clone(), ju64(r.tiles)))
+        entries.push(("elapsed_ms".clone(), ju64(r.elapsed_ms)))
+        obj(entries)
+    }
+}
+
+pub fn audio_peaks_to_json(p: widevideo.host.media.AudioPeaks) -> std.json.Value {
+    {
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("file".clone(), jstr(p.file.clone())))
+        entries.push(("buckets".clone(), ju64(p.buckets)))
+        entries.push(("duration_s".clone(), jf64(p.duration_s)))
+        entries.push(("peak".clone(), jf32(p.peak)))
+        entries.push(("peaks".clone(), f32_list_json(p.peaks.clone())))
+        entries.push(("decode_sample_rate".clone(), ju64(p.decode_sample_rate.to_u64())))
+        obj(entries)
+    }
+}
+
+pub fn stereo_levels_to_json(l: widevideo.host.media.StereoLevels) -> std.json.Value {
+    {
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("file".clone(), jstr(l.file.clone())))
+        entries.push(("buckets".clone(), ju64(l.buckets)))
+        entries.push(("duration_s".clone(), jf64(l.duration_s)))
+        entries.push(("peak".clone(), f32_pair_list_json(l.peak.clone())))
+        entries.push(("rms".clone(), f32_pair_list_json(l.rms.clone())))
+        entries.push(("decode_sample_rate".clone(), ju64(l.decode_sample_rate.to_u64())))
+        obj(entries)
+    }
+}
+
+pub fn silence_report_to_json(r: widevideo.host.media.SilenceReport) -> std.json.Value {
+    let intervals: Vec<std.json.Value> = Vec.new()
+    for i in 0..r.intervals.len() {
+        let iv = r.intervals[i].clone()
+        intervals.push({
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("start_s".clone(), jf64(iv.start_s)))
+            entries.push(("end_s".clone(), jf64(iv.end_s)))
+            entries.push(("duration_s".clone(), jf64(iv.duration_s)))
+            obj(entries)
+        })
+    }
+    {
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("noise_db".clone(), jf64(r.noise_db)))
+        entries.push(("min_duration_s".clone(), jf64(r.min_duration_s)))
+        entries.push(("intervals".clone(), widevideo.host.codec.json_list(intervals)))
+        entries.push(("total_silence_s".clone(), jf64(r.total_silence_s)))
+        obj(entries)
+    }
+}
+
+pub fn scene_report_to_json(r: widevideo.host.media.SceneReport) -> std.json.Value {
+    let cuts: Vec<std.json.Value> = Vec.new()
+    for i in 0..r.cuts.len() {
+        let c = r.cuts[i].clone()
+        cuts.push({
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("time_s".clone(), jf64(c.time_s)))
+            entries.push(("score".clone(), jf64(c.score)))
+            obj(entries)
+        })
+    }
+    {
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("threshold".clone(), jf64(r.threshold)))
+        entries.push(("cuts".clone(), widevideo.host.codec.json_list(cuts)))
+        obj(entries)
+    }
+}
+
+pub fn media_analysis_to_json(a: widevideo.host.media.MediaAnalysis) -> std.json.Value {
+    let silence = match a.silence {
+        .Some(s) => silence_report_to_json(s.clone()),
+        .None => std.json.Value.Null,
+    }
+    let scenes = match a.scenes {
+        .Some(s) => scene_report_to_json(s.clone()),
+        .None => std.json.Value.Null,
+    }
+    {
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("path".clone(), jstr(a.path.clone())))
+        entries.push(("summary".clone(), media_summary_to_json(a.summary.clone())))
+        entries.push(("summary_line".clone(), jstr(a.summary_line.clone())))
+        entries.push(("silence".clone(), silence))
+        entries.push(("scenes".clone(), scenes))
+        obj(entries)
+    }
+}
+
+pub fn thumbnail_result_to_json(r: widevideo.host.media.ThumbnailResult) -> std.json.Value {
+    {
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("source".clone(), jstr(r.source.clone())))
+        entries.push(("output".clone(), jstr(r.output.clone())))
+        entries.push(("at_s".clone(), jf64(r.at_s)))
+        entries.push(("max_width".clone(), ju64(r.max_width.to_u64())))
+        entries.push(("bytes".clone(), ju64(r.bytes)))
+        entries.push(("elapsed_ms".clone(), ju64(r.elapsed_ms)))
+        obj(entries)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scopes.
+
+fn histogram_to_json(h: widevideo.host.scopes.Histogram) -> std.json.Value {
+    {
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("r".clone(), u32_list_json(h.r.clone())))
+        entries.push(("g".clone(), u32_list_json(h.g.clone())))
+        entries.push(("b".clone(), u32_list_json(h.b.clone())))
+        entries.push(("luma".clone(), u32_list_json(h.luma.clone())))
+        obj(entries)
+    }
+}
+
+pub fn scope_report_to_json(r: widevideo.host.scopes.ScopeReport) -> std.json.Value {
+    let range: Vec<std.json.Value> = Vec.new()
+    range.push(jf64(r.mean_rgb[0]))
+    range.push(jf64(r.mean_rgb[1]))
+    range.push(jf64(r.mean_rgb[2]))
+    {
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("width".clone(), ju64(r.width.to_u64())))
+        entries.push(("height".clone(), ju64(r.height.to_u64())))
+        entries.push(("pixels".clone(), ju64(r.pixels)))
+        entries.push(("histogram".clone(), histogram_to_json(r.histogram.clone())))
+        entries.push(("waveform".clone(), {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("columns".clone(), ju64(r.waveform.columns)))
+            entries.push(("levels".clone(), ju64(r.waveform.levels)))
+            entries.push(("counts".clone(), u32_list_json(r.waveform.counts.clone())))
+            obj(entries)
+        }))
+        entries.push(("vectorscope".clone(), {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("grid".clone(), ju64(r.vectorscope.grid)))
+            entries.push(("counts".clone(), u32_list_json(r.vectorscope.counts.clone())))
+            entries.push(("max".clone(), ju64(r.vectorscope.max.to_u64())))
+            obj(entries)
+        }))
+        entries.push(("mean_luma".clone(), jf64(r.mean_luma)))
+        entries.push(("min_luma".clone(), ju64(r.min_luma.to_u64())))
+        entries.push(("max_luma".clone(), ju64(r.max_luma.to_u64())))
+        entries.push(("mean_rgb".clone(), widevideo.host.codec.json_list(range)))
+        obj(entries)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style.
+
+fn style_count_to_json(c: widevideo.host.style.StyleCount) -> std.json.Value {
+    {
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("service".clone(), jstr(c.service.clone())))
+        entries.push(("count".clone(), ju64(c.count)))
+        obj(entries)
+    }
+}
+
+fn text_analysis_to_json(t: widevideo.host.style.TextAnalysis) -> std.json.Value {
+    {
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("title_clips".clone(), ju64(t.title_clips)))
+        entries.push(("caption_clips".clone(), ju64(t.caption_clips)))
+        entries.push(("title_seconds".clone(), jf64(t.title_seconds)))
+        entries.push(("caption_seconds".clone(), jf64(t.caption_seconds)))
+        entries.push(("first_frame".clone(), opt_i64_json(t.first_frame)))
+        entries.push(("last_frame".clone(), opt_i64_json(t.last_frame)))
+        entries.push(("dominant_color".clone(), opt_str_json(t.dominant_color.clone())))
+        entries.push(("colors".clone(), str_list_json(t.colors.clone())))
+        entries.push(("dominant_font_size".clone(), opt_u32_json(t.dominant_font_size)))
+        entries.push(("font_sizes".clone(), u32_list_json(t.font_sizes.clone())))
+        entries.push(("samples".clone(), str_list_json(t.samples.clone())))
+        obj(entries)
+    }
+}
+
+pub fn style_profile_to_json(p: widevideo.host.style.StyleProfile) -> std.json.Value {
+    let transitions: Vec<std.json.Value> = Vec.new()
+    for i in 0..p.transitions.len() {
+        transitions.push(style_count_to_json(p.transitions[i].clone()))
+    }
+    let effects: Vec<std.json.Value> = Vec.new()
+    for i in 0..p.effects.len() {
+        effects.push(style_count_to_json(p.effects[i].clone()))
+    }
+    let grade = match p.dominant_grade {
+        .Some(g) => widevideo.host.codec.color_grade_to_json(g.clone()),
+        .None => std.json.Value.Null,
+    }
+    let motion = match p.dominant_motion {
+        .Some(m) => widevideo.host.codec.motion_to_json(m.clone()),
+        .None => std.json.Value.Null,
+    }
+    {
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("name".clone(), jstr(p.name.clone())))
+        entries.push(("width".clone(), ju64(p.width.to_u64())))
+        entries.push(("height".clone(), ju64(p.height.to_u64())))
+        entries.push(("frame_rate".clone(), widevideo.host.codec.frame_rate_to_json(p.frame_rate.clone())))
+        entries.push(("duration_frames".clone(), ji64(p.duration_frames)))
+        entries.push(("duration_seconds".clone(), jf64(p.duration_seconds)))
+        entries.push(("video_tracks".clone(), ju64(p.video_tracks)))
+        entries.push(("audio_tracks".clone(), ju64(p.audio_tracks)))
+        entries.push(("primary_video_track".clone(), opt_str_json(p.primary_video_track.clone())))
+        entries.push(("clip_count".clone(), ju64(p.clip_count)))
+        entries.push(("peak_video_clips".clone(), ju64(p.peak_video_clips)))
+        entries.push(("shots".clone(), ju64(p.shots)))
+        entries.push(("cuts".clone(), i64_list_json(p.cuts.clone())))
+        entries.push(("cuts_per_minute".clone(), jf64(p.cuts_per_minute)))
+        entries.push(("shot_durations".clone(), i64_list_json(p.shot_durations.clone())))
+        entries.push(("average_shot_frames".clone(), jf64(p.average_shot_frames)))
+        entries.push(("median_shot_frames".clone(), jf64(p.median_shot_frames)))
+        entries.push(("min_shot_frames".clone(), ji64(p.min_shot_frames)))
+        entries.push(("max_shot_frames".clone(), ji64(p.max_shot_frames)))
+        entries.push(("rhythm".clone(), jstr(p.rhythm.clone())))
+        entries.push(("speed_changes".clone(), ju64(p.speed_changes)))
+        entries.push(("min_speed".clone(), jf64(p.min_speed)))
+        entries.push(("max_speed".clone(), jf64(p.max_speed)))
+        entries.push(("transitions".clone(), widevideo.host.codec.json_list(transitions)))
+        entries.push(("effects".clone(), widevideo.host.codec.json_list(effects)))
+        entries.push(("graded_clips".clone(), ju64(p.graded_clips)))
+        entries.push(("dominant_grade".clone(), grade))
+        entries.push(("lut_clips".clone(), ju64(p.lut_clips)))
+        entries.push(("luts".clone(), str_list_json(p.luts.clone())))
+        entries.push(("motion_clips".clone(), ju64(p.motion_clips)))
+        entries.push(("dominant_motion".clone(), motion))
+        entries.push(("title_clips".clone(), ju64(p.title_clips)))
+        entries.push(("caption_clips".clone(), ju64(p.caption_clips)))
+        entries.push(("markers".clone(), ju64(p.markers)))
+        entries.push(("mixed_audio_tracks".clone(), ju64(p.mixed_audio_tracks)))
+        entries.push(("text".clone(), text_analysis_to_json(p.text.clone())))
+        entries.push(("tags".clone(), str_list_json(p.tags.clone())))
+        entries.push(("summary".clone(), jstr(p.summary.clone())))
+        obj(entries)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Jobs.
+
+pub fn render_job_to_json(job: widevideo.host.jobs.RenderJob) -> std.json.Value {
+    widevideo.host.jobs.render_job_to_json(job)
+}
+
+pub fn render_presets_to_json(presets: Vec<widevideo.host.jobs.RenderPreset>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    for i in 0..presets.len() {
+        items.push(widevideo.host.jobs.preset_to_json(presets[i].clone()))
+    }
+    widevideo.host.codec.json_list(items)
+}

@@ -55,7 +55,8 @@ Options:
 "#
 
 /// Entry point: top-level flags and the serve subcommand.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
+    provide { std.Unsafe, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt } {
     let args = std.os.args()
     try {
         if args.len() == 0 {
@@ -83,6 +84,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
         return 2
     } catch {
         std.sys.IoError { .. } => 1,
+    }
     }
 }
 
@@ -113,7 +115,7 @@ fn parse_port(text: str) -> Option<u16> needs { std.sys.Stdio } {
 }
 
 /// `widevideo serve [--port N] <SESSION>`: validates the session, then serves until stopped.
-fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random } {
+fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
     let session: Option<str> = .None
     let port: u16 = 0
     let done = false

@@ -122,7 +122,7 @@ fn json_items(v: std.json.Value) -> Option<Vec<std.json.Value>> {
     widevideo.host.codec.json_items(v)
 }
 
-fn scopes_to_json(scopes: Vec<Scope>) -> std.json.Value {
+pub fn scopes_to_json(scopes: Vec<Scope>) -> std.json.Value {
     let items: Vec<std.json.Value> = Vec.new()
     for i in 0..scopes.len() {
         items.push(std.json.Value.Str { value: Scope.as_str(scopes[i]) })
@@ -141,7 +141,7 @@ fn scopes_from_json(v: std.json.Value) -> Option<Vec<Scope>> {
     Option.Some(out)
 }
 
-fn token_info_to_json(info: TokenInfo) -> std.json.Value {
+pub fn token_info_to_json(info: TokenInfo) -> std.json.Value {
     let entries: Vec<(str, std.json.Value)> = Vec.new()
     entries.push(("id".clone(), std.json.Value.Str { value: info.id.clone() }))
     entries.push(("actor".clone(), std.json.Value.Str { value: info.actor.clone() }))
@@ -431,7 +431,7 @@ pub fn caller_for_token(dir: str, token: str) -> Result<Option<Caller>, widevide
 
 /// Resolve a user-supplied output path against the session directory.
 pub fn resolve_output_path(session_dir: str, out: str) -> str {
-    if std.path.is_abs(out.clone()) {
+    if std.path.is_abs_in(std.path.host_flavor(), out.clone()) {
         out.clone()
     } else {
         std.path.join(session_dir.clone(), out.clone())

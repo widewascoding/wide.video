@@ -132,7 +132,7 @@ pub fn handshake_token(line: str) -> Option<str> fails { std.json.Bad } {
 
 /// Appends each whole line in c.inbox to c.outbox as its answer, and keeps the partial line.
 /// The first line is the token handshake; a bad token answers unauthorized and closes.
-pub fn take(mut s: Server, mut c: Conn) {
+pub fn take(mut s: Server, mut c: Conn) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
     let n = c.inbox.len()
     let rest = loop (at: u64 = 0) {
         let nl = std.bytes.find_byte(c.inbox, at, n, '\n')
@@ -241,7 +241,7 @@ pub fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs 
 }
 
 /// Reads once from client fd and answers what arrived, or writes what was left (writable).
-pub fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net } {
+pub fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
     let found = s.conns.contains(fd)
     if !found {
         return
@@ -275,7 +275,7 @@ pub fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32, writable: boo
 }
 
 /// Serves on raw listener from poll until waiting fails, and returns that failure.
-pub fn run(listener: i32, mut poll: std.sys.Poller, mut s: Server) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net } {
+pub fn run(listener: i32, mut poll: std.sys.Poller, mut s: Server) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
     let watched = watch_token(mut poll, listener, LISTENER, std.sys.Interest.of(.Readable))
     if !watched {
         return std.sys.io(std.sys.IoKind.Invalid, "listener")
@@ -329,7 +329,7 @@ pub fn discovery_json(port: u16, token: str, pid: u32) -> str {
 
 /// Listens on 127.0.0.1:port (0 picks a free port), writes server.json, announces the endpoint
 /// and serves until waiting fails. Removes server.json when the loop stops.
-pub fn serve(dir: str, port: u16) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+pub fn serve(dir: str, port: u16) needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), std.sys.ListenOptions {})?
     let bound: u16 = try {
         std.sys.Net.local_port(listener)?
@@ -411,6 +411,7 @@ test "discovery json carries the endpoint" {
 }
 
 test "take answers the handshake and requests on one connection" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
     let s = Server { dir: "C:\\s", token: "tok", conns: Map.new() }
     let c = Conn.new()
     let text = "{\"token\":\"tok\"}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events.list\"}\n"
@@ -426,9 +427,11 @@ test "take answers the handshake and requests on one connection" {
     assert sent == "{\"ok\":true}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"events\":[],\"latest_seq\":0,\"next_since\":0}}\n"
     assert c.authed
     assert !c.closing
+    }
 }
 
 test "take rejects a bad token and closes" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
     let s = Server { dir: "C:\\s", token: "tok", conns: Map.new() }
     let c = Conn.new()
     let text = "{\"token\":\"nope\"}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events.list\"}\n"
@@ -444,4 +447,5 @@ test "take rejects a bad token and closes" {
     assert sent == "{\"ok\":false,\"error\":\"unauthorized\"}\n"
     assert !c.authed
     assert c.closing
+}
 }

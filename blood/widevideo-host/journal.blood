@@ -111,6 +111,42 @@ fn ops_from_json(v: std.json.Value) -> Option<Vec<widevideo.core.Operation>> {
     Option.Some(out)
 }
 
+/// Journal entry as a JSON value for RPC responses.
+pub fn entry_value_to_json(e: JournalEntry) -> Option<std.json.Value> {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("seq".clone(), std.json.Value.from_u64(e.seq)))
+    entries.push(("kind".clone(), std.json.Value.Str { value: EntryKind.as_str(e.kind) }))
+    entries.push(("timestamp".clone(), std.json.Value.from_u64(e.timestamp)))
+    entries.push(("base_revision".clone(), std.json.Value.from_u64(e.base_revision)))
+    entries.push(("applied_revision".clone(), std.json.Value.from_u64(e.applied_revision)))
+    entries.push(("label".clone(), std.json.Value.Str { value: e.label.clone() }))
+    entries.push(("actor".clone(), std.json.Value.Str { value: e.actor.clone() }))
+    match ops_to_json(e.operations) {
+        .Some(v) => entries.push(("operations".clone(), v)),
+        .None => return Option.None,
+    }
+    match ops_to_json(e.inverse_ops) {
+        .Some(v) => entries.push(("inverse_ops".clone(), v)),
+        .None => return Option.None,
+    }
+    let meta_entries: Vec<(str, std.json.Value)> = Vec.new()
+    let raw_meta = e.metadata.entries()
+    for i in 0..raw_meta.len() {
+        meta_entries.push((
+            raw_meta[i].0.clone(),
+            std.json.Value.Str { value: raw_meta[i].1.clone() },
+        ))
+    }
+    let sorted_meta = widevideo.host.codec.sort_string_entries(meta_entries)
+    entries.push(("metadata".clone(), widevideo.host.codec.json_obj(sorted_meta)))
+    match e.idempotency_key {
+        .Some(k) => entries.push(("idempotency_key".clone(), std.json.Value.Str { value: k.clone() })),
+        .None => (),
+    }
+    entries.push(("transaction_id".clone(), std.json.Value.Str { value: e.transaction_id.clone() }))
+    Option.Some(widevideo.host.codec.json_obj(entries))
+}
+
 pub fn entry_to_json(e: JournalEntry) -> Option<str> {
     let entries: Vec<(str, std.json.Value)> = Vec.new()
     entries.push(("seq".clone(), std.json.Value.from_u64(e.seq)))

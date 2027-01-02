@@ -1,0 +1,3388 @@
+namespace widevideo.host.rpc
+
+// Ports of the rpc.rs unit/integration tests (1:1), exercising the same
+// JSON-RPC surface as the Rust Host::call tests.
+
+const TT_CORPUS: str = "tests/corpus/kdenlive-dataset/av.kdenlive"
+
+fn tt_jp(text: str) -> std.json.Value {
+    let parsed: Result<std.json.Value, std.json.Bad> = try {
+        .Ok(std.json.Value.parse(text.clone())?)
+    } catch {
+        err => .Err(err),
+    }
+    match parsed {
+        .Ok(v) => v.clone(),
+        .Err(_) => std.json.Value.Null,
+    }
+}
+
+fn tt_sv(x: str) -> std.json.Value {
+    std.json.Value.Str { value: x.clone() }
+}
+
+fn tt_bv(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+fn tt_uv(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+fn tt_iv(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+fn tt_fv(n: f64) -> std.json.Value {
+    std.json.Value.from_f64(n)
+}
+
+fn tt_o1(k1: str, v1: std.json.Value) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push((k1.clone(), v1.clone()))
+    widevideo.host.codec.json_obj(entries)
+}
+
+fn tt_o2(k1: str, v1: std.json.Value, k2: str, v2: std.json.Value) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push((k1.clone(), v1.clone()))
+    entries.push((k2.clone(), v2.clone()))
+    widevideo.host.codec.json_obj(entries)
+}
+
+fn tt_o3(k1: str, v1: std.json.Value, k2: str, v2: std.json.Value, k3: str, v3: std.json.Value) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push((k1.clone(), v1.clone()))
+    entries.push((k2.clone(), v2.clone()))
+    entries.push((k3.clone(), v3.clone()))
+    widevideo.host.codec.json_obj(entries)
+}
+
+fn tt_o4(
+    k1: str,
+    v1: std.json.Value,
+    k2: str,
+    v2: std.json.Value,
+    k3: str,
+    v3: std.json.Value,
+    k4: str,
+    v4: std.json.Value,
+) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push((k1.clone(), v1.clone()))
+    entries.push((k2.clone(), v2.clone()))
+    entries.push((k3.clone(), v3.clone()))
+    entries.push((k4.clone(), v4.clone()))
+    widevideo.host.codec.json_obj(entries)
+}
+
+fn tt_arrv(items: Vec<std.json.Value>) -> std.json.Value {
+    widevideo.host.codec.json_list(items)
+}
+
+fn tt_slist(items: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new()
+    for i in 0..items.len() {
+        out.push(tt_sv(items[i].clone()))
+    }
+    widevideo.host.codec.json_list(out)
+}
+
+fn tt_ulist(items: Vec<u64>) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new()
+    for i in 0..items.len() {
+        out.push(tt_uv(items[i]))
+    }
+    widevideo.host.codec.json_list(out)
+}
+
+fn tt_get(v: std.json.Value, path: str) -> std.json.Value {
+    if path == "" {
+        return v.clone()
+    }
+    let parts = std.text.split(path.clone(), ".".clone())
+    let cur = v.clone()
+    for i in 0..parts.len() {
+        let seg = parts[i].clone()
+        let is_index = seg.len() > 0 && seg.byte(0) >= 48 && seg.byte(0) <= 57
+        if is_index {
+            let idx: u64 = try {
+                std.num.parse_u64(seg.clone())?
+            } catch {
+                _ => 999999999u64,
+            }
+            cur = match widevideo.host.codec.json_items(cur.clone()) {
+                Option.Some(items) => {
+                    if idx < items.len() {
+                        items[idx].clone()
+                    } else {
+                        std.json.Value.Null
+                    }
+                },
+                Option.None => std.json.Value.Null,
+            }
+        } else {
+            cur = match widevideo.host.codec.json_get(cur.clone(), seg.clone()) {
+                Option.Some(x) => x.clone(),
+                Option.None => std.json.Value.Null,
+            }
+        }
+    }
+    cur
+}
+
+fn tt_has(v: std.json.Value, path: str) -> bool {
+    let parts = std.text.split(path.clone(), ".".clone())
+    let cur = v.clone()
+    for i in 0..parts.len() - 1 {
+        cur = match widevideo.host.codec.json_get(cur.clone(), parts[i].clone()) {
+            Option.Some(x) => x.clone(),
+            Option.None => std.json.Value.Null,
+        }
+        if cur.is_null() {
+            return false
+        }
+    }
+    let last = parts[parts.len() - 1].clone()
+    match widevideo.host.codec.json_get(cur, last) {
+        Option.Some(_) => true,
+        Option.None => false,
+    }
+}
+
+fn tt_str(v: std.json.Value, path: str) -> str {
+    match tt_get(v, path).as_str() {
+        Option.Some(s) => s.clone(),
+        Option.None => "".clone(),
+    }
+}
+
+fn tt_u64(v: std.json.Value, path: str) -> u64 {
+    match tt_get(v, path).as_u64() {
+        Option.Some(n) => n,
+        Option.None => 0,
+    }
+}
+
+fn tt_i64(v: std.json.Value, path: str) -> i64 {
+    match tt_get(v, path).as_i64() {
+        Option.Some(n) => n,
+        Option.None => 0,
+    }
+}
+
+fn tt_f64(v: std.json.Value, path: str) -> f64 {
+    match tt_get(v, path).as_f64() {
+        Option.Some(n) => n,
+        Option.None => 0.0,
+    }
+}
+
+fn tt_bool(v: std.json.Value, path: str) -> bool {
+    match tt_get(v, path).as_bool() {
+        Option.Some(b) => b,
+        Option.None => false,
+    }
+}
+
+fn tt_arr(v: std.json.Value, path: str) -> Vec<std.json.Value> {
+    match widevideo.host.codec.json_items(tt_get(v, path)) {
+        Option.Some(items) => items.clone(),
+        Option.None => Vec.new(),
+    }
+}
+
+fn tt_len(v: std.json.Value, path: str) -> u64 {
+    tt_arr(v, path).len()
+}
+
+fn tt_null(v: std.json.Value, path: str) -> bool {
+    tt_get(v, path).is_null()
+}
+
+fn tt_tx(label: str, actor: str, base: u64, ops: Vec<std.json.Value>) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("label".clone(), tt_sv(label)))
+    entries.push(("actor".clone(), tt_sv(actor)))
+    entries.push(("base_revision".clone(), tt_uv(base)))
+    entries.push(("operations".clone(), tt_arrv(ops)))
+    widevideo.host.codec.json_obj(entries)
+}
+
+fn tt_ok(h: Host, method: str, params: std.json.Value) -> std.json.Value
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Process,
+        std.sys.Env,
+        std.sys.Stdio,
+        widevideo.host.mlt_native.Kernel32,
+        widevideo.host.mlt_native.Mlt,
+        std.Unsafe,
+    } {
+    match Host.call(h, method, params) {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("tt_ok failed: ${method}")
+            std.sys.Stdio.eprintln(e.message.clone())
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+fn tt_err(h: Host, method: str, params: std.json.Value) -> RpcError
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Process,
+        std.sys.Env,
+        std.sys.Stdio,
+        widevideo.host.mlt_native.Kernel32,
+        widevideo.host.mlt_native.Mlt,
+        std.Unsafe,
+    } {
+    match Host.call(h, method, params) {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            assert false
+            RpcError.application("expected error".clone())
+        },
+    }
+}
+
+fn tt_scoped_caller() -> widevideo.host.control.Caller {
+    let scopes: Vec<widevideo.host.control.Scope> = Vec.new()
+    scopes.push(widevideo.host.control.Scope.Observe)
+    scopes.push(widevideo.host.control.Scope.Edit)
+    scopes.push(widevideo.host.control.Scope.Render)
+    scopes.push(widevideo.host.control.Scope.Export)
+    widevideo.host.control.Caller { actor: "tester".clone(), scopes: scopes }
+}
+
+fn tt_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        _ => false,
+    }
+    ok
+}
+
+fn tt_melt_available() -> bool needs { std.sys.Fs, std.sys.Env } {
+    if tt_file_exists("C:/Program Files/Kdenlive/bin/melt.exe".clone()) {
+        return true
+    }
+    match std.sys.Env.var("WIDEVIDEO_MELT".clone()) {
+        Option.Some(value) => tt_file_exists(value.clone()),
+        Option.None => false,
+    }
+}
+
+fn tt_contains_i64(xs: Vec<i64>, x: i64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == x {
+            return true
+        }
+    }
+    false
+}
+
+fn tt_contains_str(xs: Vec<str>, x: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == x {
+            return true
+        }
+    }
+    false
+}
+
+test "dispatches_inspect_propose_apply_undo" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-flow-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session")
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let host = Host.new(dir.clone()).value()?
+
+        let status = tt_ok(host.clone(), "project.inspect", std.json.Value.Null)
+        assert tt_i64(status.clone(), "revision") == 0
+        assert tt_i64(status.clone(), "duration_frames") == 500
+        assert tt_len(status.clone(), "tracks") == 4
+        assert tt_str(status.clone(), "sources.0.id") == "s2"
+        assert tt_str(status.clone(), "sources.0.service") == "blipflash"
+
+        let ops: Vec<std.json.Value> = Vec.new()
+        ops.push(tt_jp(r#"{"op":"split_clip","track_id":"v1","clip_id":"c2-2","at":100,"new_clip_id":"right"}"#))
+        let tx = tt_tx("split at 100".clone(), "tester".clone(), 0, ops)
+        let tx_params = tt_o1("transaction", tx.clone())
+
+        let proposal = tt_ok(host.clone(), "edit.propose", tx_params.clone())
+        assert tt_bool(proposal, "valid")
+        assert tt_len(tt_ok(host.clone(), "history.list", tt_jp("{}")), "") == 0
+
+        let commit = tt_ok(host.clone(), "edit.apply", tx_params.clone())
+        assert tt_str(commit.clone(), "status") == "committed"
+        assert tt_i64(commit.clone(), "entry.seq") == 1
+        assert tt_i64(commit.clone(), "entry.applied_revision") == 1
+        assert tt_i64(commit.clone(), "undo_depth") == 1
+        assert tt_str(commit.clone(), "entry.actor") == "tester"
+        assert tt_str(commit.clone(), "entry.transaction_id") == "tx-000001"
+
+        let stale = tt_err(host.clone(), "edit.apply", tx_params.clone())
+        assert stale.code == -32000
+        assert std.text.contains(stale.message.clone(), "revision conflict".clone())
+
+        let bad_ops: Vec<std.json.Value> = Vec.new()
+        bad_ops.push(tt_jp(r#"{"op":"remove_clip","track_id":"v1","clip_id":"missing"}"#))
+        let bad_tx = tt_tx("bad".clone(), "tester".clone(), 1, bad_ops)
+        let _ = tt_err(host.clone(), "edit.apply", tt_o1("transaction", bad_tx))
+        assert tt_len(tt_ok(host.clone(), "history.list", tt_jp("{}")), "") == 1
+
+        let undone = tt_ok(host.clone(), "edit.undo", tt_o1("actor", tt_sv("human".clone())))
+        assert tt_str(undone.clone(), "entry.kind") == "undo"
+        assert tt_i64(undone.clone(), "entry.applied_revision") == 2
+        assert tt_i64(undone.clone(), "undo_depth") == 0
+        assert tt_i64(undone.clone(), "redo_depth") == 1
+        let tl = tt_ok(host.clone(), "timeline.inspect", tt_jp("{}"))
+        assert tt_i64(tl.clone(), "revision") == 2
+        assert tt_len(tl.clone(), "tracks.2.clips") == 1
+
+        let undo_err = tt_err(host.clone(), "edit.undo", tt_jp("{}"))
+        assert std.text.contains(undo_err.message.clone(), "nothing to undo".clone())
+
+        let redone = tt_ok(host.clone(), "edit.redo", tt_jp("{}"))
+        assert tt_str(redone, "entry.kind") == "redo"
+        assert tt_len(tt_ok(host.clone(), "timeline.inspect", tt_jp("{}")), "tracks.2.clips") == 2
+
+        assert tt_err(host.clone(), "nope", tt_jp("{}")).code == -32601
+        assert tt_err(host.clone(), "edit.apply", tt_jp("{}")).code == -32602
+        assert tt_err(host.clone(), "edit.apply", tt_jp(r#"{"transaction":{"label":"x"}}"#)).code == -32602
+        assert tt_err(host.clone(), "render.start", tt_jp("{}")).code == -32602
+        assert tt_err(host.clone(), "edit.apply", tt_jp("[]")).code == -32602
+    }
+}
+
+test "json_rpc_envelope_and_notifications" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-envelope-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session")
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+
+        let response = handle_json_rpc(dir.clone(), tt_jp(r#"{"jsonrpc":"2.0","id":7,"method":"project.inspect"}"#))
+        match response {
+            Option.Some(text) => {
+                let v = tt_jp(text.clone())
+                assert tt_str(v.clone(), "jsonrpc") == "2.0"
+                assert tt_i64(v.clone(), "id") == 7
+                assert tt_i64(v.clone(), "result.revision") == 0
+            },
+            Option.None => assert false,
+        }
+
+        let note = handle_json_rpc(dir.clone(), tt_jp(r#"{"jsonrpc":"2.0","method":"project.inspect"}"#))
+        assert note.is_none()
+
+        let err = handle_json_rpc(dir.clone(), tt_jp(r#"{"jsonrpc":"2.0","id":"a"}"#))
+        match err {
+            Option.Some(text) => {
+                let v = tt_jp(text)
+                assert tt_str(v.clone(), "id") == "a"
+                assert tt_i64(v.clone(), "error.code") == -32600
+            },
+            Option.None => assert false,
+        }
+
+        let missing = handle_json_rpc(dir.clone(), tt_jp(r#"{"jsonrpc":"2.0","id":2,"method":"does.not.exist"}"#))
+        match missing {
+            Option.Some(text) => {
+                let v = tt_jp(text)
+                assert tt_i64(v, "error.code") == -32601
+            },
+            Option.None => assert false,
+        }
+    }
+}
+
+test "timeline_inspect_and_snap_query_expose_core_snap_points" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-snap-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session")
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let host = Host.new(dir.clone()).value()?
+
+        let status = tt_ok(host.clone(), "timeline.inspect", tt_jp("{}"))
+        assert tt_i64(status.clone(), "revision") == 0
+        assert tt_len(status.clone(), "tracks") == 4
+        let points = tt_arr(status.clone(), "snap_points")
+        let frames: Vec<i64> = Vec.new()
+        let found_clip_start = false
+        let found_zone_end = false
+        for i in 0..points.len() {
+            let p = points[i].clone()
+            frames.push(tt_i64(p.clone(), "frame"))
+            if tt_str(p.clone(), "kind") == "clip_start" && tt_str(p.clone(), "clip_id") == "c2" && tt_str(p.clone(), "track_id") == "a2" {
+                found_clip_start = true
+            }
+            if tt_str(p.clone(), "kind") == "zone_end" && tt_i64(p.clone(), "frame") == 76 {
+                found_zone_end = true
+            }
+        }
+        assert tt_contains_i64(frames, 0) && tt_contains_i64(frames, 76) && tt_contains_i64(frames, 500)
+        assert found_clip_start
+        assert found_zone_end
+        assert !tt_has(status.clone(), "nearest_snap")
+
+        let narrowed = tt_ok(host.clone(), "timeline.inspect", tt_jp(r#"{"playhead":50,"track_id":"v1","near":47,"tolerance":5}"#))
+        let npoints = tt_arr(narrowed.clone(), "snap_points")
+        let track_ok = true
+        let has_playhead = false
+        for i in 0..npoints.len() {
+            let p = npoints[i].clone()
+            if tt_has(p.clone(), "track_id") && tt_str(p.clone(), "track_id") != "v1" {
+                track_ok = false
+            }
+            if tt_str(p.clone(), "kind") == "playhead" && tt_i64(p.clone(), "frame") == 50 {
+                has_playhead = true
+            }
+        }
+        assert track_ok
+        assert has_playhead
+        assert tt_i64(narrowed.clone(), "nearest_snap.frame") == 50
+        assert tt_str(narrowed.clone(), "nearest_snap.kind") == "playhead"
+
+        let snap = tt_ok(host.clone(), "snap.query", tt_jp(r#"{"near":3,"tolerance":3}"#))
+        assert tt_len(snap.clone(), "snap_points") >= 3
+        assert tt_i64(snap.clone(), "nearest.frame") == 0
+        assert tt_str(snap.clone(), "nearest.kind") == "zone_start"
+
+        let none = tt_ok(host.clone(), "snap.query", tt_jp(r#"{"near":300,"tolerance":10}"#))
+        assert tt_null(none, "nearest")
+
+        let excluded = tt_ok(host.clone(), "snap.query", tt_jp(r#"{"exclude_clip_id":"c2-2"}"#))
+        let epoints = tt_arr(excluded, "snap_points")
+        let no_excluded = true
+        for i in 0..epoints.len() {
+            if tt_str(epoints[i].clone(), "clip_id") == "c2-2" {
+                no_excluded = false
+            }
+        }
+        assert no_excluded
+
+        assert tt_err(host.clone(), "snap.query", tt_jp(r#"{"tolerance":-1}"#)).code == -32602
+        assert tt_err(host.clone(), "timeline.inspect", tt_jp(r#"{"playhead":"x"}"#)).code == -32602
+
+        let ops: Vec<std.json.Value> = Vec.new()
+        ops.push(tt_jp(r#"{"op":"split_clip","track_id":"v1","clip_id":"c2-2","at":100,"new_clip_id":"right"}"#))
+        let commit = tt_ok(host.clone(), "edit.apply", tt_o1("transaction", tt_tx("split v1".clone(), "tester".clone(), 0, ops)))
+        assert tt_i64(commit, "entry.applied_revision") == 1
+        let after = tt_ok(host.clone(), "snap.query", tt_jp(r#"{"track_id":"v1","exclude_clip_id":"right"}"#))
+        let apoints = tt_arr(after, "snap_points")
+        let has_clip_end = false
+        for i in 0..apoints.len() {
+            if tt_str(apoints[i].clone(), "kind") == "clip_end" && tt_i64(apoints[i].clone(), "frame") == 100 {
+                has_clip_end = true
+            }
+        }
+        assert has_clip_end
+    }
+}
+
+test "scopes_are_enforced_per_caller_and_tokens_roundtrip" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-scopes-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session")
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+
+        let created = tt_ok(owner.clone(), "token.create", tt_jp(r#"{"actor":"observer","scopes":["observe"]}"#))
+        assert tt_str(created.clone(), "id") == "tok-0001"
+        let secret = tt_str(created.clone(), "token")
+        assert secret.len() == 64
+        let list = tt_ok(owner.clone(), "token.list", tt_jp("{}"))
+        assert tt_len(list.clone(), "tokens") == 1
+        assert !tt_has(list, "tokens.0.token")
+
+        let caller_opt = widevideo.host.control.caller_for_token(dir.clone(), secret.clone()).value()?
+        let observer = match caller_opt {
+            Option.Some(caller) => Host.with_caller(dir.clone(), caller),
+            Option.None => {
+                assert false
+                Host.new(dir.clone()).value()?
+            },
+        }
+        assert tt_i64(tt_ok(observer.clone(), "project.inspect", tt_jp("{}")), "revision") == 0
+        let ops: Vec<std.json.Value> = Vec.new()
+        ops.push(tt_jp(r#"{"op":"set_zone","zone":null}"#))
+        let forbidden = tt_err(observer.clone(), "edit.apply", tt_o1("transaction", tt_tx("x".clone(), "observer".clone(), 0, ops)))
+        assert forbidden.code == -32003
+        assert std.text.contains(forbidden.message.clone(), "edit".clone())
+        assert tt_err(observer.clone(), "token.list", tt_jp("{}")).code == -32003
+        assert tt_err(observer.clone(), "render.start", tt_jp(r#"{"out":"x.mp4"}"#)).code == -32003
+
+        let revoked = tt_ok(owner.clone(), "token.revoke", tt_jp(r#"{"id":"tok-0001"}"#))
+        assert tt_str(revoked, "revoked.id") == "tok-0001"
+        let gone = widevideo.host.control.caller_for_token(dir.clone(), secret.clone()).value()?
+        assert gone.is_none()
+    }
+}
+
+test "direct_render_cancel_needs_no_id_and_reports_idle_when_not_rendering" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-direct-cancel-idle-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session")
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+
+        let idle = tt_ok(owner.clone(), "render.cancel", tt_jp("{}"))
+        assert tt_str(idle.clone(), "status") == "idle"
+        assert tt_bool(idle.clone(), "direct")
+        assert !tt_file_exists(std.path.join(dir.clone(), "render-direct.active".clone()))
+        assert !tt_file_exists(std.path.join(dir.clone(), "render-cancel-direct.flag".clone()))
+        let idle_null = tt_ok(owner.clone(), "render.cancel", tt_jp(r#"{"id":null}"#))
+        assert tt_str(idle_null, "status") == "idle"
+        assert tt_err(owner.clone(), "render.cancel", tt_jp(r#"{"id":"job-1"}"#)).code == -32000
+    }
+}
+
+test "set_profile_operation_changes_profile_and_undoes" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-profile-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session")
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let host = Host.new(dir.clone()).value()?
+
+        let before = tt_ok(host.clone(), "project.inspect", std.json.Value.Null)
+        let original = tt_get(before.clone(), "profile")
+        let mut_profile = original.clone()
+        let mut_profile = set_key(mut_profile.clone(), "width", tt_uv(1280))
+        let mut_profile = set_key(mut_profile.clone(), "height", tt_uv(720))
+        let mut_profile = set_key(mut_profile.clone(), "frame_rate", tt_jp(r#"{"num":30,"den":1}"#))
+        let mut_profile = set_key(mut_profile.clone(), "display_aspect_num", tt_uv(16))
+        let mut_profile = set_key(mut_profile.clone(), "display_aspect_den", tt_uv(9))
+        let mut_profile = set_key(mut_profile.clone(), "description", tt_sv("1280x720 @ 30/1 fps".clone()))
+        let ops: Vec<std.json.Value> = Vec.new()
+        ops.push(tt_o2("op", tt_sv("set_profile".clone()), "profile", mut_profile.clone()))
+        let tx = tt_tx("project settings".clone(), "human".clone(), tt_u64(before.clone(), "revision"), ops)
+        let applied = tt_ok(host.clone(), "edit.apply", tt_o1("transaction", tx))
+        assert tt_str(applied, "status") == "committed"
+        let after = tt_ok(host.clone(), "timeline.inspect", tt_jp("{}"))
+        assert tt_i64(after.clone(), "profile.width") == 1280
+        assert tt_i64(after.clone(), "profile.height") == 720
+        assert tt_i64(after.clone(), "profile.frame_rate.num") == 30
+        assert tt_i64(after.clone(), "profile.frame_rate.den") == 1
+
+        let undone = tt_ok(host.clone(), "edit.undo", tt_jp("{}"))
+        assert tt_str(undone, "entry.kind") == "undo"
+        let reverted = tt_ok(host.clone(), "timeline.inspect", tt_jp("{}"))
+        assert std.json.encode(tt_get(reverted, "profile")) == std.json.encode(original.clone())
+    }
+}
+fn tt_corpus_file(name: str) -> str needs { std.sys.Fs } {
+    let rel = std.path.join("tests/corpus/kdenlive-dataset".clone(), name.clone())
+    let abs: str = try {
+        std.path.resolve(rel.clone())?
+    } catch {
+        _ => rel.clone(),
+    }
+    abs
+}
+
+fn tt_tool_available(env_key: str, name: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let tool = widevideo.host.media.resolve_tool(Option.None, env_key.clone(), name.clone(), name.clone())
+    if !std.text.contains(tool.clone(), "/".clone()) && !std.text.contains(tool.clone(), "\\".clone()) {
+        return true
+    }
+    tt_file_exists(tool.clone())
+}
+
+fn tt_ffmpeg_available() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    tt_tool_available("WIDEVIDEO_FFMPEG".clone(), "ffmpeg.exe".clone()) && tt_tool_available("WIDEVIDEO_FFPROBE".clone(), "ffprobe.exe".clone())
+}
+
+fn tt_copy_file_bytes(from: str, to: str) -> Result<(), widevideo.host.HostError> needs { std.sys.Fs } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read(from.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    let bytes = match read {
+        .Ok(b) => b,
+        .Err(e) => return .Err(widevideo.host.HostError.Io { context: "failed to read ${from}", source: "${e}" }),
+    }
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write(to.clone(), bytes.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match wrote {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(widevideo.host.HostError.Io { context: "failed to write ${to}", source: "${e}" }),
+    }
+}
+
+fn tt_observe_caller() -> widevideo.host.control.Caller {
+    let scopes: Vec<widevideo.host.control.Scope> = Vec.new()
+    scopes.push(widevideo.host.control.Scope.Observe)
+    widevideo.host.control.Caller { actor: "observer".clone(), scopes: scopes }
+}
+
+fn tt_import_blue(host: Host, revision: u64) -> std.json.Value
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Process,
+        std.sys.Env,
+        std.sys.Stdio,
+        widevideo.host.mlt_native.Kernel32,
+        widevideo.host.mlt_native.Mlt,
+        std.Unsafe,
+    } {
+    let blue = tt_corpus_file("blue.mp4".clone())
+    let source = tt_o4(
+        "id".clone(),
+        tt_sv("s-blue".clone()),
+        "service".clone(),
+        tt_sv("avformat-novalidate".clone()),
+        "resource".clone(),
+        tt_sv(blue.clone()),
+        "length".clone(),
+        tt_uv(5),
+    )
+    let add_source = tt_o2("op".clone(), tt_sv("add_source".clone()), "source".clone(), source)
+    let ops: Vec<std.json.Value> = Vec.new()
+    ops.push(add_source)
+    let tx = tt_tx("import blue".clone(), "human".clone(), revision, ops)
+    let outcome = tt_ok(host, "edit.apply", tt_o1("transaction".clone(), tx))
+    assert tt_str(outcome, "status") == "committed"
+    tt_sv("s-blue".clone())
+}
+
+test "snapshots_create_list_restore_and_recovery_reports_state" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-snapshots-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session")
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let host = Host.new(dir.clone()).value()?
+
+        let recovery = tt_ok(host.clone(), "session.recovery", tt_jp("{}"))
+        assert !tt_bool(recovery.clone(), "pending")
+        assert tt_i64(recovery.clone(), "revision") == 0
+        assert tt_len(recovery.clone(), "backups") == 0
+        assert tt_len(recovery.clone(), "snapshots") == 0
+        assert tt_has(recovery.clone(), "journal_entries")
+        assert tt_has(recovery.clone(), "lock")
+
+        let ops: Vec<std.json.Value> = Vec.new()
+        ops.push(tt_jp(r#"{"op":"split_clip","track_id":"v1","clip_id":"c2-2","at":100,"new_clip_id":"right"}"#))
+        let tx = tt_tx("split".clone(), "human".clone(), 0, ops)
+        let _ = tt_ok(host.clone(), "edit.apply", tt_o1("transaction".clone(), tx))
+
+        let created = tt_ok(host.clone(), "snapshot.create", tt_jp(r#"{"name":"rough-cut v1","note":"first pass"}"#))
+        let id = tt_str(created.clone(), "id")
+        assert tt_str(created.clone(), "name") == "rough-cut v1"
+        assert tt_str(created.clone(), "note") == "first pass"
+        assert tt_i64(created.clone(), "revision") == 1
+        assert tt_file_exists(tt_str(created.clone(), "path"))
+        assert tt_err(host.clone(), "snapshot.create", tt_jp(r#"{"name":"   "}"#)).code == -32602
+        assert tt_err(host.clone(), "snapshot.restore", tt_o1("id", tt_sv(id.clone()))).code == -32602
+
+        let listed = tt_ok(host.clone(), "snapshot.list", tt_jp("{}"))
+        assert tt_len(listed.clone(), "snapshots") == 1
+        assert tt_str(listed.clone(), "snapshots.0.id") == id
+
+        let _ = tt_ok(host.clone(), "edit.undo", tt_jp("{}"))
+        let out = std.path.join(temp.path(), "restore-snap".clone())
+        let restored = tt_ok(host.clone(), "snapshot.restore", tt_o2("id".clone(), tt_sv(id.clone()), "out".clone(), tt_sv(out.clone())))
+        assert tt_str(restored.clone(), "session") == out
+        assert tt_i64(restored.clone(), "status.revision") == 1
+        assert tt_len(restored.clone(), "status.tracks.2.clips") == 2
+
+        let restored_host = Host.new(out.clone()).value()?
+        assert tt_len(tt_ok(restored_host, "timeline.inspect", tt_jp("{}")), "tracks.2.clips") == 2
+        assert tt_err(host.clone(), "snapshot.restore", tt_o2("id".clone(), tt_sv("nope".clone()), "out".clone(), tt_sv(out.clone()))).code != 0
+
+        let recovery = tt_ok(host.clone(), "session.recovery", tt_jp("{}"))
+        assert !tt_bool(recovery.clone(), "pending")
+        assert tt_len(recovery.clone(), "snapshots") == 1
+
+        let observer = Host.with_caller(dir.clone(), tt_observe_caller())
+        assert tt_err(observer.clone(), "snapshot.create", tt_jp(r#"{"name":"x"}"#)).code == -32003
+        assert tt_err(observer.clone(), "snapshot.restore", tt_o2("id".clone(), tt_sv(id.clone()), "out".clone(), tt_sv(out.clone()))).code == -32003
+        assert tt_i64(tt_ok(observer.clone(), "snapshot.list", tt_jp("{}")), "snapshots.0.revision") == 1
+        assert tt_has(tt_ok(observer, "session.recovery", tt_jp("{}")), "lock")
+    }
+}
+
+test "backup_restore_reopens_archived_autosave_and_rejects_bad_names" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-backups-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session")
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let host = Host.new(dir.clone()).value()?
+
+        assert tt_bool(tt_ok(host.clone(), "session.autosave", tt_jp("{}")), "written")
+        let recover = tt_ok(host.clone(), "session.recover", tt_jp("{}"))
+        let archived = tt_str(recover.clone(), "autosave_archived")
+        assert std.text.contains(archived.clone(), "autosave-rev-0".clone())
+        let name = try { std.path.file_name(archived.clone())? } catch { _ => "".clone() }
+        let recovery = tt_ok(host.clone(), "session.recovery", tt_jp("{}"))
+        assert tt_str(recovery.clone(), "backups.0") == name
+        assert tt_len(recovery, "backups") == 1
+
+        assert tt_err(host.clone(), "backup.restore", tt_jp(r#"{"name":"   ","out":"x"}"#)).code == -32602
+        assert tt_err(host.clone(), "backup.restore", tt_o1("name".clone(), tt_sv(name.clone()))).code == -32602
+        let bads: Vec<str> = Vec.new()
+        bads.push("../journal.jsonl".clone())
+        bads.push("sub/x.kdenlive".clone())
+        bads.push("..\\x.kdenlive".clone())
+        bads.push("C:x".clone())
+        for i in 0..bads.len() {
+            let bad = bads[i].clone()
+            let err = tt_err(host.clone(), "backup.restore", tt_o2("name".clone(), tt_sv(bad.clone()), "out".clone(), tt_sv("x".clone())))
+            assert std.text.contains(err.message.clone(), "invalid backup name".clone())
+        }
+        let missing = tt_err(host.clone(), "backup.restore", tt_o2("name".clone(), tt_sv("missing.kdenlive".clone()), "out".clone(), tt_sv("x".clone())))
+        assert std.text.contains(missing.message.clone(), "not found".clone())
+
+        let out = std.path.join(temp.path(), "restore-backup".clone())
+        let restored = tt_ok(host.clone(), "backup.restore", tt_o2("name".clone(), tt_sv(name.clone()), "out".clone(), tt_sv(out.clone())))
+        assert tt_str(restored.clone(), "session") == out
+        assert tt_str(restored.clone(), "name") == name
+        assert tt_i64(restored.clone(), "status.revision") == 0
+        let original = tt_ok(host.clone(), "timeline.inspect", tt_jp("{}"))
+        let restored_host = Host.new(out.clone()).value()?
+        let copy = tt_ok(restored_host, "timeline.inspect", tt_jp("{}"))
+        assert std.json.encode(tt_get(copy.clone(), "profile")) == std.json.encode(tt_get(original.clone(), "profile"))
+        assert std.json.encode(tt_get(copy.clone(), "tracks")) == std.json.encode(tt_get(original.clone(), "tracks"))
+        assert std.json.encode(tt_get(copy.clone(), "sources")) == std.json.encode(tt_get(original.clone(), "sources"))
+        assert tt_file_exists(std.path.join(out.clone(), "journal.jsonl".clone()))
+
+        assert tt_bool(tt_ok(host.clone(), "session.autosave", tt_jp("{}")), "written")
+        let recover2 = tt_ok(host.clone(), "session.recover", tt_jp("{}"))
+        let archived2 = tt_str(recover2, "autosave_archived")
+        assert archived2 != archived
+        assert tt_file_exists(archived.clone()) && tt_file_exists(archived2)
+
+        let observer = Host.with_caller(dir.clone(), tt_observe_caller())
+        assert tt_err(observer.clone(), "backup.restore", tt_o2("name".clone(), tt_sv(name.clone()), "out".clone(), tt_sv("x".clone()))).code == -32003
+        assert tt_has(tt_ok(observer, "session.recovery", tt_jp("{}")), "lock")
+    }
+}
+
+test "project_archive_roundtrip_and_scopes" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-archive-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session")
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let host = Host.new(dir.clone()).value()?
+        let work = std.path.join(temp.path(), "work".clone())
+        let media_src = std.path.join(work.clone(), "media-src".clone())
+        std.sys.Fs.make_dir_all(media_src.clone())?
+        let blue = std.path.join(media_src.clone(), "blue.mp4".clone())
+        tt_copy_file_bytes(tt_corpus_file("blue.mp4".clone()), blue.clone()).value()?
+        let blue_text = blue.clone()
+
+        let add_source = tt_o2(
+            "op".clone(),
+            tt_sv("add_source".clone()),
+            "source".clone(),
+            tt_o4("id".clone(), tt_sv("s-blue".clone()), "service".clone(), tt_sv("avformat-novalidate".clone()), "resource".clone(), tt_sv(blue_text.clone()), "length".clone(), tt_uv(5)),
+        )
+        let clip_entries: Vec<(str, std.json.Value)> = Vec.new()
+        clip_entries.push(("id".clone(), tt_sv("c-blue".clone())))
+        clip_entries.push(("source_id".clone(), tt_sv("s-blue".clone())))
+        clip_entries.push(("start".clone(), tt_uv(600)))
+        clip_entries.push(("duration".clone(), tt_uv(5)))
+        clip_entries.push(("source_in".clone(), tt_uv(0)))
+        clip_entries.push(("speed".clone(), tt_fv(1.0)))
+        clip_entries.push(("effects".clone(), tt_arrv(Vec.new())))
+        let clip_json = widevideo.host.codec.json_obj(clip_entries)
+        let add_clip = tt_o3("op".clone(), tt_sv("add_clip".clone()), "track_id".clone(), tt_sv("v1".clone()), "clip".clone(), clip_json)
+        let ops: Vec<std.json.Value> = Vec.new()
+        ops.push(add_source)
+        ops.push(add_clip)
+        let tx = tt_tx("import blue and clip".clone(), "human".clone(), 0, ops)
+        let applied = tt_ok(host.clone(), "edit.apply", tt_o1("transaction".clone(), tx))
+        assert tt_str(applied, "status") == "committed"
+
+        assert tt_err(host.clone(), "project.archive", tt_jp("{}")).code == -32602
+        let archive = std.path.join(work.clone(), "rpc-bundle.widearchive".clone())
+        let archived = tt_ok(host.clone(), "project.archive", tt_o1("out".clone(), tt_sv(archive.clone())))
+        assert tt_str(archived.clone(), "format") == "widevideo-archive/1"
+        assert tt_i64(archived.clone(), "revision") == 1
+        assert tt_i64(archived.clone(), "journal_entries") == 1
+        assert tt_i64(archived.clone(), "media") == 1
+        assert tt_len(archived.clone(), "missing_media") == 0
+        assert tt_file_exists(archive.clone())
+
+        std.sys.Fs.remove_tree(media_src.clone())?
+        let restored_dir = std.path.join(work.clone(), "restored".clone())
+        assert tt_err(host.clone(), "project.restore", tt_o1("path".clone(), tt_sv(archive.clone()))).code == -32602
+        let restored = tt_ok(host.clone(), "project.restore", tt_o2("archive".clone(), tt_sv(archive.clone()), "out".clone(), tt_sv(restored_dir.clone())))
+        assert tt_str(restored.clone(), "session") == restored_dir
+        assert tt_i64(restored.clone(), "revision") == 1
+        assert tt_i64(restored.clone(), "status.revision") == 1
+        assert tt_i64(restored.clone(), "status.journal_entries") == 1
+        assert tt_i64(restored.clone(), "media") == 1
+        assert tt_file_exists(std.path.join(restored_dir.clone(), "media/blue.mp4".clone()))
+
+        let restored_host = Host.new(restored_dir.clone()).value()?
+        let inspect = tt_ok(restored_host.clone(), "timeline.inspect", tt_jp("{}"))
+        let sources = tt_arr(inspect, "sources")
+        let resource = "".clone()
+        for i in 0..sources.len() {
+            if tt_str(sources[i].clone(), "id") == "s-blue" {
+                resource = tt_str(sources[i].clone(), "resource")
+            }
+        }
+        assert resource == "media/blue.mp4"
+
+        let post_clip: Vec<(str, std.json.Value)> = Vec.new()
+        post_clip.push(("id".clone(), tt_sv("c-restored".clone())))
+        post_clip.push(("source_id".clone(), tt_sv("s-blue".clone())))
+        post_clip.push(("start".clone(), tt_uv(2000)))
+        post_clip.push(("duration".clone(), tt_uv(5)))
+        post_clip.push(("source_in".clone(), tt_uv(0)))
+        post_clip.push(("speed".clone(), tt_fv(1.0)))
+        post_clip.push(("effects".clone(), tt_arrv(Vec.new())))
+        let post_clip_json = widevideo.host.codec.json_obj(post_clip)
+        let post_ops: Vec<std.json.Value> = Vec.new()
+        post_ops.push(tt_o3("op".clone(), tt_sv("add_clip".clone()), "track_id".clone(), tt_sv("v1".clone()), "clip".clone(), post_clip_json))
+        let post = tt_tx("post restore".clone(), "human".clone(), 1, post_ops)
+        assert tt_str(tt_ok(restored_host.clone(), "edit.apply", tt_o1("transaction".clone(), post)), "status") == "committed"
+        assert tt_i64(tt_ok(restored_host, "session.status", tt_jp("{}")), "revision") == 2
+
+        let observer = Host.with_caller(dir.clone(), tt_observe_caller())
+        assert tt_err(observer.clone(), "project.archive", tt_o1("out".clone(), tt_sv("x.widearchive".clone()))).code == -32003
+        assert tt_err(observer, "project.restore", tt_o2("path".clone(), tt_sv("x.widearchive".clone()), "out".clone(), tt_sv("x".clone()))).code == -32003
+    }
+}
+fn tt_find_by_id(items: Vec<std.json.Value>, id: str) -> std.json.Value {
+    for i in 0..items.len() {
+        if tt_str(items[i].clone(), "source_id") == id || tt_str(items[i].clone(), "id") == id {
+            return items[i].clone()
+        }
+    }
+    std.json.Value.Null
+}
+
+fn tt_file_len(path: str) -> u64 needs { std.sys.Fs } {
+    let size: u64 = try {
+        std.sys.Fs.stat(path.clone())?.len
+    } catch {
+        _ => 0u64,
+    }
+    size
+}
+
+fn tt_read_text(path: str) -> str needs { std.sys.Fs } {
+    let out: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        _ => "".clone(),
+    }
+    out
+}
+
+fn tt_arr_max_f64(v: std.json.Value, path: str) -> f64 {
+    let outer = tt_arr(v, path)
+    let best: f64 = 0.0
+    for i in 0..outer.len() {
+        let inner = match widevideo.host.codec.json_items(outer[i].clone()) {
+            Option.Some(items) => items.clone(),
+            Option.None => Vec.new(),
+        }
+        for j in 0..inner.len() {
+            match inner[j].as_f64() {
+                Option.Some(x) => {
+                    if x > best {
+                        best = x
+                    }
+                },
+                Option.None => (),
+            }
+        }
+    }
+    best
+}
+
+test "proxy_rpc_builds_reuses_and_swaps_for_playback" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        if !tt_ffmpeg_available() {
+            return
+        }
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-proxy-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session")
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+        let _ = tt_import_blue(owner.clone(), 0)
+        let source_id = "s-blue".clone()
+
+        let before = tt_ok(owner.clone(), "media.proxies", tt_jp("{}"))
+        assert tt_i64(before.clone(), "ready") == 0
+        assert std.text.ends_with(tt_str(before.clone(), "proxy_dir"), "proxies".clone())
+        let entry = tt_find_by_id(tt_arr(before.clone(), "sources"), source_id.clone())
+        assert tt_bool(entry.clone(), "candidate")
+        assert tt_bool(entry.clone(), "exists")
+        assert !tt_bool(entry.clone(), "proxy_ready")
+        let generator = tt_find_by_id(tt_arr(before.clone(), "sources"), "s2".clone())
+        assert !tt_bool(generator, "candidate")
+
+        let built = tt_ok(owner.clone(), "media.proxy", tt_o1("source_id".clone(), tt_sv(source_id.clone())))
+        assert tt_i64(built.clone(), "height") == 480
+        assert tt_i64(built.clone(), "width") == 600
+        assert tt_i64(built.clone(), "target_height") == 480
+        assert !tt_bool(built.clone(), "reused")
+        let proxy_path = tt_str(built.clone(), "proxy")
+        assert std.text.starts_with(proxy_path.clone(), std.path.join(dir.clone(), "proxies".clone()))
+        assert tt_file_len(proxy_path.clone()) > 0
+
+        let again = tt_ok(owner.clone(), "media.proxy", tt_o1("source_id".clone(), tt_sv(source_id.clone())))
+        assert tt_bool(again.clone(), "reused")
+        assert tt_str(again, "proxy") == proxy_path
+
+        let small = tt_ok(owner.clone(), "media.proxy", tt_o2("source_id".clone(), tt_sv(source_id.clone()), "height".clone(), tt_uv(240)))
+        assert tt_i64(small.clone(), "height") == 240
+        assert !tt_bool(small, "reused")
+        let tall = tt_ok(owner.clone(), "media.proxy", tt_o2("source_id".clone(), tt_sv(source_id.clone()), "height".clone(), tt_uv(2160)))
+        assert tt_i64(tall.clone(), "height") == 576
+
+        let after = tt_ok(owner.clone(), "media.proxies", tt_jp("{}"))
+        assert tt_i64(after.clone(), "ready") == 1
+        assert tt_i64(after.clone(), "stale") == 0
+        assert tt_i64(after.clone(), "missing") == 0
+        assert tt_len(after.clone(), "proxies") == 1
+        let fresh_entry = tt_find_by_id(tt_arr(after.clone(), "sources"), source_id.clone())
+        assert tt_bool(fresh_entry.clone(), "proxy_fresh")
+        assert !tt_bool(fresh_entry.clone(), "proxy_stale")
+        assert tt_str(fresh_entry.clone(), "proxy_status") == "ready"
+        assert tt_bool(fresh_entry, "proxy_ready")
+
+        let records = widevideo.host.proxies.load_index(dir.clone())
+        assert records.len() == 1
+        assert records[0].original_mtime_ns.is_some()
+        records[0].original_bytes = records[0].original_bytes + 1
+        widevideo.host.proxies.save_index(dir.clone(), records.clone()).value()?
+        let stale = tt_ok(owner.clone(), "media.proxies", tt_jp("{}"))
+        assert tt_i64(stale.clone(), "ready") == 0
+        assert tt_i64(stale.clone(), "stale") == 1
+        assert tt_i64(stale.clone(), "missing") == 0
+        let stale_entry = tt_find_by_id(tt_arr(stale.clone(), "sources"), source_id.clone())
+        assert tt_bool(stale_entry.clone(), "proxy_stale")
+        assert tt_str(stale_entry.clone(), "proxy_status") == "stale"
+        assert tt_bool(stale_entry, "proxy_ready")
+        let refreshed = tt_ok(owner.clone(), "media.proxy", tt_o2("source_id".clone(), tt_sv(source_id.clone()), "height".clone(), tt_uv(2160)))
+        assert !tt_bool(refreshed.clone(), "reused")
+        assert tt_bool(refreshed.clone(), "replaced")
+        assert tt_str(refreshed, "proxy") == tt_str(tall, "proxy")
+        let fresh_again = tt_ok(owner.clone(), "media.proxies", tt_jp("{}"))
+        assert tt_i64(fresh_again.clone(), "ready") == 1
+        assert tt_i64(fresh_again, "stale") == 0
+
+        let working = tt_read_text(std.path.join(dir.clone(), "working.kdenlive".clone()))
+        assert std.text.contains(working.clone(), "blue.mp4".clone())
+        assert !std.text.contains(working, "proxies".clone())
+
+        assert tt_err(owner.clone(), "media.proxy", tt_o1("source_id".clone(), tt_sv("nope".clone()))).code == -32602
+
+        let revision = tt_u64(tt_ok(owner.clone(), "project.inspect", tt_jp("{}")), "revision")
+        let clip_entries: Vec<(str, std.json.Value)> = Vec.new()
+        clip_entries.push(("id".clone(), tt_sv("c-blue".clone())))
+        clip_entries.push(("source_id".clone(), tt_sv(source_id.clone())))
+        clip_entries.push(("start".clone(), tt_uv(0)))
+        clip_entries.push(("duration".clone(), tt_uv(5)))
+        clip_entries.push(("source_in".clone(), tt_uv(0)))
+        clip_entries.push(("speed".clone(), tt_fv(1.0)))
+        clip_entries.push(("effects".clone(), tt_arrv(Vec.new())))
+        let ops: Vec<std.json.Value> = Vec.new()
+        ops.push(tt_o3("op".clone(), tt_sv("add_clip".clone()), "track_id".clone(), tt_sv("v2".clone()), "clip".clone(), widevideo.host.codec.json_obj(clip_entries)))
+        let placed = tt_ok(owner.clone(), "edit.apply", tt_o1("transaction".clone(), tt_tx("place blue".clone(), "human".clone(), revision, ops)))
+        assert tt_str(placed, "status") == "committed"
+
+        if tt_melt_available() {
+            let still = tt_ok(owner.clone(), "preview.frame", tt_jp(r#"{"frame":0,"out":"preview/still-proxy.png"}"#))
+            assert tt_bool(still.clone(), "used_proxies")
+            let still_plain = tt_ok(owner.clone(), "preview.frame", tt_jp(r#"{"frame":0,"out":"preview/still-plain.png","proxies":false}"#))
+            assert !tt_bool(still_plain, "used_proxies")
+            let playback_plain = tt_ok(owner.clone(), "preview.playback", tt_jp(r#"{"start":0,"frames":1,"width":160,"height":90,"proxies":false}"#))
+            assert !tt_bool(playback_plain, "used_proxies")
+
+            let playback = tt_ok(owner.clone(), "preview.playback", tt_jp(r#"{"start":0,"frames":3,"width":160,"height":90}"#))
+            assert tt_bool(playback.clone(), "used_proxies")
+            assert tt_u64(playback.clone(), "swapped_resources") >= 1
+            assert tt_i64(playback.clone(), "frames") == 3
+            assert tt_i64(playback.clone(), "width") == 160
+            assert tt_i64(playback.clone(), "duration_ms") == 120
+            assert tt_i64(playback.clone(), "audio_levels.buckets") == 24
+            let peak_max = tt_arr_max_f64(playback.clone(), "audio_levels.peak".clone())
+            let rms_max = tt_arr_max_f64(playback.clone(), "audio_levels.rms".clone())
+            assert peak_max > 0.01 && peak_max <= 1.0
+            assert rms_max > 0.005 && rms_max <= peak_max
+            let clip = tt_str(playback.clone(), "output")
+            assert tt_file_exists(clip.clone())
+            assert tt_file_len(clip) > 0
+            let swapped = tt_read_text(std.path.join(std.path.join(dir.clone(), "preview".clone()), "playback.kdenlive".clone()))
+            assert std.text.contains(swapped, "proxies".clone())
+        }
+
+        let observer = Host.with_caller(dir.clone(), tt_observe_caller())
+        assert tt_i64(tt_ok(observer.clone(), "media.proxies", tt_jp("{}")), "ready") >= 0
+        assert tt_err(observer.clone(), "media.proxy", tt_o1("source_id".clone(), tt_sv(source_id.clone()))).code == -32003
+        assert tt_err(observer.clone(), "preview.playback", tt_jp(r#"{"frames":1}"#)).code == -32003
+        assert tt_err(observer.clone(), "media.proxy.delete", tt_o1("source_id".clone(), tt_sv(source_id.clone()))).code == -32003
+
+        assert tt_err(owner.clone(), "media.proxy.delete", tt_o1("source_id".clone(), tt_sv("nope".clone()))).code == -32602
+        let removed = tt_ok(owner.clone(), "media.proxy.delete", tt_o1("source_id".clone(), tt_sv(source_id.clone())))
+        assert tt_bool(removed.clone(), "deleted")
+        assert tt_i64(removed.clone(), "removed_records") == 1
+        assert tt_len(removed.clone(), "removed_files") >= 2
+        assert tt_u64(removed.clone(), "freed_bytes") > 0
+        assert !tt_file_exists(proxy_path.clone())
+        let deleted_state = tt_ok(owner.clone(), "media.proxies", tt_jp("{}"))
+        assert tt_i64(deleted_state.clone(), "ready") == 0
+        assert tt_i64(deleted_state.clone(), "stale") == 0
+        assert tt_i64(deleted_state.clone(), "missing") == 1
+        assert tt_len(deleted_state.clone(), "proxies") == 0
+        let deleted_entry = tt_find_by_id(tt_arr(deleted_state.clone(), "sources"), source_id.clone())
+        assert tt_null(deleted_entry.clone(), "proxy")
+        assert !tt_bool(deleted_entry.clone(), "proxy_ready")
+        assert tt_str(deleted_entry, "proxy_status") == "missing"
+        let events = tt_ok(owner.clone(), "events.list", tt_jp("{}"))
+        assert std.text.contains(std.json.encode(events), "media.proxy_deleted".clone())
+        let again_delete = tt_ok(owner.clone(), "media.proxy.delete", tt_o1("source_id".clone(), tt_sv(source_id.clone())))
+        assert !tt_bool(again_delete, "deleted")
+    }
+}
+fn tt_list_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.list(dir.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match listed {
+        .Ok(entries) => {
+            for i in 0..entries.len() {
+                out.push(entries[i].name.clone())
+            }
+        },
+        .Err(_) => (),
+    }
+    out
+}
+
+fn tt_event_kinds(events: std.json.Value) -> Vec<str> {
+    let items = tt_arr(events, "events")
+    let out: Vec<str> = Vec.new()
+    for i in 0..items.len() {
+        out.push(tt_str(items[i].clone(), "kind"))
+    }
+    out
+}
+
+test "playback_preview_without_proxies_uses_the_project_directly" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        if !tt_melt_available() {
+            return
+        }
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-playback-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session")
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+
+        let playback = tt_ok(owner.clone(), "preview.playback", tt_jp(r#"{"start":10,"frames":4,"width":160,"height":90,"audio":false}"#))
+        assert !tt_bool(playback.clone(), "used_proxies")
+        assert tt_i64(playback.clone(), "swapped_resources") == 0
+        assert tt_i64(playback.clone(), "start") == 10
+        assert tt_i64(playback.clone(), "frames") == 4
+        assert tt_i64(playback.clone(), "end_inclusive") == 13
+        assert !tt_bool(playback.clone(), "audio")
+        assert tt_null(playback.clone(), "audio_levels")
+        assert tt_i64(playback.clone(), "duration_ms") == 160
+        assert tt_i64(playback.clone(), "fps_num") == 25
+        assert tt_i64(playback.clone(), "fps_den") == 1
+        assert tt_u64(playback.clone(), "output_bytes") > 0
+        let clip = tt_str(playback.clone(), "output")
+        assert tt_file_exists(clip)
+
+        assert tt_err(owner.clone(), "preview.playback", tt_jp(r#"{"start":99999,"frames":1}"#)).code == -32602
+        assert tt_err(owner.clone(), "preview.playback", tt_jp(r#"{"frames":0}"#)).code == -32602
+
+        let events = tt_ok(owner.clone(), "events.list", tt_jp(r#"{"kinds":["preview.playback"]}"#))
+        assert tt_len(events, "events") == 1
+    }
+}
+
+test "render_presets_and_queue_lifecycle" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-queue-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session")
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+
+        let presets = tt_ok(owner.clone(), "render.presets", tt_jp("{}"))
+        let preset_items = tt_arr(presets, "presets")
+        let ids: Vec<str> = Vec.new()
+        for i in 0..preset_items.len() {
+            ids.push(tt_str(preset_items[i].clone(), "id"))
+        }
+        assert tt_contains_str(ids.clone(), "mp4_h264_master".clone())
+        assert tt_contains_str(ids.clone(), "mp4_h264_high".clone())
+        assert tt_contains_str(ids, "png_sequence".clone())
+
+        let first = tt_ok(owner.clone(), "render.enqueue", tt_jp(r#"{"out":"out/q.mp4","preset_id":"mp4_h264_high","start":10,"frames":2}"#))
+        assert tt_str(first.clone(), "status") == "queued"
+        assert tt_str(first.clone(), "job.id") == "job-1"
+        assert tt_str(first.clone(), "job.status") == "queued"
+        assert tt_str(first.clone(), "job.format") == "mp4"
+        assert tt_str(first.clone(), "job.preset_id") == "mp4_h264_high"
+        assert tt_i64(first.clone(), "job.start") == 10
+        assert tt_i64(first.clone(), "job.frames") == 2
+        assert tt_str(first.clone(), "job.label") == "q.mp4 (10+2)"
+        assert tt_str(first.clone(), "job.params.preset") == "medium"
+        assert tt_i64(first.clone(), "job.params.crf") == 20
+        assert !tt_bool(first.clone(), "job.params.no_audio")
+        assert tt_i64(first.clone(), "counts.queued") == 1
+
+        let second = tt_ok(owner.clone(), "render.enqueue", tt_jp(r#"{"out":"out/seq/frame-%05d.png","format":"png_sequence","frames":2,"crf":35,"label":"PNG stills"}"#))
+        assert tt_str(second.clone(), "job.id") == "job-2"
+        assert tt_str(second.clone(), "job.format") == "png_sequence"
+        assert tt_str(second.clone(), "job.label") == "PNG stills"
+        assert tt_bool(second.clone(), "job.params.no_audio")
+        assert tt_i64(second.clone(), "job.params.crf") == 35
+        assert tt_i64(second.clone(), "counts.queued") == 2
+
+        assert tt_err(owner.clone(), "render.enqueue", tt_jp(r#"{"out":"out/x.mp4","preset_id":"nope"}"#)).code == -32602
+        assert tt_err(owner.clone(), "render.enqueue", tt_jp(r#"{"out":"out/x.mp4","format":"avi"}"#)).code == -32602
+        assert tt_err(owner.clone(), "render.enqueue", tt_jp(r#"{"out":""}"#)).code == -32602
+
+        let listed = tt_ok(owner.clone(), "render.queue", tt_jp("{}"))
+        assert tt_len(listed.clone(), "jobs") == 2
+        assert tt_i64(listed.clone(), "counts.queued") == 2
+        assert !tt_bool(listed, "running")
+        assert tt_len(tt_ok(owner.clone(), "render.queue", tt_jp(r#"{"status":"cancelled"}"#)), "jobs") == 0
+
+        let cancelled = tt_ok(owner.clone(), "render.cancel", tt_jp(r#"{"id":"job-1"}"#))
+        assert tt_str(cancelled.clone(), "status") == "cancelled"
+        assert tt_str(cancelled.clone(), "job.status") == "cancelled"
+        assert tt_i64(cancelled.clone(), "counts.cancelled") == 1
+        assert tt_i64(cancelled, "counts.queued") == 1
+        assert tt_err(owner.clone(), "render.cancel", tt_jp(r#"{"id":"job-1"}"#)).code != 0
+        assert tt_err(owner.clone(), "render.cancel", tt_jp(r#"{"id":"job-404"}"#)).code != 0
+
+        let one = tt_ok(owner.clone(), "render.status", tt_jp(r#"{"id":"job-1"}"#))
+        assert tt_str(one.clone(), "job.id") == "job-1"
+        assert tt_str(one.clone(), "job.status") == "cancelled"
+        assert tt_i64(one.clone(), "counts.cancelled") == 1
+        assert !tt_bool(one.clone(), "running")
+        assert !tt_has(one, "jobs")
+        let all_status = tt_ok(owner.clone(), "render.status", tt_jp("{}"))
+        assert tt_len(all_status.clone(), "jobs") == 2
+        assert tt_i64(all_status, "counts.queued") == 1
+        assert tt_err(owner.clone(), "render.status", tt_jp(r#"{"id":"job-404"}"#)).code != 0
+
+        let observer = Host.with_caller(dir.clone(), tt_observe_caller())
+        assert tt_len(tt_ok(observer.clone(), "render.presets", tt_jp("{}")), "presets") > 0
+        assert tt_len(tt_ok(observer.clone(), "render.queue", tt_jp("{}")), "jobs") == 2
+        assert tt_len(tt_ok(observer.clone(), "render.status", tt_jp("{}")), "jobs") == 2
+        assert tt_str(tt_ok(observer.clone(), "render.status", tt_jp(r#"{"id":"job-2"}"#)), "job.status") == "queued"
+        assert tt_err(observer.clone(), "render.enqueue", tt_jp(r#"{"out":"out/z.mp4","frames":1}"#)).code == -32003
+        assert tt_err(observer.clone(), "render.cancel", tt_jp(r#"{"id":"job-2"}"#)).code == -32003
+        assert tt_err(observer, "render.run_next", tt_jp("{}")).code == -32003
+
+        if tt_melt_available() {
+            let ran = tt_ok(owner.clone(), "render.run_next", tt_jp("{}"))
+            assert tt_bool(ran.clone(), "ran")
+            assert tt_str(ran.clone(), "job.id") == "job-2"
+            assert tt_str(ran.clone(), "job.status") == "completed"
+            assert tt_str(ran.clone(), "job.result.format") == "png_sequence"
+            assert tt_i64(ran.clone(), "job.result.outputs") == 2
+            let seq_dir = std.path.join(std.path.join(dir.clone(), "out".clone()), "seq".clone())
+            let names = tt_list_names(seq_dir)
+            let pngs: Vec<str> = Vec.new()
+            for i in 0..names.len() {
+                if std.text.ends_with(names[i].clone(), ".png".clone()) {
+                    pngs.push(names[i].clone())
+                }
+            }
+            assert pngs.len() == 2
+
+            let idle = tt_ok(owner.clone(), "render.run_next", tt_jp("{}"))
+            assert !tt_bool(idle, "ran")
+
+            let third = tt_ok(owner.clone(), "render.enqueue", tt_jp(r#"{"out":"out/third.mp4","preset_id":"mp4_h264_draft","frames":2}"#))
+            assert tt_str(third, "job.id") == "job-3"
+            let ran = tt_ok(owner.clone(), "render.run_next", tt_jp("{}"))
+            assert tt_str(ran.clone(), "job.status") == "completed"
+            assert tt_i64(ran.clone(), "job.result.outputs") == 1
+            assert tt_i64(ran.clone(), "job.result.profile_summary.video.nb_frames") == 2
+            assert tt_get(ran.clone(), "job.result.profile_summary.audio".clone()).is_object()
+            assert tt_file_exists(std.path.join(std.path.join(dir.clone(), "out".clone()), "third.mp4".clone()))
+        }
+
+        let events = tt_ok(owner.clone(), "events.list", tt_jp(r#"{"kinds":["render.enqueued","render.cancelled","render.job_started","render.job_finished"]}"#))
+        let kinds = tt_event_kinds(events)
+        assert tt_contains_str(kinds.clone(), "render.enqueued".clone())
+        assert tt_contains_str(kinds.clone(), "render.cancelled".clone())
+        if tt_melt_available() {
+            assert tt_contains_str(kinds.clone(), "render.job_started".clone())
+            assert tt_contains_str(kinds, "render.job_finished".clone())
+        }
+    }
+}
+fn tt_job_ids(listing: std.json.Value) -> Vec<str> {
+    let items = tt_arr(listing, "jobs")
+    let out: Vec<str> = Vec.new()
+    for i in 0..items.len() {
+        out.push(tt_str(items[i].clone(), "id"))
+    }
+    out
+}
+
+fn tt_str_eq_list(xs: Vec<str>, expected: Vec<str>) -> bool {
+    if xs.len() != expected.len() {
+        return false
+    }
+    for i in 0..xs.len() {
+        if xs[i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "queued_jobs_duplicate_reorder_and_update" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-queue-edit-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session")
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+
+        let first = tt_ok(owner.clone(), "render.enqueue", tt_jp(r#"{"out":"out/a.mp4","preset_id":"mp4_h264_draft","frames":2}"#))
+        let second = tt_ok(owner.clone(), "render.enqueue", tt_jp(r#"{"out":"out/b.mp4","preset_id":"mp4_h264_draft","frames":2,"start":2}"#))
+        assert tt_str(first.clone(), "job.id") == "job-1"
+        assert tt_str(second.clone(), "job.id") == "job-2"
+        let first_out = tt_str(first.clone(), "job.out")
+        let first_snapshot = tt_str(first.clone(), "job.snapshot")
+
+        let copy = tt_ok(owner.clone(), "render.duplicate", tt_jp(r#"{"id":"job-1"}"#))
+        assert tt_str(copy.clone(), "status") == "queued"
+        assert tt_str(copy.clone(), "job.id") == "job-3"
+        assert tt_i64(copy.clone(), "counts.queued") == 3
+        let copy_out = tt_str(copy.clone(), "job.out")
+        assert std.text.ends_with(copy_out.clone(), "a-copy.mp4".clone())
+        assert copy_out != first_out
+        assert tt_str(copy.clone(), "job.params.out") == copy_out
+        assert tt_str(copy.clone(), "job.plan.out") == copy_out
+        let copy_snapshot = tt_str(copy.clone(), "job.snapshot")
+        assert copy_snapshot != first_snapshot
+        assert tt_file_exists(std.path.join(dir.clone(), copy_snapshot))
+
+        let moved = tt_ok(owner.clone(), "render.move", tt_jp(r#"{"id":"job-3","to_index":0}"#))
+        assert tt_str(moved, "job.id") == "job-3"
+        let listing = tt_ok(owner.clone(), "render.queue", tt_jp("{}"))
+        assert tt_str_eq_list(tt_job_ids(listing), {
+            let e: Vec<str> = Vec.new()
+            e.push("job-3".clone())
+            e.push("job-1".clone())
+            e.push("job-2".clone())
+            e
+        })
+        let _ = tt_ok(owner.clone(), "render.move", tt_jp(r#"{"id":"job-3","to_index":2}"#))
+        let listing = tt_ok(owner.clone(), "render.queue", tt_jp("{}"))
+        assert tt_str_eq_list(tt_job_ids(listing), {
+            let e: Vec<str> = Vec.new()
+            e.push("job-1".clone())
+            e.push("job-2".clone())
+            e.push("job-3".clone())
+            e
+        })
+        assert tt_err(owner.clone(), "render.move", tt_jp(r#"{"id":"job-1","to_index":-1}"#)).code != 0
+        assert tt_err(owner.clone(), "render.move", tt_jp(r#"{"id":"job-404","to_index":0}"#)).code != 0
+
+        let old_snapshot = tt_str(second.clone(), "job.snapshot")
+        let updated = tt_ok(owner.clone(), "render.update", tt_jp(r#"{"id":"job-2","out":"out/c.mp4","preset_id":"mp4_h264_high","start":0,"frames":3}"#))
+        assert tt_str(updated.clone(), "job.id") == "job-2"
+        assert tt_str(updated.clone(), "job.label") == "c.mp4 (0+3)"
+        assert tt_i64(updated.clone(), "job.frames") == 3
+        assert tt_i64(updated.clone(), "job.params.crf") == 20
+        let new_snapshot = tt_str(updated.clone(), "job.snapshot")
+        assert new_snapshot != old_snapshot
+        assert tt_file_exists(std.path.join(dir.clone(), new_snapshot))
+        assert !tt_file_exists(std.path.join(dir.clone(), old_snapshot))
+        let listing = tt_ok(owner.clone(), "render.queue", tt_jp("{}"))
+        assert tt_str_eq_list(tt_job_ids(listing), {
+            let e: Vec<str> = Vec.new()
+            e.push("job-1".clone())
+            e.push("job-2".clone())
+            e.push("job-3".clone())
+            e
+        })
+
+        let observer = Host.with_caller(dir.clone(), tt_observe_caller())
+        assert tt_err(observer.clone(), "render.duplicate", tt_jp(r#"{"id":"job-1"}"#)).code == -32003
+        assert tt_err(observer.clone(), "render.move", tt_jp(r#"{"id":"job-1","to_index":0}"#)).code == -32003
+        assert tt_err(observer, "render.update", tt_jp(r#"{"id":"job-1","out":"out/x.mp4","frames":1}"#)).code == -32003
+
+        let events = tt_ok(owner.clone(), "events.list", tt_jp(r#"{"kinds":["render.duplicated","render.reordered","render.updated"]}"#))
+        let kinds = tt_event_kinds(events)
+        assert tt_contains_str(kinds.clone(), "render.duplicated".clone())
+        assert tt_contains_str(kinds.clone(), "render.reordered".clone())
+        assert tt_contains_str(kinds, "render.updated".clone())
+    }
+}
+
+test "running_job_cancel_request_and_status" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-cancel-running-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session")
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+
+        let enqueued = tt_ok(owner.clone(), "render.enqueue", tt_jp(r#"{"out":"out/running.mp4","preset_id":"mp4_h264_draft","frames":2}"#))
+        let id = tt_str(enqueued.clone(), "job.id")
+        let worker: widevideo.host.jobs.WorkerGuard = match widevideo.host.jobs.try_acquire_worker(dir.clone()) {
+            .Ok(opt) => match opt {
+                .Some(g) => g,
+                .None => {
+                    assert false
+                    return
+                },
+            },
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let claimed: widevideo.host.jobs.RenderJob = match widevideo.host.jobs.claim_next(dir.clone()) {
+            .Ok(opt) => match opt {
+                .Some(j) => j,
+                .None => {
+                    widevideo.host.jobs.release_worker(move worker)
+                    assert false
+                    return
+                },
+            },
+            .Err(_) => {
+                widevideo.host.jobs.release_worker(move worker)
+                assert false
+                return
+            },
+        }
+        assert claimed.id == id
+        let prog = widevideo.host.jobs.JobProgress { frames_done: 1, frames_total: 2, percent: 50, updated_at: 1 }
+        match widevideo.host.jobs.update_progress(dir.clone(), id.clone(), prog) {
+            .Ok(()) => (),
+            .Err(_) => {
+                widevideo.host.jobs.release_worker(move worker)
+                assert false
+                return
+            },
+        }
+
+        let status = tt_ok(owner.clone(), "render.status", tt_o1("id".clone(), tt_sv(id.clone())))
+        assert tt_str(status.clone(), "job.status") == "running"
+        assert tt_i64(status.clone(), "job.progress.percent") == 50
+        assert tt_bool(status, "running")
+
+        let cancel = tt_ok(owner.clone(), "render.cancel", tt_o1("id".clone(), tt_sv(id.clone())))
+        assert tt_str(cancel.clone(), "status") == "cancelling"
+        assert tt_str(cancel.clone(), "job.status") == "running"
+        assert tt_bool(cancel.clone(), "job.cancel_requested")
+        assert widevideo.host.jobs.cancel_requested(dir.clone(), id.clone())
+        assert tt_file_exists(std.path.join(dir.clone(), "render-cancel-${id}.flag".clone()))
+        let status = tt_ok(owner.clone(), "render.status", tt_o1("id".clone(), tt_sv(id.clone())))
+        assert tt_bool(status, "job.cancel_requested")
+        let queue = tt_ok(owner.clone(), "render.queue", tt_jp("{}"))
+        assert tt_bool(queue.clone(), "running")
+        assert tt_bool(queue, "jobs.0.cancel_requested")
+
+        let observer = Host.with_caller(dir.clone(), tt_observe_caller())
+        assert tt_str(tt_ok(observer.clone(), "render.status", tt_o1("id".clone(), tt_sv(id.clone()))), "job.status") == "running"
+        assert tt_err(observer, "render.cancel", tt_o1("id".clone(), tt_sv(id.clone()))).code == -32003
+
+        assert widevideo.host.jobs.cancel_requested(dir.clone(), id.clone())
+        let cancelled: widevideo.host.jobs.RenderJob = match widevideo.host.jobs.mark_cancelled(dir.clone(), id.clone()) {
+            .Ok(opt) => match opt {
+                .Some(j) => j,
+                .None => {
+                    widevideo.host.jobs.release_worker(move worker)
+                    assert false
+                    return
+                },
+            },
+            .Err(_) => {
+                widevideo.host.jobs.release_worker(move worker)
+                assert false
+                return
+            },
+        }
+        assert cancelled.status == "cancelled"
+        let status = tt_ok(owner.clone(), "render.status", tt_o1("id".clone(), tt_sv(id.clone())))
+        assert tt_str(status.clone(), "job.status") == "cancelled"
+        assert !tt_bool(status, "running")
+        widevideo.host.jobs.release_worker(move worker)
+
+        let events = tt_ok(owner.clone(), "events.list", tt_jp(r#"{"kinds":["render.cancel_requested"]}"#))
+        assert tt_len(events, "events") == 1
+    }
+}
+
+test "stale_running_job_is_failed_and_its_snapshot_removed" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-stale-worker-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session")
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+
+        let enqueued = tt_ok(owner.clone(), "render.enqueue", tt_jp(r#"{"out":"out/stale.mp4","preset_id":"mp4_h264_draft","frames":2}"#))
+        let id = tt_str(enqueued.clone(), "job.id")
+        let snapshot = tt_str(enqueued.clone(), "job.snapshot")
+        let snapshot_path = std.path.join(dir.clone(), snapshot.clone())
+        assert tt_file_exists(snapshot_path.clone())
+
+        let claimed: widevideo.host.jobs.RenderJob = match widevideo.host.jobs.claim_next(dir.clone()).value()? {
+            Option.Some(j) => j,
+            Option.None => {
+                assert false
+                return
+            },
+        }
+        assert claimed.id == id
+        let prog = widevideo.host.jobs.JobProgress { frames_done: 1, frames_total: 2, percent: 50, updated_at: 1 }
+        widevideo.host.jobs.update_progress(dir.clone(), id.clone(), prog).value()?
+        assert !widevideo.host.jobs.worker_active(dir.clone())
+
+        let queue = tt_ok(owner.clone(), "render.queue", tt_jp("{}"))
+        assert !tt_bool(queue.clone(), "running")
+        assert tt_i64(queue.clone(), "counts.failed") == 1
+        assert tt_str(queue.clone(), "jobs.0.status") == "failed"
+        assert tt_null(queue.clone(), "jobs.0.progress")
+        assert !tt_bool(queue.clone(), "jobs.0.cancel_requested")
+        assert std.text.contains(tt_str(queue.clone(), "jobs.0.error"), "render worker stopped before the job finished".clone())
+        assert tt_str(queue.clone(), "jobs.0.snapshot") == snapshot
+        assert !tt_file_exists(snapshot_path)
+
+        let status = tt_ok(owner.clone(), "render.status", tt_o1("id".clone(), tt_sv(id.clone())))
+        assert tt_str(status.clone(), "job.status") == "failed"
+        assert !tt_bool(status, "running")
+
+        let events = tt_ok(owner.clone(), "events.list", tt_jp(r#"{"kinds":["render.job_failed"]}"#))
+        assert tt_len(events.clone(), "events") == 1
+        assert tt_str(events.clone(), "events.0.data.job") == id
+        assert tt_i64(events.clone(), "events.0.data.revision") == tt_i64(enqueued.clone(), "job.revision")
+
+        let again = tt_ok(owner.clone(), "render.status", tt_o1("id".clone(), tt_sv(id.clone())))
+        assert tt_str(again, "job.status") == "failed"
+        let events = tt_ok(owner.clone(), "events.list", tt_jp(r#"{"kinds":["render.job_failed"]}"#))
+        assert tt_len(events, "events") == 1
+    }
+}
+
+test "preview_frame_validates_frame_width_height_and_proxy_params" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-preview-params-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session")
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+
+        let cases: Vec<str> = Vec.new()
+        cases.push("{}".clone())
+        cases.push(r#"{"frame":-1}"#.clone())
+        cases.push(r#"{"frame":0,"width":8}"#.clone())
+        cases.push(r#"{"frame":0,"width":4000}"#.clone())
+        cases.push(r#"{"frame":0,"height":8}"#.clone())
+        cases.push(r#"{"frame":0,"height":4000}"#.clone())
+        cases.push(r#"{"frame":0,"width":"wide"}"#.clone())
+        cases.push(r#"{"frame":0,"proxies":"yes"}"#.clone())
+        for i in 0..cases.len() {
+            assert tt_err(owner.clone(), "preview.frame", tt_jp(cases[i].clone())).code == -32602
+        }
+    }
+}
+
+test "worker_lock_blocks_a_second_worker_until_released" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-worker-lock-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session")
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let guard: widevideo.host.jobs.WorkerGuard = match widevideo.host.jobs.try_acquire_worker(dir.clone()) {
+            .Ok(opt) => match opt {
+                .Some(g) => g,
+                .None => {
+                    assert false
+                    return
+                },
+            },
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert widevideo.host.jobs.worker_active(dir.clone())
+        assert tt_file_exists(std.path.join(dir.clone(), widevideo.host.jobs.WORKER_PID_FILE.clone()))
+        match widevideo.host.jobs.try_acquire_worker(dir.clone()) {
+            .Ok(opt) => match opt {
+                .Some(g) => {
+                    widevideo.host.jobs.release_worker(move g)
+                    assert false
+                },
+                .None => (),
+            },
+            .Err(_) => assert false,
+        }
+        let host: Host = match Host.new(dir.clone()) {
+            .Ok(h) => h,
+            .Err(_) => {
+                widevideo.host.jobs.release_worker(move guard)
+                assert false
+                return
+            },
+        }
+        let err = tt_err(host.clone(), "render.run_next", tt_jp("{}"))
+        assert std.text.contains(err.message.clone(), "another render worker".clone())
+        widevideo.host.jobs.release_worker(move guard)
+        assert !widevideo.host.jobs.worker_active(dir.clone())
+        assert !tt_file_exists(std.path.join(dir.clone(), widevideo.host.jobs.WORKER_PID_FILE.clone()))
+        let ran = tt_ok(host, "render.run_next", tt_jp("{}"))
+        assert !tt_bool(ran, "ran")
+    }
+}
+fn tt_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let out: Vec<u8> = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        _ => Vec.new(),
+    }
+    out
+}
+
+fn tt_png_dims(path: str) -> (u32, u32) needs { std.sys.Fs } {
+    let bytes = tt_read_bytes(path.clone())
+    assert bytes.len() >= 24
+    let w: u32 = bytes[16].to_u32()
+    let w = (w << 8) | bytes[17].to_u32()
+    let w = (w << 8) | bytes[18].to_u32()
+    let w = (w << 8) | bytes[19].to_u32()
+    let h: u32 = bytes[20].to_u32()
+    let h = (h << 8) | bytes[21].to_u32()
+    let h = (h << 8) | bytes[22].to_u32()
+    let h = (h << 8) | bytes[23].to_u32()
+    (w, h)
+}
+
+fn tt_png_has_color(path: str, mode: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let decoded = match widevideo.host.scopes.decode_png_rgb(path.clone(), Option.None) {
+        .Ok(d) => d,
+        .Err(_) => return false,
+    }
+    let bytes = decoded.0
+    let count = bytes.len() / 3
+    let i: u64 = 0
+    while i < count {
+        let r = bytes[i * 3]
+        let g = bytes[i * 3 + 1]
+        let b = bytes[i * 3 + 2]
+        if mode == "yellow" {
+            if r > 200 && g > 170 && b < 110 {
+                return true
+            }
+        } else {
+            if r < 90 && g > 180 && b > 80 && b < 210 {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn tt_apply_profile_edit(host: Host, width: u64, height: u64) -> u64
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Process,
+        std.sys.Env,
+        std.sys.Stdio,
+        widevideo.host.mlt_native.Kernel32,
+        widevideo.host.mlt_native.Mlt,
+        std.Unsafe,
+    } {
+    let before = tt_ok(host.clone(), "project.inspect", std.json.Value.Null)
+    let profile = tt_get(before.clone(), "profile")
+    let profile = set_key(profile.clone(), "width".clone(), tt_uv(width))
+    let profile = set_key(profile.clone(), "height".clone(), tt_uv(height))
+    let profile = set_key(profile.clone(), "description".clone(), tt_sv("${width}x${height}".clone()))
+    let ops: Vec<std.json.Value> = Vec.new()
+    ops.push(tt_o2("op".clone(), tt_sv("set_profile".clone()), "profile".clone(), profile))
+    let tx = tt_tx("project settings".clone(), "human".clone(), tt_u64(before.clone(), "revision"), ops)
+    let applied = tt_ok(host.clone(), "edit.apply", tt_o1("transaction".clone(), tx))
+    assert tt_str(applied, "status") == "committed"
+    tt_u64(tt_ok(host, "project.inspect", std.json.Value.Null), "revision")
+}
+
+test "queued_job_renders_the_revision_it_was_enqueued_at" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        if !tt_melt_available() {
+            return
+        }
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-queue-rev-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session")
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+        let before = tt_ok(owner.clone(), "project.inspect", std.json.Value.Null)
+        let base_revision = tt_u64(before.clone(), "revision")
+        assert tt_i64(before.clone(), "profile.width") == 1920
+        assert tt_i64(before.clone(), "profile.height") == 1080
+
+        let enqueued = tt_ok(owner.clone(), "render.enqueue", tt_jp(r#"{"out":"out/at-enqueue/frame-%05d.png","format":"png_sequence","start":0,"frames":1,"label":"at enqueue"}"#))
+        assert tt_str(enqueued.clone(), "job.status") == "queued"
+        assert tt_i64(enqueued.clone(), "job.revision") == base_revision.to_i64()
+        let snapshot_name = tt_str(enqueued.clone(), "job.snapshot")
+        assert std.text.starts_with(snapshot_name.clone(), "render-snapshot-r".clone())
+        let snapshot_path = std.path.join(dir.clone(), snapshot_name.clone())
+        assert tt_file_exists(snapshot_path.clone())
+        let snapshot_before = tt_read_bytes(snapshot_path.clone())
+        let snapshot_text = std.text.from_utf8_lossy(snapshot_before.view_of())
+        assert std.text.contains(snapshot_text, "width=\"1920\"".clone())
+        let events = tt_ok(owner.clone(), "events.list", tt_jp(r#"{"kinds":["render.enqueued"]}"#))
+        assert tt_i64(events.clone(), "events.0.data.revision") == base_revision.to_i64()
+        assert tt_str(events, "events.0.data.snapshot") == snapshot_name
+
+        let edited_revision = tt_apply_profile_edit(owner.clone(), 640, 360)
+        assert edited_revision == base_revision + 1
+        let current = tt_ok(owner.clone(), "project.inspect", std.json.Value.Null)
+        assert tt_i64(current.clone(), "profile.width") == 640
+        assert std.bytes.eq(tt_read_bytes(snapshot_path.clone()), snapshot_before.clone())
+
+        let ran = tt_ok(owner.clone(), "render.run_next", tt_jp("{}"))
+        assert tt_bool(ran.clone(), "ran")
+        assert tt_str(ran.clone(), "job.status") == "completed"
+        assert tt_i64(ran.clone(), "job.revision") == base_revision.to_i64()
+        assert tt_str(ran.clone(), "job.snapshot") == snapshot_name
+        assert tt_i64(ran.clone(), "job.result.revision") == base_revision.to_i64()
+        assert tt_i64(ran.clone(), "job.result.outputs") == 1
+        let queued_png = std.path.join(std.path.join(std.path.join(dir.clone(), "out".clone()), "at-enqueue".clone()), "frame-00001.png".clone())
+        let dims = tt_png_dims(queued_png)
+        assert dims.0 == 1920 && dims.1 == 1080
+        assert !tt_file_exists(snapshot_path)
+
+        let immediate = tt_ok(owner.clone(), "render.start", tt_jp(r#"{"out":"out/current/frame-%05d.png","format":"png_sequence","start":0,"frames":1}"#))
+        assert tt_str(immediate.clone(), "status") == "completed"
+        assert tt_i64(immediate.clone(), "revision") == edited_revision.to_i64()
+        let current_png = std.path.join(std.path.join(std.path.join(dir.clone(), "out".clone()), "current".clone()), "frame-00001.png".clone())
+        let cdims = tt_png_dims(current_png)
+        assert cdims.0 == 640 && cdims.1 == 360
+
+        let after = tt_ok(owner.clone(), "project.inspect", std.json.Value.Null)
+        assert tt_i64(after.clone(), "revision") == edited_revision.to_i64()
+        assert tt_i64(after, "profile.width") == 640
+    }
+}
+
+test "queued_snapshot_survives_a_restart_and_ignores_later_edits" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        if !tt_melt_available() {
+            return
+        }
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-queue-restart-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session")
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        {
+            let host = Host.new(dir.clone()).value()?
+            let enqueued = tt_ok(host.clone(), "render.enqueue", tt_jp(r#"{"out":"out/restart/frame-%05d.png","format":"png_sequence","start":0,"frames":1}"#))
+            assert tt_i64(enqueued.clone(), "job.revision") == 0
+            assert tt_apply_profile_edit(host.clone(), 320, 180) == 1
+        }
+
+        let reopened = Host.new(dir.clone()).value()?
+        let listed = tt_ok(reopened.clone(), "render.queue", tt_jp("{}"))
+        assert tt_str(listed.clone(), "jobs.0.id") == "job-1"
+        assert tt_i64(listed.clone(), "jobs.0.revision") == 0
+        let snapshot = tt_str(listed.clone(), "jobs.0.snapshot")
+        assert tt_file_exists(std.path.join(dir.clone(), snapshot))
+        assert tt_i64(tt_ok(reopened.clone(), "project.inspect", std.json.Value.Null), "profile.width") == 320
+
+        let ran = tt_ok(reopened.clone(), "render.run_next", tt_jp("{}"))
+        assert tt_str(ran.clone(), "job.status") == "completed"
+        assert tt_i64(ran.clone(), "job.result.revision") == 0
+        let png = std.path.join(std.path.join(std.path.join(dir.clone(), "out".clone()), "restart".clone()), "frame-00001.png".clone())
+        let dims = tt_png_dims(png)
+        assert dims.0 == 1920 && dims.1 == 1080
+    }
+}
+
+test "queued_job_replays_enqueue_time_plan_and_profile_after_live_changes" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-queue-pinned-plan-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session")
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+
+        let title_source = tt_jp(r##"{"id":"title-1","service":"kdenlivetitle","resource":"","length":50,"caption":"QUEUED","hash":null,"extra":{},"title":{"text":"QUEUED","font_size":160,"color":"#ffdc28"}}"##)
+        let add_source = tt_o2("op".clone(), tt_sv("add_source".clone()), "source".clone(), title_source)
+        let clip = tt_jp(r#"{"id":"title-clip-1","source_id":"title-1","resource":null,"start":0,"duration":50,"source_in":0,"speed":1.0,"effects":[],"label":null,"color":null}"#)
+        let add_clip = tt_o3("op".clone(), tt_sv("add_clip".clone()), "track_id".clone(), tt_sv("v2".clone()), "clip".clone(), clip)
+        let ops: Vec<std.json.Value> = Vec.new()
+        ops.push(add_source)
+        ops.push(add_clip)
+        let tx = tt_tx("add queued title".clone(), "human".clone(), 0, ops)
+        let applied = tt_ok(owner.clone(), "edit.apply", tt_o1("transaction".clone(), tx))
+        assert tt_str(applied.clone(), "status") == "committed"
+        let enqueue_rev = tt_u64(applied, "entry.applied_revision")
+
+        let enqueued = tt_ok(owner.clone(), "render.enqueue", tt_jp(r#"{"out":"out/pinned/frame-%05d.png","format":"png_sequence","start":0,"frames":2,"no_audio":true,"preset":"ultrafast","crf":18,"faststart":false,"label":"pinned plan"}"#))
+        assert tt_str(enqueued.clone(), "job.status") == "queued"
+        assert tt_i64(enqueued.clone(), "job.revision") == enqueue_rev.to_i64()
+        let plan_out = tt_str(enqueued.clone(), "job.plan.out")
+        assert std.path.is_abs_in(std.path.host_flavor(), plan_out.clone())
+        let plan_name = try { std.path.file_name(plan_out.clone())? } catch { _ => "".clone() }
+        assert plan_name == "frame-%05d.png"
+        assert tt_str(enqueued.clone(), "job.plan.format") == "png_sequence"
+        assert tt_i64(enqueued.clone(), "job.plan.start") == 0
+        assert tt_i64(enqueued.clone(), "job.plan.frames") == 2
+        assert tt_str(enqueued.clone(), "job.plan.preset") == "ultrafast"
+        assert tt_i64(enqueued.clone(), "job.plan.crf") == 18
+        assert tt_bool(enqueued.clone(), "job.plan.no_audio")
+        assert !tt_bool(enqueued.clone(), "job.plan.faststart")
+        assert tt_i64(enqueued.clone(), "job.profile.width") == 1920
+        assert tt_i64(enqueued.clone(), "job.profile.height") == 1080
+        let snapshot_name = tt_str(enqueued.clone(), "job.snapshot")
+        let snapshot_path = std.path.join(dir.clone(), snapshot_name)
+        let snapshot_before = tt_read_bytes(snapshot_path.clone())
+        let snapshot_text = std.text.from_utf8_lossy(snapshot_before.view_of())
+        assert std.text.contains(snapshot_text.clone(), "width=\"1920\"".clone())
+        assert std.text.contains(snapshot_text.clone(), "kdenlivetitle".clone()) && std.text.contains(snapshot_text, "QUEUED".clone())
+
+        let status = tt_ok(owner.clone(), "timeline.inspect", tt_jp("{}"))
+        let title_later = tt_jp(r##"{"text":"LATER","font_size":160,"color":"#00ff88"}"##)
+        let update_title = tt_o3("op".clone(), tt_sv("update_title".clone()), "source_id".clone(), tt_sv("title-1".clone()), "title".clone(), title_later)
+        let ops2: Vec<std.json.Value> = Vec.new()
+        ops2.push(update_title)
+        let tx2 = tt_tx("recolour title after enqueue".clone(), "human".clone(), tt_u64(status, "revision"), ops2)
+        let applied2 = tt_ok(owner.clone(), "edit.apply", tt_o1("transaction".clone(), tx2))
+        assert tt_str(applied2, "status") == "committed"
+        assert tt_apply_profile_edit(owner.clone(), 640, 360) == enqueue_rev + 2
+        assert std.bytes.eq(tt_read_bytes(snapshot_path.clone()), snapshot_before.clone())
+
+        if !(tt_melt_available() && tt_ffmpeg_available()) {
+            return
+        }
+
+        let ran = tt_ok(owner.clone(), "render.run_next", tt_jp("{}"))
+        assert tt_bool(ran.clone(), "ran")
+        assert tt_str(ran.clone(), "job.status") == "completed"
+        assert tt_i64(ran.clone(), "job.revision") == enqueue_rev.to_i64()
+        assert tt_i64(ran.clone(), "job.result.revision") == enqueue_rev.to_i64()
+        assert tt_str(ran.clone(), "job.result.format") == "png_sequence"
+        assert tt_i64(ran.clone(), "job.result.start") == 0
+        assert tt_i64(ran.clone(), "job.result.frames") == 2
+        assert tt_i64(ran.clone(), "job.result.outputs") == 2
+        let out_dir = std.path.join(std.path.join(dir.clone(), "out".clone()), "pinned".clone())
+        let first = std.path.join(out_dir.clone(), "frame-00001.png".clone())
+        let second = std.path.join(out_dir.clone(), "frame-00002.png".clone())
+        assert tt_file_exists(first.clone()) && tt_file_exists(second.clone())
+        let d1 = tt_png_dims(first.clone())
+        assert d1.0 == 1920 && d1.1 == 1080
+        let d2 = tt_png_dims(second.clone())
+        assert d2.0 == 1920 && d2.1 == 1080
+        assert tt_png_has_color(first.clone(), "yellow".clone())
+        assert !tt_file_exists(snapshot_path)
+
+        let immediate = tt_ok(owner.clone(), "render.start", tt_jp(r#"{"out":"out/live/frame-%05d.png","format":"png_sequence","start":0,"frames":1}"#))
+        assert tt_str(immediate, "status") == "completed"
+        let live_png = std.path.join(std.path.join(std.path.join(dir.clone(), "out".clone()), "live".clone()), "frame-00001.png".clone())
+        let ld = tt_png_dims(live_png.clone())
+        assert ld.0 == 640 && ld.1 == 360
+        assert tt_png_has_color(live_png, "green".clone())
+    }
+}
+fn tt_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(text.clone()))?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+fn tt_no_observe_caller() -> widevideo.host.control.Caller {
+    let scopes: Vec<widevideo.host.control.Scope> = Vec.new()
+    scopes.push(widevideo.host.control.Scope.Edit)
+    scopes.push(widevideo.host.control.Scope.Render)
+    scopes.push(widevideo.host.control.Scope.Export)
+    widevideo.host.control.Caller { actor: "no-observe".clone(), scopes: scopes }
+}
+
+fn tt_clear_clips_ops(host: Host) -> Vec<std.json.Value>
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Process,
+        std.sys.Env,
+        std.sys.Stdio,
+        widevideo.host.mlt_native.Kernel32,
+        widevideo.host.mlt_native.Mlt,
+        std.Unsafe,
+    } {
+    let status = tt_ok(host.clone(), "timeline.inspect", tt_jp("{}".clone()))
+    let tracks = tt_arr(status.clone(), "tracks")
+    let ops: Vec<std.json.Value> = Vec.new()
+    for i in 0..tracks.len() {
+        let track_id = tt_str(tracks[i].clone(), "id")
+        let clips = tt_arr(tracks[i].clone(), "clips")
+        for j in 0..clips.len() {
+            let op = tt_o3(
+                "op".clone(),
+                tt_sv("remove_clip".clone()),
+                "track_id".clone(),
+                tt_sv(track_id.clone()),
+                "clip_id".clone(),
+                tt_sv(tt_str(clips[j].clone(), "id")),
+            )
+            ops.push(op)
+        }
+    }
+    ops
+}
+
+fn tt_arr_sum_u64(v: std.json.Value, path: str) -> u64 {
+    let items = tt_arr(v, path)
+    let sum = 0u64
+    for i in 0..items.len() {
+        match items[i].as_u64() {
+            Option.Some(n) => sum += n,
+            Option.None => (),
+        }
+    }
+    sum
+}
+
+fn tt_synth_av_clip(ffmpeg: str, out: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let cmd = std.sys.command(ffmpeg.clone())
+    std.sys.arg(mut cmd, "-y".clone())
+    std.sys.arg(mut cmd, "-v".clone())
+    std.sys.arg(mut cmd, "error".clone())
+    std.sys.arg(mut cmd, "-f".clone())
+    std.sys.arg(mut cmd, "lavfi".clone())
+    std.sys.arg(mut cmd, "-i".clone())
+    std.sys.arg(mut cmd, "color=red:s=160x120:d=1".clone())
+    std.sys.arg(mut cmd, "-f".clone())
+    std.sys.arg(mut cmd, "lavfi".clone())
+    std.sys.arg(mut cmd, "-i".clone())
+    std.sys.arg(mut cmd, "color=blue:s=160x120:d=1".clone())
+    std.sys.arg(mut cmd, "-f".clone())
+    std.sys.arg(mut cmd, "lavfi".clone())
+    std.sys.arg(mut cmd, "-i".clone())
+    std.sys.arg(mut cmd, "color=green:s=160x120:d=1".clone())
+    std.sys.arg(mut cmd, "-filter_complex".clone())
+    std.sys.arg(mut cmd, "[0:v][1:v][2:v]concat=n=3:v=1:a=0,format=yuv420p[v];sine=f=440:d=3,volume=enable='between(t,1,2)':volume=0[a]".clone())
+    std.sys.arg(mut cmd, "-map".clone())
+    std.sys.arg(mut cmd, "[v]".clone())
+    std.sys.arg(mut cmd, "-map".clone())
+    std.sys.arg(mut cmd, "[a]".clone())
+    std.sys.arg(mut cmd, "-r".clone())
+    std.sys.arg(mut cmd, "25".clone())
+    std.sys.arg(mut cmd, "-c:v".clone())
+    std.sys.arg(mut cmd, "libx264".clone())
+    std.sys.arg(mut cmd, "-preset".clone())
+    std.sys.arg(mut cmd, "ultrafast".clone())
+    std.sys.arg(mut cmd, out.clone())
+    let res: Result<std.sys.BytesOutput, std.sys.IoError> = try {
+        .Ok(std.sys.run_bytes(cmd, 0)?)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(o) => match o.status {
+            .Code { code } => code == 0,
+            _ => false,
+        },
+        .Err(_) => false,
+    }
+}
+
+test "draft_render_and_contact_sheet_use_real_media" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        if !tt_melt_available() {
+            return
+        }
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-media-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session".clone())
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+        let _ = tt_write_text(std.path.join(dir.clone(), "render-cancel-direct.flag".clone()), "1\n".clone())
+
+        let draft = tt_ok(owner.clone(), "render.draft", tt_jp(r#"{"out":"drafts/small.mp4","start":0,"frames":5,"width":320}"#))
+        assert tt_str(draft.clone(), "status") == "completed"
+        assert tt_bool(draft.clone(), "draft")
+        assert tt_u64(draft.clone(), "width") == 320
+        assert tt_u64(draft.clone(), "height") == 180
+        assert tt_u64(draft.clone(), "frames") == 5
+        assert tt_u64(draft.clone(), "output_bytes") > 0
+        assert tt_u64(draft.clone(), "profile_summary.video.width") == 320
+        assert tt_u64(draft.clone(), "profile_summary.video.height") == 180
+        assert tt_u64(draft.clone(), "profile_summary.video.nb_frames") == 5
+        assert tt_null(draft, "profile_summary.audio")
+
+        let default_draft = tt_ok(owner.clone(), "render.draft", tt_jp(r#"{"frames":2}"#))
+        assert tt_u64(default_draft.clone(), "width") == 960
+        assert tt_u64(default_draft.clone(), "height") == 540
+        let default_out = tt_str(default_draft.clone(), "output")
+        let default_abs: str = try {
+            std.path.resolve(default_out.clone())?
+        } catch {
+            _ => default_out.clone(),
+        }
+        assert tt_file_exists(default_abs.clone())
+        assert std.text.contains(default_abs.clone(), "drafts".clone())
+        assert tt_u64(default_draft.clone(), "profile_summary.video.width") == 960
+
+        let sheet = tt_ok(owner.clone(), "preview.contact_sheet", tt_jp(r#"{"frames":[0,12,24],"columns":2,"tile_width":160,"out":"sheets/sheet.png"}"#))
+        assert tt_i64(sheet.clone(), "frames.0") == 0
+        assert tt_i64(sheet.clone(), "frames.1") == 12
+        assert tt_i64(sheet.clone(), "frames.2") == 24
+        assert tt_u64(sheet.clone(), "columns") == 2
+        assert tt_u64(sheet.clone(), "rows") == 2
+        assert tt_u64(sheet.clone(), "tile_width") == 160
+        assert tt_u64(sheet.clone(), "tile_height") == 90
+        assert tt_u64(sheet.clone(), "sheet_width") == 320
+        assert tt_u64(sheet.clone(), "sheet_height") == 180
+        let sheet_path = tt_str(sheet.clone(), "output")
+        assert tt_file_exists(sheet_path.clone())
+        assert tt_file_len(sheet_path) > 0
+
+        let sampled = tt_ok(owner.clone(), "preview.contact_sheet", tt_jp(r#"{"count":4,"columns":4,"tile_width":96,"out":"sheets/sampled.png"}"#))
+        assert tt_len(sampled.clone(), "frames") == 4
+        assert tt_u64(sampled.clone(), "columns") == 4
+        assert tt_u64(sampled.clone(), "rows") == 1
+        let bad = tt_err(owner.clone(), "preview.contact_sheet", tt_jp(r#"{"frames":[9999]}"#))
+        assert bad.code == -32602
+        assert std.text.contains(bad.message.clone(), "outside the project duration".clone())
+
+        let events = tt_ok(owner.clone(), "events.list", tt_jp(r#"{"kinds":["render.started","render.finished","render.progress"]}"#))
+        let list = tt_arr(events.clone(), "events")
+        let started = 0u64
+        let finished = 0u64
+        let progress: Vec<std.json.Value> = Vec.new()
+        for i in 0..list.len() {
+            let kind = tt_str(list[i].clone(), "kind")
+            if kind == "render.started" {
+                started += 1
+            } else if kind == "render.finished" {
+                finished += 1
+            } else if kind == "render.progress" {
+                progress.push(list[i].clone())
+            }
+        }
+        assert started >= 2
+        assert finished >= 2
+        assert progress.len() > 0
+        for i in 0..progress.len() {
+            let ev = progress[i].clone()
+            assert !tt_bool(ev.clone(), "data.queued")
+            assert tt_str(ev.clone(), "data.method") == "render.draft"
+            let total = tt_i64(ev.clone(), "data.frames_total")
+            let done = tt_i64(ev.clone(), "data.frames_done")
+            let percent = tt_u64(ev, "data.percent")
+            assert total > 0 && done >= 1 && done <= total
+            assert percent <= 100
+        }
+        assert tt_i64(tt_ok(owner.clone(), "project.inspect", tt_jp("{}".clone())), "revision") == 0
+        assert !tt_file_exists(std.path.join(dir.clone(), "render-cancel-direct.flag".clone()))
+        assert !tt_file_exists(std.path.join(dir.clone(), "render-direct.active".clone()))
+    }
+}
+
+test "media_probe_peaks_analyze_source_ops_and_scope" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        if !tt_ffmpeg_available() {
+            return
+        }
+        let ffmpeg = widevideo.host.media.resolve_tool(Option.None, "WIDEVIDEO_FFMPEG".clone(), "ffmpeg.exe".clone(), "ffmpeg.exe".clone())
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-media-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session".clone())
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let clip_path = std.path.join(dir.clone(), "synth.mp4".clone())
+        assert tt_synth_av_clip(ffmpeg, clip_path)
+        let host = Host.new(dir.clone()).value()?
+
+        let add_source = tt_jp(r#"{"op":"add_source","source":{"id":"s-synth","service":"avformat-novalidate","resource":"synth.mp4","length":75,"caption":"Synth"}}"#)
+        let ops: Vec<std.json.Value> = Vec.new()
+        ops.push(add_source)
+        let tx = tt_tx("import synth".clone(), "human".clone(), 0, ops)
+        let commit = tt_ok(host.clone(), "edit.apply", tt_o1("transaction".clone(), tx))
+        assert tt_str(commit.clone(), "status") == "committed"
+        assert tt_str(commit, "entry.inverse_ops.0.op") == "remove_source"
+        let status = tt_ok(host.clone(), "project.inspect", tt_jp("{}".clone()))
+        let sources = tt_arr(status.clone(), "sources")
+        assert sources.len() == 4
+        let synth = tt_find_by_id(sources.clone(), "s-synth".clone())
+        assert tt_str(synth.clone(), "caption") == "Synth"
+        assert tt_i64(synth, "length") == 75
+
+        let probe = tt_ok(host.clone(), "media.probe", tt_jp(r#"{"source_id":"s-synth"}"#))
+        assert tt_i64(probe.clone(), "length_frames") == 75
+        assert tt_f64(probe.clone(), "fps") == 25.0
+        assert tt_u64(probe.clone(), "video.width") == 160
+        assert tt_u64(probe.clone(), "video.height") == 120
+        assert tt_str(probe.clone(), "audio.codec") == "aac"
+        assert std.text.contains(tt_str(probe, "summary_line"), "h264".clone())
+        let by_path = tt_ok(host.clone(), "media.probe", tt_jp(r#"{"path":"synth.mp4"}"#))
+        assert tt_i64(by_path, "length_frames") == 75
+
+        let peaks = tt_ok(host.clone(), "media.peaks", tt_jp(r#"{"source_id":"s-synth","buckets":6}"#))
+        assert tt_len(peaks.clone(), "peaks") == 6
+        assert tt_f64(peaks.clone(), "peak") > 0.05
+        assert tt_f64(peaks.clone(), "peaks.3") < 0.001
+        assert tt_f64(peaks, "peaks.0") > 0.05
+        assert tt_err(host.clone(), "media.peaks", tt_jp(r#"{"source_id":"s-synth","buckets":0}"#)).code == -32602
+
+        let analysis = tt_ok(host.clone(), "media.analyze", tt_jp(r#"{"source_id":"s-synth"}"#))
+        assert tt_i64(analysis.clone(), "length_frames") == 75
+        assert tt_len(analysis.clone(), "silence.intervals") == 1
+        let start_s = tt_f64(analysis.clone(), "silence.intervals.0.start_s")
+        assert std.f64.abs(start_s - 1.0) < 0.15
+        assert tt_len(analysis.clone(), "scenes.cuts") == 2
+        let quiet = tt_ok(host.clone(), "media.analyze", tt_jp(r#"{"source_id":"s-synth","silence_min_s":2.0,"scene_threshold":0.9}"#))
+        assert tt_len(quiet.clone(), "silence.intervals") == 0
+        assert tt_len(quiet, "scenes.cuts") == 0
+        assert tt_err(host.clone(), "media.analyze", tt_jp(r#"{"source_id":"s-synth","silence_db":5.0}"#)).code == -32602
+
+        let thumb = tt_ok(host.clone(), "media.thumbnail", tt_jp(r#"{"source_id":"s-synth","at_s":0.5,"max_width":64}"#))
+        let thumb_path = tt_str(thumb.clone(), "output")
+        assert tt_file_exists(thumb_path.clone())
+        assert std.text.starts_with(thumb_path.clone(), std.path.join(dir.clone(), "thumbs".clone()))
+        assert tt_u64(thumb, "bytes") > 0
+        let events = tt_ok(host.clone(), "events.list", tt_jp(r#"{"kinds":["media.thumbnail"]}"#))
+        assert tt_len(events, "events") == 1
+
+        assert tt_err(host.clone(), "media.probe", tt_jp(r#"{"source_id":"s2"}"#)).code == -32602
+        assert tt_err(host.clone(), "media.probe", tt_jp(r#"{"source_id":"nope"}"#)).code == -32602
+        assert tt_err(host.clone(), "media.probe", tt_jp("{}".clone())).code == -32602
+        assert tt_err(host.clone(), "media.probe", tt_jp(r#"{"source_id":"s-synth","path":"synth.mp4"}"#)).code == -32602
+        assert tt_err(host.clone(), "media.probe", tt_jp(r#"{"path":"missing.mp4"}"#)).code == -32000
+
+        let add_clip = tt_jp(r#"{"op":"add_clip","track_id":"v2","clip":{"id":"c-synth","source_id":"s-synth","start":200,"duration":75,"source_in":0,"speed":1.0,"effects":[]}}"#)
+        let ops2: Vec<std.json.Value> = Vec.new()
+        ops2.push(add_clip)
+        let tx2 = tt_tx("place synth".clone(), "human".clone(), 1, ops2)
+        let placed = tt_ok(host.clone(), "edit.apply", tt_o1("transaction".clone(), tx2))
+        assert tt_str(placed, "status") == "committed"
+        let drop_op = tt_jp(r#"{"op":"remove_source","source_id":"s-synth"}"#)
+        let ops3: Vec<std.json.Value> = Vec.new()
+        ops3.push(drop_op.clone())
+        let tx3 = tt_tx("drop source".clone(), "human".clone(), 2, ops3)
+        let blocked = tt_err(host.clone(), "edit.apply", tt_o1("transaction".clone(), tx3))
+        assert std.text.contains(blocked.message.clone(), "in use by clip c-synth".clone())
+        let saved = tt_ok(host.clone(), "session.save", tt_jp(r#"{"out":"out.kdenlive"}"#))
+        assert tt_u64(saved, "bytes") > 0
+        let xml = tt_read_text(std.path.join(dir.clone(), "out.kdenlive".clone()))
+        assert std.text.contains(xml.clone(), "synth.mp4".clone())
+        assert std.text.contains(xml, "avformat-novalidate".clone())
+
+        let _ = tt_ok(host.clone(), "edit.undo", tt_jp("{}".clone()))
+        let ops4: Vec<std.json.Value> = Vec.new()
+        ops4.push(drop_op.clone())
+        let tx4 = tt_tx("drop source".clone(), "human".clone(), 3, ops4)
+        let removed = tt_ok(host.clone(), "edit.apply", tt_o1("transaction".clone(), tx4))
+        assert tt_str(removed, "status") == "committed"
+        let _ = tt_ok(host.clone(), "session.save", tt_jp(r#"{"out":"out.kdenlive"}"#))
+        let xml = tt_read_text(std.path.join(dir.clone(), "out.kdenlive".clone()))
+        assert !std.text.contains(xml, "synth.mp4".clone())
+        let _ = tt_ok(host.clone(), "edit.undo", tt_jp("{}".clone()))
+        let _ = tt_ok(host.clone(), "session.save", tt_jp(r#"{"out":"out.kdenlive"}"#))
+        assert std.text.contains(tt_read_text(std.path.join(dir.clone(), "out.kdenlive".clone())), "synth.mp4".clone())
+
+        let blind = Host.with_caller(dir.clone(), tt_no_observe_caller())
+        assert tt_err(blind, "media.probe", tt_jp(r#"{"source_id":"s-synth"}"#)).code == -32003
+    }
+}
+
+test "session_lock_autosave_and_recover_are_exposed_over_rpc" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-durability-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session".clone())
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let host = Host.new(dir.clone()).value()?
+
+        let lock = tt_ok(host.clone(), "session.lock", tt_jp("{}".clone()))
+        assert tt_bool(lock.clone(), "enforced")
+        assert !tt_bool(lock.clone(), "held")
+        assert !tt_bool(lock.clone(), "stale")
+        assert tt_null(lock, "pid")
+
+        let first = tt_ok(host.clone(), "session.autosave", tt_jp("{}".clone()))
+        assert tt_bool(first.clone(), "written")
+        assert tt_i64(first.clone(), "revision") == 0
+        let second = tt_ok(host.clone(), "session.autosave", tt_jp("{}".clone()))
+        assert !tt_bool(second.clone(), "written")
+        assert tt_str(second, "timestamp") == tt_str(first, "timestamp")
+        let lock = tt_ok(host.clone(), "session.lock", tt_jp("{}".clone()))
+        assert !tt_bool(lock.clone(), "held")
+        assert tt_bool(lock, "stale")
+
+        let recover = tt_ok(host.clone(), "session.recover", tt_jp("{}".clone()))
+        assert tt_bool(recover.clone(), "recovered")
+        assert tt_i64(recover.clone(), "autosave_revision") == 0
+        assert !tt_null(recover, "autosave_archived")
+        let clean = tt_ok(host.clone(), "session.recover", tt_jp("{}".clone()))
+        assert !tt_bool(clean, "recovered")
+
+        let observer = Host.with_caller(dir.clone(), tt_observe_caller())
+        assert tt_err(observer.clone(), "session.autosave", tt_jp("{}".clone())).code == -32003
+        assert tt_err(observer.clone(), "session.recover", tt_jp("{}".clone())).code == -32003
+        assert tt_bool(tt_ok(observer, "session.lock", tt_jp("{}".clone())), "enforced")
+
+        let events = tt_ok(host, "events.list", tt_jp("{}".clone()))
+        let text = std.json.encode(events)
+        assert std.text.contains(text.clone(), "session.autosaved".clone())
+        assert std.text.contains(text, "session.recovered".clone())
+    }
+}
+
+test "queue_job_without_pinned_plan_is_refused_even_with_a_snapshot" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-queue-no-plan-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session".clone())
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+        let snapshot_name = "render-snapshot-r000000-test.kdenlive".clone()
+        assert tt_write_text(std.path.join(dir.clone(), snapshot_name.clone()), "<mlt/>".clone())
+        let queue = r#"{"version":2,"next_id":2,"jobs":[{"id":"job-1","status":"queued","method":"render.start","label":"old queued job","params":{"out":"out/old.mp4","format":"mp4","start":0,"frames":1,"preset":"ultrafast","crf":28,"no_audio":true,"faststart":true},"out":"out/old.mp4","format":"mp4","preset_id":null,"start":0,"frames":1,"revision":0,"snapshot":"render-snapshot-r000000-test.kdenlive","created_at":1700000000,"started_at":null,"finished_at":null,"error":null,"result":null}]}"#
+        assert tt_write_text(std.path.join(dir.clone(), widevideo.host.jobs.QUEUE_FILE.clone()), queue.clone())
+
+        let ran = tt_ok(owner.clone(), "render.run_next", tt_jp("{}".clone()))
+        assert tt_bool(ran.clone(), "ran")
+        assert tt_str(ran.clone(), "job.id") == "job-1"
+        assert tt_str(ran.clone(), "job.status") == "failed"
+        let error = tt_str(ran, "job.error")
+        assert std.text.contains(error.clone(), "no pinned render plan/profile".clone()) && std.text.contains(error.clone(), "refusing".clone())
+        assert !tt_file_exists(std.path.join(std.path.join(dir.clone(), "out".clone()), "old.mp4".clone()))
+        let after = tt_ok(owner, "render.queue", tt_jp("{}".clone()))
+        assert tt_i64(after.clone(), "counts.queued") == 0
+        assert tt_i64(after, "counts.failed") == 1
+    }
+}
+
+test "legacy_and_snapshotless_queue_jobs_are_refused_explicitly" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-queue-legacy-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session".clone())
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+        let queue = r#"{"version":1,"next_id":5,"jobs":[{"id":"job-1","status":"queued","method":"render.start","label":"legacy (0+1)","params":{"out":"out/legacy.mp4","format":"mp4","start":0,"frames":1},"out":"out/legacy.mp4","format":"mp4","preset_id":null,"start":0,"frames":1,"created_at":1700000000,"started_at":null,"finished_at":null,"error":null,"result":null},{"id":"job-2","status":"queued","method":"render.start","label":"missing snapshot","params":{"out":"out/missing.mp4","format":"mp4","start":0,"frames":1},"out":"out/missing.mp4","format":"mp4","preset_id":null,"start":0,"frames":1,"revision":3,"snapshot":"render-snapshot-r000003-gone.kdenlive","created_at":1700000001,"started_at":null,"finished_at":null,"error":null,"result":null},{"id":"job-3","status":"completed","method":"render.start","label":"old done","params":{"out":"out/done.mp4","format":"mp4","start":0,"frames":1},"out":"out/done.mp4","format":"mp4","preset_id":null,"start":0,"frames":1,"created_at":1700000002,"started_at":1700000003,"finished_at":1700000004,"error":null,"result":{"status":"completed"}},{"id":"job-4","status":"queued","method":"render.start","label":"escaping snapshot","params":{"out":"out/escape.mp4","format":"mp4","start":0,"frames":1},"out":"out/escape.mp4","format":"mp4","preset_id":null,"start":0,"frames":1,"revision":4,"snapshot":"../escape.kdenlive","created_at":1700000005,"started_at":null,"finished_at":null,"error":null,"result":null}]}"#
+        assert tt_write_text(std.path.join(dir.clone(), widevideo.host.jobs.QUEUE_FILE.clone()), queue.clone())
+
+        let listed = tt_ok(owner.clone(), "render.queue", tt_jp("{}".clone()))
+        assert tt_len(listed.clone(), "jobs") == 4
+        assert tt_null(listed.clone(), "jobs.0.revision")
+        assert tt_null(listed.clone(), "jobs.0.snapshot")
+        assert tt_str(listed.clone(), "jobs.2.status") == "completed"
+        assert tt_i64(listed, "counts.completed") == 1
+
+        let legacy = tt_ok(owner.clone(), "render.run_next", tt_jp("{}".clone()))
+        assert tt_bool(legacy.clone(), "ran")
+        assert tt_str(legacy.clone(), "job.id") == "job-1"
+        assert tt_str(legacy.clone(), "job.status") == "failed"
+        let legacy_error = tt_str(legacy, "job.error")
+        assert std.text.contains(legacy_error.clone(), "before project revision snapshots".clone()) && std.text.contains(legacy_error.clone(), "refusing".clone())
+        assert !tt_file_exists(std.path.join(std.path.join(dir.clone(), "out".clone()), "legacy.mp4".clone()))
+
+        let missing = tt_ok(owner.clone(), "render.run_next", tt_jp("{}".clone()))
+        assert tt_str(missing.clone(), "job.id") == "job-2"
+        assert tt_str(missing.clone(), "job.status") == "failed"
+        let missing_error = tt_str(missing.clone(), "job.error")
+        assert std.text.contains(missing_error.clone(), "revision 3".clone()) && std.text.contains(missing_error.clone(), "missing".clone()) && std.text.contains(missing_error.clone(), "refusing".clone())
+        assert tt_i64(missing, "job.revision") == 3
+        assert !tt_file_exists(std.path.join(std.path.join(dir.clone(), "out".clone()), "missing.mp4".clone()))
+
+        let escaping = tt_ok(owner.clone(), "render.run_next", tt_jp("{}".clone()))
+        assert tt_str(escaping.clone(), "job.id") == "job-4"
+        assert tt_str(escaping.clone(), "job.status") == "failed"
+        assert std.text.contains(tt_str(escaping, "job.error"), "not a plain file name".clone())
+        assert !tt_file_exists(std.path.join(std.path.join(dir.clone(), "out".clone()), "escape.mp4".clone()))
+
+        let after = tt_ok(owner.clone(), "render.queue", tt_jp("{}".clone()))
+        assert tt_str(after.clone(), "jobs.2.id") == "job-3"
+        assert tt_str(after.clone(), "jobs.2.status") == "completed"
+        assert tt_str(after.clone(), "jobs.2.result.status") == "completed"
+        assert tt_i64(after.clone(), "counts.completed") == 1
+        assert tt_i64(after.clone(), "counts.failed") == 3
+        assert tt_i64(after, "counts.queued") == 0
+        let idle = tt_ok(owner.clone(), "render.run_next", tt_jp("{}".clone()))
+        assert !tt_bool(idle, "ran")
+
+        let events = tt_ok(owner.clone(), "events.list", tt_jp(r#"{"kinds":["render.job_failed"]}"#))
+        assert tt_len(events.clone(), "events") == 3
+        let failures = tt_arr(events, "events")
+        let found = false
+        for i in 0..failures.len() {
+            if tt_str(failures[i].clone(), "data.job") == "job-2" && tt_i64(failures[i].clone(), "data.revision") == 3 {
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "render_presets_and_png_sequence_work_on_immediate_renders" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        if !tt_melt_available() {
+            return
+        }
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-presets-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session".clone())
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+
+        let rendered = tt_ok(owner.clone(), "render.start", tt_jp(r#"{"out":"out/high.mp4","preset_id":"mp4_h264_high","frames":2}"#))
+        assert tt_str(rendered.clone(), "status") == "completed"
+        assert tt_str(rendered.clone(), "preset_id") == "mp4_h264_high"
+        assert tt_str(rendered.clone(), "format") == "mp4"
+        assert tt_i64(rendered.clone(), "outputs") == 1
+        assert tt_i64(rendered.clone(), "profile_summary.video.nb_frames") == 2
+        assert !tt_null(rendered, "profile_summary.audio")
+
+        let seq = tt_ok(owner.clone(), "render.start", tt_jp(r#"{"out":"out/frames/frame-%04d.png","format":"png_sequence","frames":3}"#))
+        assert tt_str(seq.clone(), "format") == "png_sequence"
+        assert tt_i64(seq.clone(), "outputs") == 3
+        assert tt_i64(seq.clone(), "frames") == 3
+        assert tt_null(seq, "profile_summary")
+        for n in 1..4 {
+            let name = if n == 1 { "frame-0001.png".clone() } else if n == 2 { "frame-0002.png".clone() } else { "frame-0003.png".clone() }
+            let file = std.path.join(std.path.join(std.path.join(dir.clone(), "out".clone()), "frames".clone()), name)
+            assert tt_file_exists(file.clone())
+            assert tt_file_len(file) > 0
+        }
+
+        let bad = tt_err(owner.clone(), "render.start", tt_jp(r#"{"out":"out/frames/plain.png","format":"png_sequence","frames":1}"#))
+        assert std.text.contains(bad.message.clone(), "frame-%05d.png".clone())
+
+        let events = tt_ok(owner.clone(), "events.list", tt_jp(r#"{"kinds":["render.finished"]}"#))
+        let finished = tt_arr(events, "events")
+        assert finished.len() == 2
+        let has_seq = false
+        for i in 0..finished.len() {
+            if tt_str(finished[i].clone(), "data.format") == "png_sequence" {
+                has_seq = true
+            }
+        }
+        assert has_seq
+    }
+}
+
+test "media_scopes_measure_a_rendered_title_frame" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-scopes-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session".clone())
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let host = Host.new(dir.clone()).value()?
+        let before = tt_ok(host.clone(), "project.inspect", std.json.Value.Null)
+        let base_revision = tt_u64(before, "revision")
+        let title_source = tt_jp(r##"{"id":"scope-title","service":"kdenlivetitle","resource":"","length":50,"caption":"SCOPES","hash":null,"extra":{},"title":{"text":"SCOPES","font_size":200,"color":"#ff0000"}}"##)
+        let add_source = tt_o2("op".clone(), tt_sv("add_source".clone()), "source".clone(), title_source)
+        let clip = tt_jp(r#"{"id":"scope-title-clip","source_id":"scope-title","resource":null,"start":0,"duration":50,"source_in":0,"speed":1.0,"effects":[],"label":null,"color":null}"#)
+        let add_clip = tt_o3("op".clone(), tt_sv("add_clip".clone()), "track_id".clone(), tt_sv("v2".clone()), "clip".clone(), clip)
+        let ops: Vec<std.json.Value> = Vec.new()
+        ops.push(add_source)
+        ops.push(add_clip)
+        let tx = tt_tx("red title for scopes".clone(), "human".clone(), base_revision, ops)
+        let applied = tt_ok(host.clone(), "edit.apply", tt_o1("transaction".clone(), tx))
+        assert tt_str(applied, "status") == "committed"
+
+        let err = tt_err(host.clone(), "media.scopes", tt_jp(r#"{"frame":99999}"#))
+        assert std.text.contains(err.message.clone(), "outside the project".clone())
+        let err = tt_err(host.clone(), "media.scopes", tt_jp(r#"{"frame":0,"width":10}"#))
+        assert std.text.contains(err.message.clone(), "between 64 and 1920".clone())
+
+        if !(tt_melt_available() && tt_ffmpeg_available()) {
+            return
+        }
+        let report = tt_ok(host.clone(), "media.scopes", tt_jp(r#"{"frame":0,"width":320}"#))
+        assert tt_i64(report.clone(), "frame") == 0
+        assert tt_u64(report.clone(), "width") == 320
+        assert tt_u64(report.clone(), "height") == 180
+        let pixels = 320u64 * 180
+        assert tt_u64(report.clone(), "pixels") == pixels
+        let hist = tt_get(report.clone(), "histogram")
+        assert tt_len(hist.clone(), "r") == 64
+        assert tt_arr_sum_u64(hist.clone(), "r") == pixels
+        assert tt_arr_sum_u64(hist.clone(), "g") == pixels
+        assert tt_arr_sum_u64(hist.clone(), "b") == pixels
+        assert tt_arr_sum_u64(hist.clone(), "luma") == pixels
+        assert tt_u64(hist.clone(), "r.63") > tt_u64(hist, "g.63")
+        let waveform = tt_get(report.clone(), "waveform")
+        assert tt_u64(waveform.clone(), "columns") == 64
+        assert tt_u64(waveform.clone(), "levels") == 32
+        assert tt_arr_sum_u64(waveform, "counts") == pixels
+        let vectorscope = tt_get(report.clone(), "vectorscope")
+        assert tt_u64(vectorscope.clone(), "grid") == 16
+        assert tt_arr_sum_u64(vectorscope.clone(), "counts") == pixels
+        assert tt_u64(vectorscope, "max") >= 1
+        assert tt_f64(report.clone(), "mean_luma") > 0.0
+        assert tt_i64(report.clone(), "min_luma") == 0
+        assert tt_u64(report.clone(), "max_luma") > 100
+        let mean_r = tt_f64(report.clone(), "mean_rgb.0")
+        let mean_g = tt_f64(report.clone(), "mean_rgb.1")
+        assert mean_r > 0.0
+        assert mean_r > mean_g
+        let still = tt_str(report, "output")
+        assert tt_file_exists(still.clone())
+        assert tt_file_exists(std.path.join(std.path.join(dir.clone(), "preview".clone()), "scopes-frame.png".clone()))
+    }
+}
+fn tt_find_key(items: Vec<std.json.Value>, key: str, value: str) -> std.json.Value {
+    for i in 0..items.len() {
+        if tt_str(items[i].clone(), key.clone()) == value {
+            return items[i].clone()
+        }
+    }
+    std.json.Value.Null
+}
+
+fn tt_png_has_yellow(path: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    tt_png_has_color(path, "yellow".clone())
+}
+
+test "native_title_add_edit_undo_save_reopen_locked_and_render" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-titles-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session".clone())
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let host = Host.new(dir.clone()).value()?
+        let before = tt_ok(host.clone(), "project.inspect", std.json.Value.Null)
+        let base_revision = tt_u64(before, "revision")
+
+        let title_text = "Héllo Ω — 世界".clone()
+        let updated_text = "Nuevo título Ω 世界".clone()
+        let title_source = tt_jp(r##"{"id":"title-1","service":"kdenlivetitle","resource":"","length":50,"caption":"x","hash":null,"extra":{},"title":{"text":"Héllo Ω — 世界","font_size":72,"color":"#ffdc28"}}"##)
+        let add_source = tt_o2("op".clone(), tt_sv("add_source".clone()), "source".clone(), title_source)
+        let clip = tt_jp(r#"{"id":"title-clip-1","source_id":"title-1","resource":null,"start":0,"duration":50,"source_in":0,"speed":1.0,"effects":[],"label":null,"color":null}"#)
+        let add_clip = tt_o3("op".clone(), tt_sv("add_clip".clone()), "track_id".clone(), tt_sv("v2".clone()), "clip".clone(), clip)
+        let ops: Vec<std.json.Value> = Vec.new()
+        ops.push(add_source)
+        ops.push(add_clip)
+        let tx = tt_tx("add title at playhead".clone(), "human".clone(), base_revision, ops)
+        let applied = tt_ok(host.clone(), "edit.apply", tt_o1("transaction".clone(), tx))
+        assert tt_str(applied, "status") == "committed"
+
+        let status = tt_ok(host.clone(), "timeline.inspect", tt_jp(r#"{"playhead":0}"#))
+        let source = tt_find_key(tt_arr(status.clone(), "sources"), "id".clone(), "title-1".clone())
+        assert tt_str(source.clone(), "service") == "kdenlivetitle"
+        assert tt_str(source.clone(), "title.text") == title_text
+        assert tt_i64(source.clone(), "title.font_size") == 72
+        assert tt_str(source.clone(), "title.color") == "#ffdc28"
+        let track = tt_find_key(tt_arr(status.clone(), "tracks"), "id".clone(), "v2".clone())
+        let clip_found = tt_find_key(tt_arr(track, "clips"), "id".clone(), "title-clip-1".clone())
+        assert tt_str(clip_found.clone(), "source_id") == "title-1"
+        assert tt_i64(clip_found.clone(), "start") == 0
+        assert tt_i64(clip_found, "duration") == 50
+
+        let can_render = tt_melt_available() && tt_ffmpeg_available()
+        if can_render {
+            let still = tt_ok(host.clone(), "preview.frame", tt_jp(r#"{"frame":0,"out":"preview/title-yellow.png"}"#))
+            let png = tt_str(still, "output")
+            let dims = tt_png_dims(png.clone())
+            assert dims.0 == 960 && dims.1 == 540
+            assert tt_png_has_yellow(png)
+        }
+
+        let title_new = tt_jp(r##"{"text":"Nuevo título Ω 世界","font_size":96,"color":"#00FF88"}"##)
+        let update_title = tt_o3("op".clone(), tt_sv("update_title".clone()), "source_id".clone(), tt_sv("title-1".clone()), "title".clone(), title_new)
+        let ops2: Vec<std.json.Value> = Vec.new()
+        ops2.push(update_title)
+        let tx2 = tt_tx("edit title".clone(), "human".clone(), tt_u64(status, "revision"), ops2)
+        let applied = tt_ok(host.clone(), "edit.apply", tt_o1("transaction".clone(), tx2))
+        assert tt_str(applied, "status") == "committed"
+        let status = tt_ok(host.clone(), "timeline.inspect", tt_jp(r#"{"playhead":0}"#))
+        let source = tt_find_key(tt_arr(status, "sources"), "id".clone(), "title-1".clone())
+        assert tt_str(source.clone(), "title.text") == updated_text
+        assert tt_i64(source.clone(), "title.font_size") == 96
+        assert tt_str(source, "title.color") == "#00ff88"
+        if can_render {
+            let still = tt_ok(host.clone(), "preview.frame", tt_jp(r#"{"frame":0,"out":"preview/title-green.png"}"#))
+            let png = tt_str(still, "output")
+            assert tt_png_has_color(png.clone(), "green".clone())
+            assert !tt_png_has_yellow(png)
+        }
+
+        let _ = tt_ok(host.clone(), "edit.undo", tt_jp(r#"{"actor":"human"}"#))
+        let after_undo = tt_ok(host.clone(), "timeline.inspect", tt_jp(r#"{"playhead":0}"#))
+        let source = tt_find_key(tt_arr(after_undo, "sources"), "id".clone(), "title-1".clone())
+        assert tt_str(source.clone(), "title.text") == title_text
+        assert tt_i64(source.clone(), "title.font_size") == 72
+        assert tt_str(source, "title.color") == "#ffdc28"
+        let _ = tt_ok(host.clone(), "edit.redo", tt_jp(r#"{"actor":"human"}"#))
+        let after_redo = tt_ok(host.clone(), "timeline.inspect", tt_jp(r#"{"playhead":0}"#))
+        let source = tt_find_key(tt_arr(after_redo.clone(), "sources"), "id".clone(), "title-1".clone())
+        assert tt_str(source.clone(), "title.text") == updated_text
+        assert tt_i64(source, "title.font_size") == 96
+
+        let lock_op = tt_jp(r#"{"op":"set_track_state","track_id":"v2","locked":true}"#)
+        let ops3: Vec<std.json.Value> = Vec.new()
+        ops3.push(lock_op)
+        let tx3 = tt_tx("lock v2".clone(), "human".clone(), tt_u64(after_redo, "revision"), ops3)
+        let _ = tt_ok(host.clone(), "edit.apply", tt_o1("transaction".clone(), tx3))
+        let locked_status = tt_ok(host.clone(), "project.inspect", std.json.Value.Null)
+        let locked_title = tt_jp(r##"{"text":"Nope","font_size":96,"color":"#00ff88"}"##)
+        let locked_edit = tt_o3("op".clone(), tt_sv("update_title".clone()), "source_id".clone(), tt_sv("title-1".clone()), "title".clone(), locked_title)
+        let ops4: Vec<std.json.Value> = Vec.new()
+        ops4.push(locked_edit)
+        let tx4 = tt_tx("edit title on locked track".clone(), "human".clone(), tt_u64(locked_status.clone(), "revision"), ops4)
+        let locked_update = tt_err(host.clone(), "edit.apply", tt_o1("transaction".clone(), tx4))
+        assert std.text.contains(locked_update.message.clone(), "locked".clone())
+
+        let locked_source = tt_jp(r##"{"id":"title-locked","service":"kdenlivetitle","resource":"","length":25,"title":{"text":"Locked","font_size":48,"color":"#ffffff"}}"##)
+        let locked_add_source = tt_o2("op".clone(), tt_sv("add_source".clone()), "source".clone(), locked_source)
+        let locked_clip = tt_jp(r#"{"id":"title-clip-locked","source_id":"title-locked","start":100,"duration":25,"source_in":0,"speed":1.0}"#)
+        let locked_add_clip = tt_o3("op".clone(), tt_sv("add_clip".clone()), "track_id".clone(), tt_sv("v2".clone()), "clip".clone(), locked_clip)
+        let ops5: Vec<std.json.Value> = Vec.new()
+        ops5.push(locked_add_source)
+        ops5.push(locked_add_clip)
+        let tx5 = tt_tx("add title on locked track".clone(), "human".clone(), tt_u64(locked_status, "revision"), ops5)
+        let locked_add = tt_err(host.clone(), "edit.apply", tt_o1("transaction".clone(), tx5))
+        assert std.text.contains(locked_add.message.clone(), "locked".clone())
+        let after_locked = tt_ok(host.clone(), "project.inspect", std.json.Value.Null)
+        assert tt_null(tt_find_key(tt_arr(after_locked, "sources"), "id".clone(), "title-locked".clone()), "id")
+
+        let saved = tt_ok(host.clone(), "session.save", tt_jp(r#"{"out":"saved-titles.kdenlive"}"#))
+        let saved_path = tt_str(saved, "output")
+        assert tt_file_exists(saved_path.clone())
+        let xml = tt_read_text(saved_path.clone())
+        assert std.text.contains(xml.clone(), "kdenlivetitle".clone())
+        assert std.text.contains(xml.clone(), "kdenlive:clip_type".clone())
+        assert std.text.contains(xml.clone(), "<property name=\"resource\"/>".clone())
+        assert std.text.contains(xml, updated_text.clone())
+
+        let reopen_dir = std.path.join(temp.path(), "reopen".clone())
+        let _ = widevideo.host.session.Session.init(saved_path, reopen_dir.clone()).value()?
+        let reopened = Host.new(reopen_dir).value()?
+        let status = tt_ok(reopened.clone(), "timeline.inspect", tt_jp(r#"{"playhead":0}"#))
+        let source = tt_find_key(tt_arr(status.clone(), "sources"), "id".clone(), "title-1".clone())
+        assert tt_str(source.clone(), "service") == "kdenlivetitle"
+        assert tt_str(source.clone(), "title.text") == updated_text
+        assert tt_i64(source.clone(), "title.font_size") == 96
+        assert tt_str(source.clone(), "title.color") == "#00ff88"
+        assert tt_str(source, "resource") == ""
+        let track = tt_find_key(tt_arr(status, "tracks"), "id".clone(), "v2".clone())
+        let clip_found = tt_find_key(tt_arr(track, "clips"), "id".clone(), "title-clip-1".clone())
+        assert tt_str(clip_found, "source_id") == "title-1"
+        if can_render {
+            let still = tt_ok(reopened, "preview.frame", tt_jp(r#"{"frame":0,"out":"preview/title-reopen.png"}"#))
+            let png = tt_str(still, "output")
+            assert tt_png_has_color(png, "green".clone())
+        }
+    }
+}
+
+test "edl_export_writes_cmx3600_cut_list" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-edl-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session".clone())
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+
+        let exported = tt_ok(owner.clone(), "edl.export", std.json.Value.Null)
+        assert tt_i64(exported.clone(), "events") == 2
+        assert tt_i64(exported.clone(), "fps") == 25
+        assert tt_str(exported.clone(), "title") == "Untitled"
+        let out_path = tt_str(exported.clone(), "output")
+        assert std.path.normalize(out_path.clone()) == std.path.normalize(std.path.join(dir.clone(), "timeline.edl".clone()))
+        let text = tt_read_text(out_path.clone())
+        assert tt_u64(exported.clone(), "bytes") == text.len()
+        let lines = std.text.split(text.clone(), "\n".clone())
+        assert lines.len() >= 5
+        assert lines[0] == "TITLE: Untitled"
+        assert lines[1] == "FCM: NON-DROP FRAME"
+        assert lines[2] == ""
+        assert std.text.starts_with(lines[3].clone(), "001  ".clone()) && std.text.contains(lines[3].clone(), " V     C        ".clone())
+        assert std.text.ends_with(lines[3].clone(), "00:00:00:00 00:00:20:00 00:00:00:00 00:00:20:00".clone())
+        assert std.text.starts_with(lines[4].clone(), "* FROM CLIP NAME: ".clone())
+        let audio_found = false
+        for i in 0..lines.len() {
+            if std.text.contains(lines[i].clone(), " A2    C        ".clone()) {
+                audio_found = true
+                assert std.text.starts_with(lines[i].clone(), "00".clone())
+                assert std.text.ends_with(lines[i].clone(), "00:00:00:00 00:00:20:00 00:00:00:00 00:00:20:00".clone())
+            }
+        }
+        assert audio_found
+        assert tt_u64(tt_ok(owner.clone(), "project.inspect", std.json.Value.Null), "revision") == 0
+
+        let exported = tt_ok(owner.clone(), "edl.export", tt_jp(r#"{"out":"exports/cut.edl","title":"Cut 1\nDraft"}"#))
+        assert tt_str(exported.clone(), "title") == "Cut 1 Draft"
+        let custom = tt_str(exported, "output")
+        assert std.path.normalize(custom.clone()) == std.path.normalize(std.path.join(std.path.join(dir.clone(), "exports".clone()), "cut.edl".clone()))
+        assert std.text.starts_with(tt_read_text(custom), "TITLE: Cut 1 Draft\n".clone())
+
+        let observer = Host.with_caller(dir.clone(), tt_observe_caller())
+        let err = tt_err(observer, "edl.export", tt_jp(r#"{"out":"observe.edl"}"#))
+        assert std.text.contains(err.message.clone(), "scope".clone())
+    }
+}
+
+test "edl_import_adds_sources_tracks" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-edl-import-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session".clone())
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+        let scoped = Host.with_caller(dir.clone(), tt_scoped_caller())
+
+        let media_dir = std.path.join(dir.clone(), "media".clone())
+        std.sys.Fs.make_dir_all(media_dir.clone())?
+        assert tt_write_text(std.path.join(media_dir.clone(), "shot one.mp4".clone()), "bytes".clone())
+        let base = tt_ok(owner.clone(), "project.inspect", std.json.Value.Null)
+        let tracks = tt_arr(base, "tracks")
+        let video_tracks = 0u64
+        for i in 0..tracks.len() {
+            if tt_str(tracks[i].clone(), "kind") == "video" {
+                video_tracks += 1
+            }
+        }
+        let new_track_id = "v${video_tracks + 1}"
+        let edl = "TITLE: RPC Import\nFCM: NON-DROP FRAME\n\n001  TAPE1    V3    C        00:00:00:10 00:00:01:10 00:00:40:00 00:00:41:00\n* FROM CLIP NAME: Shot One\n* SOURCE FILE: media/shot one.mp4\n002  AX       V     C        00:00:00:00 00:00:01:00 00:00:42:00 00:00:43:00\n".clone()
+        let edl_path = std.path.join(dir.clone(), "cut.edl".clone())
+        assert tt_write_text(edl_path.clone(), edl)
+
+        let err = tt_err(owner.clone(), "edl.import", tt_jp(r#"{"path":"nope.edl"}"#))
+        assert std.text.contains(err.message.clone(), "cannot read".clone())
+        let observer = Host.with_caller(dir.clone(), tt_observe_caller())
+        let err = tt_err(observer, "edl.import", tt_jp(r#"{"path":"cut.edl"}"#))
+        assert std.text.contains(err.message.clone(), "scope".clone())
+        assert tt_u64(tt_ok(owner.clone(), "project.inspect", std.json.Value.Null), "revision") == 0
+
+        let imported = tt_ok(scoped, "edl.import", tt_jp(r#"{"path":"cut.edl","label":"import cut"}"#))
+        assert tt_str(imported.clone(), "status") == "committed"
+        assert tt_str(imported.clone(), "title") == "RPC Import"
+        assert tt_i64(imported.clone(), "fps") == 25
+        assert tt_i64(imported.clone(), "events") == 1
+        assert tt_i64(imported.clone(), "skipped") == 1
+        assert tt_i64(imported.clone(), "sources_created") == 1
+        assert tt_i64(imported.clone(), "tracks_created") == 1
+        assert std.path.normalize(tt_str(imported.clone(), "edl")) == std.path.normalize(edl_path.clone())
+        let warnings = tt_arr(imported, "warnings")
+        assert warnings.len() == 1
+        assert std.text.contains(tt_str(tt_arrv(warnings).clone(), "0"), "reel AX".clone())
+
+        let status = tt_ok(owner.clone(), "timeline.inspect", tt_jp("{}".clone()))
+        let track = tt_find_key(tt_arr(status.clone(), "tracks"), "id".clone(), new_track_id)
+        let clips = tt_arr(track, "clips")
+        assert clips.len() == 1
+        assert tt_str(clips[0].clone(), "id") == "edl-001"
+        assert tt_str(clips[0].clone(), "source_id") == "edl-src-1"
+        assert tt_i64(clips[0].clone(), "start") == 1000
+        assert tt_i64(clips[0].clone(), "duration") == 25
+        assert tt_i64(clips[0].clone(), "source_in") == 10
+        assert tt_str(clips[0].clone(), "label") == "Shot One"
+        let source = tt_find_key(tt_arr(status, "sources"), "id".clone(), "edl-src-1".clone())
+        assert tt_str(source.clone(), "service") == "avformat-novalidate"
+        assert tt_str(source.clone(), "caption") == "Shot One"
+        assert tt_i64(source.clone(), "length") == 35
+        assert std.path.normalize(tt_str(source, "resource")) == std.path.normalize(std.path.join(media_dir.clone(), "shot one.mp4".clone()))
+
+        let err = tt_err(owner.clone(), "edl.import", tt_jp(r#"{"path":"cut.edl"}"#))
+        assert std.text.contains(err.message.clone(), "overlaps existing clip 'edl-001'".clone())
+        assert tt_u64(tt_ok(owner, "project.inspect", std.json.Value.Null), "revision") == 1
+    }
+}
+
+test "fcpxml_import_reads_spine_lanes" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-fcpxml-import-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session".clone())
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+        let scoped = Host.with_caller(dir.clone(), tt_scoped_caller())
+
+        let media_dir = std.path.join(dir.clone(), "media".clone())
+        std.sys.Fs.make_dir_all(media_dir.clone())?
+        assert tt_write_text(std.path.join(media_dir.clone(), "shot one.mp4".clone()), "bytes".clone())
+        let base = tt_ok(owner.clone(), "project.inspect", std.json.Value.Null)
+        let tracks = tt_arr(base, "tracks")
+        let video_tracks = 0u64
+        let audio_tracks = 0u64
+        for i in 0..tracks.len() {
+            let kind = tt_str(tracks[i].clone(), "kind")
+            if kind == "video" {
+                video_tracks += 1
+            } else if kind == "audio" {
+                audio_tracks += 1
+            }
+        }
+        let video_lane = video_tracks
+        let new_video_track_id = "v${video_tracks + 1}"
+        let audio_lane = "0".clone()
+        let al = -(audio_tracks.to_i64() + 1)
+        let audio_lane = "${al}"
+        let new_audio_track_id = "a${audio_tracks + 1}"
+        let template = r##"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.10">
+    <resources>
+        <format id="r1" name="FFVideoFormat1080p25" frameDuration="1/25s" width="1920" height="1080"/>
+        <asset id="r2" name="Shot One" start="0s" duration="2s" hasVideo="1" hasAudio="1">
+            <media-rep kind="original-media" src="media/shot%20one.mp4"/>
+        </asset>
+    </resources>
+    <library>
+        <event name="RPC Event">
+            <project name="RPC FCPXML">
+                <sequence format="r1" duration="3s" tcStart="0s" tcFormat="NDF">
+                    <spine>
+                        <asset-clip ref="r2" offset="40s" name="Shot One" start="10/25s" duration="1s" format="r1">
+                            <asset-clip ref="r2" lane="__VIDEO_LANE__" offset="0s" name="Overlay" start="0s" duration="1/5s" format="r1"/>
+                            <asset-clip ref="r2" lane="__AUDIO_LANE__" offset="10/25s" name="Audio" start="0s" duration="1s" audioRole="dialogue"/>
+                        </asset-clip>
+                        <title ref="r2" offset="41s" name="Lower Third" duration="1s"/>
+                    </spine>
+                </sequence>
+            </project>
+        </event>
+    </library>
+</fcpxml>
+"##.clone()
+        let document = std.text.replace(template.clone(), "__VIDEO_LANE__".clone(), "${video_lane}")
+        let document = std.text.replace(document.clone(), "__AUDIO_LANE__".clone(), audio_lane)
+        let fcpxml_path = std.path.join(dir.clone(), "edit.fcpxml".clone())
+        assert tt_write_text(fcpxml_path.clone(), document)
+
+        let err = tt_err(owner.clone(), "fcpxml.import", tt_jp(r#"{"path":"nope.fcpxml"}"#))
+        assert std.text.contains(err.message.clone(), "cannot read".clone())
+        let observer = Host.with_caller(dir.clone(), tt_observe_caller())
+        let err = tt_err(observer, "fcpxml.import", tt_jp(r#"{"path":"edit.fcpxml"}"#))
+        assert std.text.contains(err.message.clone(), "scope".clone())
+        assert tt_u64(tt_ok(owner.clone(), "project.inspect", std.json.Value.Null), "revision") == 0
+
+        let imported = tt_ok(scoped, "fcpxml.import", tt_jp(r#"{"path":"edit.fcpxml","label":"import fcpxml"}"#))
+        assert tt_str(imported.clone(), "status") == "committed"
+        assert tt_str(imported.clone(), "title") == "RPC FCPXML"
+        assert tt_i64(imported.clone(), "fps") == 25
+        assert tt_i64(imported.clone(), "clips") == 3
+        assert tt_i64(imported.clone(), "skipped") == 1
+        assert tt_i64(imported.clone(), "sources_created") == 1
+        assert tt_i64(imported.clone(), "tracks_created") == 2
+        assert std.path.normalize(tt_str(imported.clone(), "fcpxml")) == std.path.normalize(fcpxml_path.clone())
+        let warnings = tt_arr(imported, "warnings")
+        assert warnings.len() == 1
+        assert std.text.contains(tt_str(tt_arrv(warnings).clone(), "0"), "<title> 'Lower Third'".clone())
+
+        let status = tt_ok(owner.clone(), "timeline.inspect", tt_jp("{}".clone()))
+        let tracks = tt_arr(status.clone(), "tracks")
+        let v1 = tt_find_key(tracks.clone(), "id".clone(), "v1".clone())
+        let v1_clips = tt_arr(v1, "clips")
+        assert v1_clips.len() == 2
+        let spine = tt_find_key(v1_clips, "id".clone(), "fcpxml-001".clone())
+        assert tt_str(spine.clone(), "source_id") == "fcpxml-src-1"
+        assert tt_i64(spine.clone(), "start") == 1000
+        assert tt_i64(spine.clone(), "duration") == 25
+        assert tt_i64(spine.clone(), "source_in") == 10
+        assert tt_str(spine, "label") == "Shot One"
+
+        let overlay = tt_find_key(tracks.clone(), "id".clone(), new_video_track_id)
+        let overlay_clips = tt_arr(overlay, "clips")
+        assert overlay_clips.len() == 1
+        assert tt_str(overlay_clips[0].clone(), "id") == "fcpxml-002"
+        assert tt_i64(overlay_clips[0].clone(), "start") == 1000
+        assert tt_i64(overlay_clips[0].clone(), "duration") == 5
+        assert tt_str(overlay_clips[0].clone(), "label") == "Overlay"
+
+        let audio = tt_find_key(tracks, "id".clone(), new_audio_track_id)
+        let audio_clips = tt_arr(audio, "clips")
+        assert audio_clips.len() == 1
+        assert tt_str(audio_clips[0].clone(), "id") == "fcpxml-003"
+        assert tt_i64(audio_clips[0].clone(), "start") == 1010
+        assert tt_i64(audio_clips[0].clone(), "duration") == 25
+        assert tt_i64(audio_clips[0].clone(), "source_in") == 0
+        assert tt_str(audio_clips[0].clone(), "label") == "Audio"
+
+        let source = tt_find_key(tt_arr(status, "sources"), "id".clone(), "fcpxml-src-1".clone())
+        assert tt_str(source.clone(), "service") == "avformat-novalidate"
+        assert tt_str(source.clone(), "caption") == "Shot One"
+        assert tt_i64(source.clone(), "length") == 50
+        assert std.path.normalize(tt_str(source, "resource")) == std.path.normalize(std.path.join(media_dir.clone(), "shot one.mp4".clone()))
+
+        let err = tt_err(owner.clone(), "fcpxml.import", tt_jp(r#"{"path":"edit.fcpxml"}"#))
+        assert std.text.contains(err.message.clone(), "overlaps existing clip 'fcpxml-001'".clone())
+        assert tt_u64(tt_ok(owner, "project.inspect", std.json.Value.Null), "revision") == 1
+    }
+}
+
+test "fcpxml_export_writes_spine_document" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-fcpxml-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session".clone())
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+
+        let exported = tt_ok(owner.clone(), "fcpxml.export", std.json.Value.Null)
+        assert tt_str(exported.clone(), "title") == "Untitled"
+        assert tt_str(exported.clone(), "format") == "FFVideoFormat1080p25"
+        assert tt_i64(exported.clone(), "frame_rate.num") == 25
+        assert tt_i64(exported.clone(), "frame_rate.den") == 1
+        assert tt_i64(exported.clone(), "duration_frames") == 500
+        assert tt_i64(exported.clone(), "clips") == 0
+        assert tt_i64(exported.clone(), "assets") == 0
+        let out_path = tt_str(exported.clone(), "output")
+        assert std.path.normalize(out_path.clone()) == std.path.normalize(std.path.join(dir.clone(), "timeline.fcpxml".clone()))
+        let text = tt_read_text(out_path.clone())
+        assert tt_u64(exported.clone(), "bytes") == text.len()
+        assert std.text.starts_with(text.clone(), "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE fcpxml>\n<fcpxml version=\"1.10\">\n".clone())
+        assert std.text.contains(text.clone(), "<gap offset=\"0s\" duration=\"20s\"/>".clone())
+        assert !std.text.contains(text, "<asset ".clone())
+        let warnings = tt_arr(exported, "warnings")
+        let warned = false
+        for i in 0..warnings.len() {
+            if std.text.contains(tt_str(warnings[i].clone(), ""), "title or generator".clone()) {
+                warned = true
+            }
+        }
+        assert warned
+        assert tt_u64(tt_ok(owner.clone(), "project.inspect", std.json.Value.Null), "revision") == 0
+
+        let source = tt_jp(r#"{"id":"real-1","service":"avformat-novalidate","resource":"D:\\media\\Shot One.mp4","length":500,"caption":"Shot One","hash":null,"extra":{}}"#)
+        let add_source = tt_o2("op".clone(), tt_sv("add_source".clone()), "source".clone(), source)
+        let clip = tt_jp(r#"{"id":"real-clip-1","source_id":"real-1","resource":null,"start":50,"duration":100,"source_in":10,"speed":1.0,"effects":[],"label":null,"color":null}"#)
+        let add_clip = tt_o3("op".clone(), tt_sv("add_clip".clone()), "track_id".clone(), tt_sv("v2".clone()), "clip".clone(), clip)
+        let ops: Vec<std.json.Value> = Vec.new()
+        ops.push(add_source)
+        ops.push(add_clip)
+        let tx = tt_tx("add real media clip".clone(), "human".clone(), 0, ops)
+        let applied = tt_ok(owner.clone(), "edit.apply", tt_o1("transaction".clone(), tx))
+        assert tt_str(applied, "status") == "committed"
+        let exported = tt_ok(owner.clone(), "fcpxml.export", tt_jp(r#"{"out":"exports/cut.fcpxml","title":"Cut <1> & \"draft\""}"#))
+        assert tt_str(exported.clone(), "title") == "Cut <1> & \"draft\""
+        assert tt_i64(exported.clone(), "clips") == 1
+        assert tt_i64(exported.clone(), "assets") == 1
+        assert tt_i64(exported.clone(), "duration_frames") == 500
+        let custom = tt_str(exported, "output")
+        assert std.path.normalize(custom.clone()) == std.path.normalize(std.path.join(std.path.join(dir.clone(), "exports".clone()), "cut.fcpxml".clone()))
+        let xml = tt_read_text(custom)
+        assert std.text.contains(xml.clone(), "<event name=\"Cut &lt;1&gt; &amp; &quot;draft&quot;\">".clone())
+        assert std.text.contains(xml.clone(), "<asset id=\"r2\" name=\"Shot One\"".clone())
+        assert std.text.contains(xml.clone(), "src=\"file:///D:/media/Shot%20One.mp4\"".clone())
+        assert std.text.contains(xml.clone(), "<asset-clip ref=\"r2\" offset=\"2s\" name=\"Shot One\" start=\"2/5s\" duration=\"4s\" format=\"r1\" tcFormat=\"NDF\"/>".clone())
+        assert std.text.contains(xml.clone(), "<gap offset=\"0s\" duration=\"2s\"/>".clone())
+        assert std.text.contains(xml, "<gap offset=\"6s\" duration=\"14s\"/>".clone())
+        assert tt_u64(tt_ok(owner.clone(), "project.inspect", std.json.Value.Null), "revision") == 1
+
+        let observer = Host.with_caller(dir.clone(), tt_observe_caller())
+        let err = tt_err(observer, "fcpxml.export", tt_jp(r#"{"out":"observe.fcpxml"}"#))
+        assert std.text.contains(err.message.clone(), "scope".clone())
+    }
+}
+fn tt_find_clip(status: std.json.Value, clip_id: str) -> std.json.Value {
+    let tracks = tt_arr(status, "tracks")
+    for i in 0..tracks.len() {
+        let clips = tt_arr(tracks[i].clone(), "clips")
+        for j in 0..clips.len() {
+            if tt_str(clips[j].clone(), "id") == clip_id {
+                return clips[j].clone()
+            }
+        }
+    }
+    std.json.Value.Null
+}
+
+test "aaf_export_writes_compound_file" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-aaf-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session".clone())
+        let _ = widevideo.host.session.Session.init(tt_corpus_file("missing-proxy.kdenlive".clone()), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+
+        let exported = tt_ok(owner.clone(), "aaf.export", std.json.Value.Null)
+        assert tt_str(exported.clone(), "title") == "Sequence 1"
+        assert tt_i64(exported.clone(), "frame_rate.num") == 25
+        assert tt_i64(exported.clone(), "frame_rate.den") == 1
+        assert tt_i64(exported.clone(), "duration_frames") == 11
+        assert tt_i64(exported.clone(), "clips") == 4
+        assert tt_i64(exported.clone(), "compositions") == 1
+        assert tt_u64(exported.clone(), "tracks") >= 2
+        assert tt_u64(exported.clone(), "masters") >= 1
+        let out_path = tt_str(exported.clone(), "output")
+        assert std.path.normalize(out_path.clone()) == std.path.normalize(std.path.join(dir.clone(), "timeline.aaf".clone()))
+        let bytes = tt_read_bytes(out_path)
+        assert tt_u64(exported.clone(), "bytes") == bytes.len()
+        assert bytes.len() >= 4 && bytes[0] == 0xd0 && bytes[1] == 0xcf && bytes[2] == 0x11 && bytes[3] == 0xe0
+        assert tt_u64(tt_ok(owner.clone(), "project.inspect", std.json.Value.Null), "revision") == 0
+
+        let exported = tt_ok(owner.clone(), "aaf.export", tt_jp(r#"{"out":"exports/cut.aaf","title":"Cut v1"}"#))
+        assert tt_str(exported.clone(), "title") == "Cut v1"
+        let custom = tt_str(exported, "output")
+        assert std.path.normalize(custom.clone()) == std.path.normalize(std.path.join(std.path.join(dir.clone(), "exports".clone()), "cut.aaf".clone()))
+        let cbytes = tt_read_bytes(custom)
+        assert cbytes.len() >= 4 && cbytes[0] == 0xd0 && cbytes[1] == 0xcf && cbytes[2] == 0x11 && cbytes[3] == 0xe0
+
+        let observer = Host.with_caller(dir.clone(), tt_observe_caller())
+        let err = tt_err(observer, "aaf.export", tt_jp(r#"{"out":"observe.aaf"}"#))
+        assert std.text.contains(err.message.clone(), "scope".clone())
+    }
+}
+
+test "aaf_import_reads_composition" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-aaf-import-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let source_dir = std.path.join(temp.path(), "source".clone())
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), source_dir.clone()).value()?
+        let source_owner = Host.new(source_dir.clone()).value()?
+        let media_dir = std.path.join(source_dir.clone(), "media".clone())
+        std.sys.Fs.make_dir_all(media_dir.clone())?
+        let media_file = std.path.join(media_dir.clone(), "shot one.mp4".clone())
+        assert tt_write_text(media_file.clone(), "bytes".clone())
+        let base = tt_ok(source_owner.clone(), "timeline.inspect", tt_jp("{}".clone()))
+        let tracks0 = tt_arr(base, "tracks")
+        let video_track = "".clone()
+        for i in 0..tracks0.len() {
+            if video_track.len() == 0 && tt_str(tracks0[i].clone(), "kind") == "video" {
+                video_track = tt_str(tracks0[i].clone(), "id")
+            }
+        }
+        assert video_track.len() > 0
+        let ops = tt_clear_clips_ops(source_owner.clone())
+        let source = tt_o4(
+            "id".clone(),
+            tt_sv("real-1".clone()),
+            "service".clone(),
+            tt_sv("avformat-novalidate".clone()),
+            "resource".clone(),
+            tt_sv(media_file.clone()),
+            "length".clone(),
+            tt_uv(500),
+        )
+        let source = set_key(source.clone(), "caption".clone(), tt_sv("Shot One".clone()))
+        let source = set_key(source.clone(), "hash".clone(), std.json.Value.Null)
+        let source = set_key(source.clone(), "extra".clone(), tt_jp("{}".clone()))
+        ops.push(tt_o2("op".clone(), tt_sv("add_source".clone()), "source".clone(), source))
+        let clip = tt_jp(r#"{"id":"real-clip-1","source_id":"real-1","resource":null,"start":10,"duration":20,"source_in":5,"speed":1.0,"effects":[],"label":"Real Clip","color":null}"#)
+        ops.push(tt_o3("op".clone(), tt_sv("add_clip".clone()), "track_id".clone(), tt_sv(video_track.clone()), "clip".clone(), clip))
+        let revision = tt_u64(tt_ok(source_owner.clone(), "project.inspect", std.json.Value.Null), "revision")
+        let tx = tt_tx("place real clip".clone(), "human".clone(), revision, ops)
+        let applied = tt_ok(source_owner.clone(), "edit.apply", tt_o1("transaction".clone(), tx))
+        assert tt_str(applied, "status") == "committed"
+        let exported = tt_ok(source_owner.clone(), "aaf.export", tt_jp(r#"{"out":"cut.aaf"}"#))
+        assert tt_i64(exported.clone(), "clips") == 1
+        assert tt_i64(exported.clone(), "duration_frames") == 30
+        let title = tt_str(exported.clone(), "title")
+        let aaf_bytes = tt_read_bytes(tt_str(exported, "output"))
+
+        let dir = std.path.join(temp.path(), "target".clone())
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+        let ops = tt_clear_clips_ops(owner.clone())
+        let revision = tt_u64(tt_ok(owner.clone(), "project.inspect", std.json.Value.Null), "revision")
+        let tx = tt_tx("clear clips".clone(), "human".clone(), revision, ops)
+        let _ = tt_ok(owner.clone(), "edit.apply", tt_o1("transaction".clone(), tx))
+        let cleared_revision = tt_u64(tt_ok(owner.clone(), "project.inspect", std.json.Value.Null), "revision")
+        let aaf_path = std.path.join(dir.clone(), "cut.aaf".clone())
+        std.sys.Fs.write(aaf_path.clone(), aaf_bytes.clone())?
+        let scoped = Host.with_caller(dir.clone(), tt_scoped_caller())
+
+        let err = tt_err(owner.clone(), "aaf.import", tt_jp(r#"{"path":"nope.aaf"}"#))
+        assert std.text.contains(err.message.clone(), "cannot read".clone())
+        assert tt_write_text(std.path.join(dir.clone(), "bad.aaf".clone()), "not an aaf file".clone())
+        let err = tt_err(owner.clone(), "aaf.import", tt_jp(r#"{"path":"bad.aaf"}"#))
+        assert std.text.contains(err.message.clone(), "not a valid AAF file".clone())
+        let observer = Host.with_caller(dir.clone(), tt_observe_caller())
+        let err = tt_err(observer, "aaf.import", tt_jp(r#"{"path":"cut.aaf"}"#))
+        assert std.text.contains(err.message.clone(), "scope".clone())
+        assert tt_u64(tt_ok(owner.clone(), "project.inspect", std.json.Value.Null), "revision") == cleared_revision
+
+        let imported = tt_ok(scoped, "aaf.import", tt_jp(r#"{"path":"cut.aaf","label":"import aaf"}"#))
+        assert tt_str(imported.clone(), "status") == "committed"
+        assert tt_str(imported.clone(), "title") == title
+        assert tt_i64(imported.clone(), "clips") == 1
+        assert tt_i64(imported.clone(), "skipped") == 0
+        assert tt_i64(imported.clone(), "sources_created") == 1
+        assert std.path.normalize(tt_str(imported, "aaf")) == std.path.normalize(aaf_path.clone())
+
+        let status = tt_ok(owner.clone(), "timeline.inspect", tt_jp("{}".clone()))
+        let clip_found = tt_find_clip(status.clone(), "aaf-001".clone())
+        assert !clip_found.is_null()
+        assert tt_i64(clip_found.clone(), "start") == 10
+        assert tt_i64(clip_found.clone(), "duration") == 20
+        assert tt_i64(clip_found.clone(), "source_in") == 5
+        assert tt_str(clip_found.clone(), "label") == "Shot One"
+        assert tt_str(clip_found, "source_id") == "aaf-src-1"
+        let source = tt_find_key(tt_arr(status, "sources"), "id".clone(), "aaf-src-1".clone())
+        assert tt_str(source.clone(), "caption") == "Shot One"
+        assert tt_i64(source.clone(), "length") == 25
+        assert std.text.replace(tt_str(source, "resource"), "\\".clone(), "/".clone()) == std.text.replace(media_file.clone(), "\\".clone(), "/".clone())
+
+        let revision_after = tt_u64(tt_ok(owner.clone(), "project.inspect", std.json.Value.Null), "revision")
+        let err = tt_err(owner.clone(), "aaf.import", tt_jp(r#"{"path":"cut.aaf"}"#))
+        assert std.text.contains(err.message.clone(), "overlaps existing clip 'aaf-001'".clone())
+        assert tt_u64(tt_ok(owner, "project.inspect", std.json.Value.Null), "revision") == revision_after
+        let _ = saved_aaf_bytes(aaf_bytes)
+    }
+}
+
+fn saved_aaf_bytes(bytes: Vec<u8>) -> u64 {
+    bytes.len()
+}
+
+test "style_analyze_measures_the_session_and_a_reference_project" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-style-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session".clone())
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+
+        let profile = tt_ok(owner.clone(), "style.analyze", std.json.Value.Null)
+        assert tt_str(profile.clone(), "source") == "session"
+        assert tt_str(profile.clone(), "name") == "Untitled"
+        assert tt_u64(profile.clone(), "width") == 1920
+        assert tt_u64(profile.clone(), "height") == 1080
+        assert tt_u64(profile.clone(), "frame_rate.num") == 25
+        assert tt_u64(profile.clone(), "frame_rate.den") == 1
+        assert tt_i64(profile.clone(), "duration_frames") == 500
+        assert tt_f64(profile.clone(), "duration_seconds") == 20.0
+        assert tt_u64(profile.clone(), "video_tracks") == 2
+        assert tt_u64(profile.clone(), "audio_tracks") == 2
+        assert tt_str(profile.clone(), "primary_video_track") == "v1"
+        assert tt_u64(profile.clone(), "clip_count") == 1
+        assert tt_u64(profile.clone(), "peak_video_clips") == 1
+        assert tt_u64(profile.clone(), "shots") == 1
+        assert tt_len(profile.clone(), "cuts") == 0
+        assert tt_f64(profile.clone(), "cuts_per_minute") == 0.0
+        assert tt_i64(profile.clone(), "shot_durations.0") == 500
+        assert tt_len(profile.clone(), "shot_durations") == 1
+        assert tt_f64(profile.clone(), "average_shot_frames") == 500.0
+        assert tt_f64(profile.clone(), "median_shot_frames") == 500.0
+        assert tt_i64(profile.clone(), "min_shot_frames") == 500
+        assert tt_i64(profile.clone(), "max_shot_frames") == 500
+        assert tt_str(profile.clone(), "rhythm") == "slow"
+        assert tt_u64(profile.clone(), "speed_changes") == 0
+        assert tt_f64(profile.clone(), "min_speed") == 1.0
+        assert tt_f64(profile.clone(), "max_speed") == 1.0
+        assert tt_len(profile.clone(), "effects") == 0
+        assert tt_len(profile.clone(), "transitions") == 0
+        assert tt_u64(profile.clone(), "graded_clips") == 0
+        assert tt_u64(profile.clone(), "lut_clips") == 0
+        assert tt_len(profile.clone(), "luts") == 0
+        assert tt_u64(profile.clone(), "motion_clips") == 0
+        assert tt_u64(profile.clone(), "title_clips") == 0
+        assert tt_u64(profile.clone(), "text.title_clips") == 0
+        assert tt_u64(profile.clone(), "text.caption_clips") == 0
+        assert tt_len(profile.clone(), "text.samples") == 0
+        assert tt_null(profile.clone(), "text.dominant_color")
+        assert tt_null(profile.clone(), "text.first_frame")
+        assert tt_str(profile.clone(), "tags.0") == "slow-cut"
+        assert tt_len(profile.clone(), "tags") == 1
+        assert std.text.contains(tt_str(profile, "summary"), "1 shot(s)".clone())
+
+        let tx = tt_jp(r#"{"transaction":{"label":"style look","actor":"human","operations":[{"op":"set_clip_grade","track_id":"v1","clip_id":"c2-2","grade":{"lift":[0.02,0.01,0.0],"gamma":[1.02,1.0,0.97],"gain":[1.08,1.03,0.94]}},{"op":"set_clip_motion","track_id":"v1","clip_id":"c2-2","motion":{"zoom":1.6,"center_x":0.5,"center_y":0.5}}]}}"#)
+        let _ = tt_ok(owner.clone(), "edit.apply", tx)
+        let profile = tt_ok(owner.clone(), "style.analyze", tt_jp("{}".clone()))
+        assert tt_u64(profile.clone(), "graded_clips") == 1
+        assert tt_u64(profile.clone(), "motion_clips") == 1
+        assert tt_len(profile.clone(), "tags") == 3
+        assert tt_str(profile.clone(), "tags.0") == "slow-cut"
+        assert tt_str(profile.clone(), "tags.1") == "graded"
+        assert tt_str(profile.clone(), "tags.2") == "motion"
+        assert tt_str(profile.clone(), "effects.0.service") == "lift_gamma_gain"
+        assert tt_u64(profile.clone(), "effects.0.count") == 1
+        assert tt_len(profile, "effects") == 2
+
+        let _ = tt_ok(owner.clone(), "session.save", tt_jp(r#"{"out":"ref.kdenlive"}"#))
+        let reference = tt_ok(owner.clone(), "style.analyze", tt_jp(r#"{"reference":"ref.kdenlive"}"#))
+        let expected = std.path.join(dir.clone(), "ref.kdenlive".clone())
+        assert std.path.normalize(tt_str(reference.clone(), "source")) == std.path.normalize(expected)
+        assert tt_u64(reference.clone(), "shots") == 1
+        assert tt_u64(reference.clone(), "graded_clips") == 1
+        assert tt_u64(reference.clone(), "motion_clips") == 1
+        assert tt_len(reference.clone(), "tags") == 3
+        assert tt_str(reference.clone(), "tags.0") == "slow-cut"
+        assert tt_str(reference.clone(), "tags.1") == "graded"
+        assert tt_str(reference.clone(), "tags.2") == "motion"
+        let fixture = tt_corpus_file("av.kdenlive".clone())
+        let plain = tt_ok(owner.clone(), "style.analyze", tt_o1("reference".clone(), tt_sv(fixture)))
+        assert tt_u64(plain.clone(), "graded_clips") == 0
+        assert tt_str(plain.clone(), "tags.0") == "slow-cut"
+        assert tt_len(plain, "tags") == 1
+
+        let err = tt_err(owner.clone(), "style.analyze", tt_jp(r#"{"reference":"missing.kdenlive"}"#))
+        assert std.text.contains(err.message.clone(), "cannot read reference project".clone())
+        std.sys.Fs.make_dir_all(std.path.join(dir.clone(), "empty-dir".clone()))?
+        let err = tt_err(owner.clone(), "style.analyze", tt_jp(r#"{"reference":"empty-dir"}"#))
+        assert std.text.contains(err.message.clone(), "no working.kdenlive or base.kdenlive".clone())
+        let observer = Host.with_caller(dir.clone(), tt_observe_caller())
+        let _ = tt_ok(observer, "style.analyze", std.json.Value.Null)
+        assert tt_u64(tt_ok(owner, "project.inspect", std.json.Value.Null), "revision") == 1
+    }
+}
+
+test "style_analyze_reports_title_text_and_round_trips_it_through_a_reference" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-style-text-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session".clone())
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+        let session = tt_ok(owner.clone(), "style.analyze", std.json.Value.Null)
+        assert tt_u64(session, "text.title_clips") == 0
+
+        let source = tt_jp(r##"{"id":"t-style","service":"kdenlivetitle","resource":"","length":25,"caption":"Hello style","title":{"text":"Hello style","font_size":64,"color":"#FFDC28"}}"##)
+        let add_source = tt_o2("op".clone(), tt_sv("add_source".clone()), "source".clone(), source)
+        let clip = tt_jp(r#"{"id":"t-style-clip","source_id":"t-style","resource":null,"start":10,"duration":25,"source_in":0,"speed":1.0,"effects":[],"label":null,"color":null}"#)
+        let add_clip = tt_o3("op".clone(), tt_sv("add_clip".clone()), "track_id".clone(), tt_sv("v2".clone()), "clip".clone(), clip)
+        let ops: Vec<std.json.Value> = Vec.new()
+        ops.push(add_source)
+        ops.push(add_clip)
+        let tx = tt_tx("add style title".clone(), "human".clone(), 0, ops)
+        let added = tt_ok(owner.clone(), "edit.apply", tt_o1("transaction".clone(), tx))
+        assert tt_str(added, "status") == "committed"
+
+        let session = tt_ok(owner.clone(), "style.analyze", std.json.Value.Null)
+        assert tt_u64(session.clone(), "title_clips") == 1
+        assert tt_u64(session.clone(), "shots") == 1
+        assert tt_u64(session.clone(), "text.title_clips") == 1
+        assert tt_u64(session.clone(), "text.caption_clips") == 0
+        assert tt_f64(session.clone(), "text.title_seconds") == 1.0
+        assert tt_f64(session.clone(), "text.caption_seconds") == 0.0
+        assert tt_i64(session.clone(), "text.first_frame") == 10
+        assert tt_i64(session.clone(), "text.last_frame") == 35
+        assert tt_str(session.clone(), "text.dominant_color") == "#ffdc28"
+        assert tt_str(session.clone(), "text.colors.0") == "#ffdc28"
+        assert tt_len(session.clone(), "text.colors") == 1
+        assert tt_u64(session.clone(), "text.dominant_font_size") == 64
+        assert tt_u64(session.clone(), "text.font_sizes.0") == 64
+        assert tt_len(session.clone(), "text.font_sizes") == 1
+        assert tt_str(session.clone(), "text.samples.0") == "Hello style"
+        assert tt_len(session.clone(), "text.samples") == 1
+        assert tt_len(session.clone(), "tags") == 2
+        assert tt_str(session.clone(), "tags.0") == "slow-cut"
+        assert tt_str(session.clone(), "tags.1") == "titles"
+
+        let _ = tt_ok(owner.clone(), "session.save", tt_jp(r#"{"out":"text-ref.kdenlive"}"#))
+        let reference = tt_ok(owner.clone(), "style.analyze", tt_jp(r#"{"reference":"text-ref.kdenlive"}"#))
+        assert std.json.encode(tt_get(reference.clone(), "text")) == std.json.encode(tt_get(session.clone(), "text"))
+        assert tt_u64(reference.clone(), "title_clips") == 1
+        assert tt_u64(reference.clone(), "shots") == 1
+        assert tt_len(reference.clone(), "tags") == 2
+        assert tt_str(reference.clone(), "tags.0") == "slow-cut"
+        assert tt_str(reference.clone(), "tags.1") == "titles"
+    }
+}
+
+
+fn tt_preview_still(owner: Host, frame: i64, name: str) -> str
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Process,
+        std.sys.Env,
+        std.sys.Stdio,
+        widevideo.host.mlt_native.Kernel32,
+        widevideo.host.mlt_native.Mlt,
+        std.Unsafe,
+    } {
+    let p = tt_o2("frame".clone(), tt_iv(frame), "out".clone(), tt_sv("preview/${name}.png".clone()))
+    let out = tt_ok(owner, "preview.frame", p)
+    tt_str(out, "output")
+}
+
+test "srt_captions_import_export_and_render" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-captions-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session".clone())
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+        let srt_in = "1\n00:00:00,000 --> 00:00:01,000\nCAPTION ONE\n\n2\n00:00:02,000 --> 00:00:03,000\nSecond <i>cue</i>\n".clone()
+        assert tt_write_text(std.path.join(dir.clone(), "captions-in.srt".clone()), srt_in)
+
+        let base = tt_ok(owner.clone(), "project.inspect", std.json.Value.Null)
+        let imported = tt_ok(owner.clone(), "captions.import", tt_o4(
+            "path".clone(),
+            tt_sv("captions-in.srt".clone()),
+            "font_size".clone(),
+            tt_uv(72),
+            "color".clone(),
+            tt_sv("#ffdc28".clone()),
+            "base_revision".clone(),
+            tt_uv(tt_u64(base, "revision")),
+        ))
+        assert tt_str(imported.clone(), "status") == "committed"
+        assert tt_str(imported.clone(), "track_id") == "v2"
+        assert tt_i64(imported, "cues") == 2
+        let status = tt_ok(owner.clone(), "timeline.inspect", tt_jp(r#"{"playhead":0}"#))
+        let v2 = tt_find_key(tt_arr(status.clone(), "tracks"), "id".clone(), "v2".clone())
+        let clips = tt_arr(v2, "clips")
+        let caption_clips: Vec<std.json.Value> = Vec.new()
+        for i in 0..clips.len() {
+            if std.text.starts_with(tt_str(clips[i].clone(), "id"), "caption-clip-".clone()) {
+                caption_clips.push(clips[i].clone())
+            }
+        }
+        assert caption_clips.len() == 2
+        assert tt_i64(caption_clips[0].clone(), "start") == 0
+        assert tt_i64(caption_clips[0].clone(), "duration") == 25
+        assert tt_i64(caption_clips[1].clone(), "start") == 50
+        assert tt_i64(caption_clips[1].clone(), "duration") == 25
+        let sources = tt_arr(status, "sources")
+        let cap1 = tt_find_key(sources.clone(), "id".clone(), "caption-1".clone())
+        assert tt_str(cap1.clone(), "service") == "kdenlivetitle"
+        assert tt_str(cap1.clone(), "title.text") == "CAPTION ONE"
+        assert tt_i64(cap1.clone(), "title.font_size") == 72
+        assert tt_str(cap1, "title.color") == "#ffdc28"
+        let cap2 = tt_find_key(sources, "id".clone(), "caption-2".clone())
+        assert tt_str(cap2.clone(), "title.text") == "Second cue"
+
+        let exported = tt_ok(owner.clone(), "captions.export", tt_jp(r#"{"out":"captions-out.srt"}"#))
+        assert tt_i64(exported.clone(), "cues") == 2
+        let out_path = tt_str(exported, "output")
+        let srt_out = tt_read_text(out_path)
+        assert std.text.contains(srt_out.clone(), "1\n00:00:00,000 --> 00:00:01,000\nCAPTION ONE\n".clone())
+        assert std.text.contains(srt_out.clone(), "2\n00:00:02,000 --> 00:00:03,000\nSecond cue\n".clone())
+
+        let overlap = tt_err(owner.clone(), "captions.import", tt_jp(r#"{"path":"captions-in.srt","track_id":"v2"}"#))
+        assert std.text.contains(overlap.message.clone(), "overlaps clip".clone())
+        let v1_export = tt_ok(owner.clone(), "captions.export", tt_jp(r#"{"out":"captions-v1.srt","track_id":"v1"}"#))
+        assert tt_i64(v1_export, "cues") == 0
+        assert tt_read_text(std.path.join(dir.clone(), "captions-v1.srt".clone())) == ""
+        let v2_export = tt_ok(owner.clone(), "captions.export", tt_jp(r#"{"out":"captions-v2.srt","track_id":"v2"}"#))
+        assert tt_i64(v2_export, "cues") == 2
+        assert tt_read_text(std.path.join(dir.clone(), "captions-v2.srt".clone())) == srt_out
+
+        if tt_melt_available() && tt_ffmpeg_available() {
+            let inside = tt_preview_still(owner.clone(), 5, "caption-cue1".clone())
+            assert tt_png_has_yellow(inside)
+            let gap = tt_preview_still(owner.clone(), 35, "caption-gap".clone())
+            assert !tt_png_has_yellow(gap)
+            let inside2 = tt_preview_still(owner.clone(), 55, "caption-cue2".clone())
+            assert tt_png_has_yellow(inside2)
+        }
+    }
+}
+
+test "title_clip_split_and_trim_render_only_inside_their_boundaries" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-title-split-trim-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session".clone())
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let host = Host.new(dir.clone()).value()?
+        let base = tt_ok(host.clone(), "project.inspect", std.json.Value.Null)
+        let source = tt_jp(r##"{"id":"title-1","service":"kdenlivetitle","resource":"","length":50,"title":{"text":"TRIM","font_size":160,"color":"#ffdc28"}}"##)
+        let add_source = tt_o2("op".clone(), tt_sv("add_source".clone()), "source".clone(), source)
+        let clip = tt_jp(r#"{"id":"t1","source_id":"title-1","start":0,"duration":50,"source_in":0,"speed":1.0}"#)
+        let add_clip = tt_o3("op".clone(), tt_sv("add_clip".clone()), "track_id".clone(), tt_sv("v2".clone()), "clip".clone(), clip)
+        let ops: Vec<std.json.Value> = Vec.new()
+        ops.push(add_source)
+        ops.push(add_clip)
+        let tx = tt_tx("add title".clone(), "human".clone(), tt_u64(base, "revision"), ops)
+        let applied = tt_ok(host.clone(), "edit.apply", tt_o1("transaction".clone(), tx))
+        assert tt_str(applied, "status") == "committed"
+
+        let model = tt_ok(host.clone(), "timeline.inspect", tt_jp("{}".clone()))
+        let split_op = tt_jp(r#"{"op":"split_clip","track_id":"v2","clip_id":"t1","at":20,"new_clip_id":"t1-right"}"#)
+        let ops2: Vec<std.json.Value> = Vec.new()
+        ops2.push(split_op)
+        let tx2 = tt_tx("split title".clone(), "human".clone(), tt_u64(model, "revision"), ops2)
+        let applied = tt_ok(host.clone(), "edit.apply", tt_o1("transaction".clone(), tx2))
+        assert tt_str(applied, "status") == "committed"
+        let model = tt_ok(host.clone(), "timeline.inspect", tt_jp("{}".clone()))
+        let left = tt_find_clip(model.clone(), "t1".clone())
+        assert tt_i64(left.clone(), "start") == 0
+        assert tt_i64(left.clone(), "duration") == 20
+        assert tt_i64(left.clone(), "source_in") == 0
+        let right = tt_find_clip(model.clone(), "t1-right".clone())
+        assert tt_i64(right.clone(), "start") == 20
+        assert tt_i64(right.clone(), "duration") == 30
+        assert tt_i64(right.clone(), "source_in") == 20
+
+        let can_render = tt_melt_available() && tt_ffmpeg_available()
+        if can_render {
+            let frames: Vec<i64> = Vec.new()
+            frames.push(5)
+            frames.push(25)
+            frames.push(48)
+            let names: Vec<str> = Vec.new()
+            names.push("split-left".clone())
+            names.push("split-right-a".clone())
+            names.push("split-right-b".clone())
+            for i in 0..frames.len() {
+                let p = tt_o2("frame".clone(), tt_iv(frames[i]), "out".clone(), tt_sv("preview/${names[i]}.png".clone()))
+                let out = tt_ok(host.clone(), "preview.frame", p)
+                let png = tt_str(out, "output")
+                let dims = tt_png_dims(png.clone())
+                assert dims.0 == 960 && dims.1 == 540
+                assert tt_png_has_yellow(png)
+            }
+        }
+
+        let model = tt_ok(host.clone(), "timeline.inspect", tt_jp("{}".clone()))
+        let trim_left = tt_jp(r#"{"op":"trim_clip","track_id":"v2","clip_id":"t1","start":0,"duration":10,"source_in":0}"#)
+        let trim_right = tt_jp(r#"{"op":"trim_clip","track_id":"v2","clip_id":"t1-right","start":30,"duration":20,"source_in":30}"#)
+        let ops3: Vec<std.json.Value> = Vec.new()
+        ops3.push(trim_left)
+        ops3.push(trim_right)
+        let tx3 = tt_tx("trim title halves".clone(), "human".clone(), tt_u64(model, "revision"), ops3)
+        let applied = tt_ok(host.clone(), "edit.apply", tt_o1("transaction".clone(), tx3))
+        assert tt_str(applied, "status") == "committed"
+        let model = tt_ok(host.clone(), "timeline.inspect", tt_jp("{}".clone()))
+        let left = tt_find_clip(model.clone(), "t1".clone())
+        assert tt_i64(left, "duration") == 10
+        let right = tt_find_clip(model.clone(), "t1-right".clone())
+        assert tt_i64(right.clone(), "start") == 30
+        assert tt_i64(right.clone(), "duration") == 20
+        assert tt_i64(right, "source_in") == 30
+        if can_render {
+            let p = tt_o2("frame".clone(), tt_iv(5), "out".clone(), tt_sv("preview/trim-left-in.png".clone()))
+            let out = tt_ok(host.clone(), "preview.frame", p)
+            assert tt_png_has_yellow(tt_str(out, "output"))
+            let gap_frames: Vec<i64> = Vec.new()
+            gap_frames.push(15)
+            gap_frames.push(25)
+            let gap_names: Vec<str> = Vec.new()
+            gap_names.push("trim-gap-a".clone())
+            gap_names.push("trim-gap-b".clone())
+            for i in 0..gap_frames.len() {
+                let p = tt_o2("frame".clone(), tt_iv(gap_frames[i]), "out".clone(), tt_sv("preview/${gap_names[i]}.png".clone()))
+                let out = tt_ok(host.clone(), "preview.frame", p)
+                assert !tt_png_has_yellow(tt_str(out, "output"))
+            }
+            let p = tt_o2("frame".clone(), tt_iv(35), "out".clone(), tt_sv("preview/trim-right-in.png".clone()))
+            let out = tt_ok(host, "preview.frame", p)
+            assert tt_png_has_yellow(tt_str(out, "output"))
+        }
+    }
+}
+
+test "project_templates_list_and_capture_the_session_layout" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-project-templates-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session".clone())
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+        let scoped = Host.with_caller(dir.clone(), tt_scoped_caller())
+
+        let listed = tt_ok(owner.clone(), "project.templates", std.json.Value.Null)
+        let templates = tt_arr(listed, "templates")
+        let ids: Vec<str> = Vec.new()
+        for i in 0..templates.len() {
+            ids.push(tt_str(templates[i].clone(), "id"))
+        }
+        assert tt_contains_str(ids.clone(), "vertical-1080p30".clone())
+        assert tt_contains_str(ids.clone(), "cinematic-4k24".clone())
+        assert tt_contains_str(ids.clone(), "podcast-1080p30".clone())
+        let vertical = tt_find_key(templates, "id".clone(), "vertical-1080p30".clone())
+        assert tt_u64(vertical.clone(), "profile.width") == 1080
+        assert tt_u64(vertical.clone(), "profile.height") == 1920
+        assert tt_u64(vertical.clone(), "profile.frame_rate.num") == 30
+        assert tt_str(vertical.clone(), "render_preset") == "mp4_h264_web"
+        assert tt_len(vertical, "tracks") == 4
+
+        let captured = tt_ok(owner.clone(), "project.template.capture", tt_jp(r#"{"id":"my-cut","name":"My Cut","description":"from av"}"#))
+        let template = tt_get(captured, "template")
+        assert tt_str(template.clone(), "id") == "my-cut"
+        assert tt_str(template.clone(), "name") == "My Cut"
+        assert tt_str(template.clone(), "description") == "from av"
+        assert tt_u64(template.clone(), "profile.width") == 1920
+        assert tt_u64(template.clone(), "profile.frame_rate.num") == 25
+        let tracks = tt_arr(template, "tracks")
+        assert tracks.len() == 4
+        assert tt_str(tracks[0].clone(), "kind") == "audio"
+        assert tt_str(tracks[0].clone(), "name") == "Audio 1"
+        assert tt_str(tracks[2].clone(), "kind") == "video"
+        assert tt_str(tracks[2].clone(), "name") == "Video 1"
+
+        assert tt_u64(tt_ok(owner.clone(), "project.inspect", std.json.Value.Null), "revision") == 0
+        let observed = tt_ok(scoped.clone(), "project.templates", tt_jp("{}".clone()))
+        assert tt_len(observed, "templates") >= 5
+        let captured_again = tt_ok(scoped, "project.template.capture", tt_jp(r#"{"id":"scoped-copy"}"#))
+        assert tt_str(captured_again, "template.name") == "scoped-copy"
+        assert tt_u64(tt_ok(owner.clone(), "project.inspect", std.json.Value.Null), "revision") == 0
+
+        let err = tt_err(owner.clone(), "project.template.capture", tt_jp("{}".clone()))
+        assert std.text.contains(err.message.clone(), "'id' is required".clone())
+        let err = tt_err(owner.clone(), "project.template.capture", tt_jp(r#"{"id":"has space"}"#))
+        assert std.text.contains(err.message.clone(), "ASCII letters".clone())
+    }
+}
+test "direct_render_stops_when_cancelled_without_an_id" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        if !tt_melt_available() {
+            return
+        }
+        let temp = std.test.TempDir.with_prefix("widevideo-rpc-test-direct-cancel-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "session".clone())
+        let _ = widevideo.host.session.Session.init(TT_CORPUS.clone(), dir.clone()).value()?
+        let owner = Host.new(dir.clone()).value()?
+
+        // Announce a direct render, then cancel it without an id.
+        let _ = tt_write_text(std.path.join(dir.clone(), "render-direct.active".clone()), "999999\n".clone())
+        let cancel = tt_ok(owner.clone(), "render.cancel", tt_jp("{}".clone()))
+        assert tt_str(cancel.clone(), "status") == "cancelling"
+        assert tt_bool(cancel.clone(), "direct")
+        let flag_path = std.path.join(dir.clone(), "render-cancel-direct.flag".clone())
+        let active_path = std.path.join(dir.clone(), "render-direct.active".clone())
+        assert tt_file_exists(flag_path.clone())
+        std.sys.Fs.remove(flag_path.clone())?
+        std.sys.Fs.remove(active_path.clone())?
+
+        // Block flag cleanup with a non-empty directory at the flag path so
+        // the direct renderer observes a pending cancel and aborts mid-flight.
+        std.sys.Fs.make_dir_all(flag_path.clone())?
+        std.sys.Fs.write(std.path.join(flag_path.clone(), "lock".clone()), std.bytes.of_str("1".clone()))?
+        let err = tt_err(owner.clone(), "render.draft", tt_jp(r#"{"out":"drafts/cancel.mp4","start":0,"frames":250,"width":960}"#))
+        assert std.text.contains(err.message.clone(), "cancelled".clone())
+        std.sys.Fs.remove_tree(flag_path.clone())?
+
+        assert !tt_file_exists(active_path)
+        assert !tt_file_exists(flag_path)
+        assert !tt_file_exists(std.path.join(std.path.join(dir.clone(), "drafts".clone()), "cancel.mp4".clone()))
+        let events = tt_ok(owner.clone(), "events.list", tt_jp(r#"{"kinds":["render.cancelled","render.cancel_requested","render.failed"]}"#))
+        let kinds = tt_event_kinds(events)
+        assert tt_contains_str(kinds.clone(), "render.cancel_requested".clone())
+        assert tt_contains_str(kinds.clone(), "render.cancelled".clone())
+        assert !tt_contains_str(kinds, "render.failed".clone())
+
+        let after = tt_ok(owner.clone(), "render.draft", tt_jp(r#"{"out":"drafts/after.mp4","start":0,"frames":2,"width":320}"#))
+        assert tt_str(after, "status") == "completed"
+    }
+}

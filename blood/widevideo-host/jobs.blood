@@ -14,63 +14,63 @@ pub const QUEUE_VERSION: u32 = 4
 
 @derive(Eq)
 pub struct RenderPreset {
-    id: str
-    name: str
-    description: str
-    format: str
-    preset: str
-    crf: u32
-    audio: bool
-    extension: str
-    faststart: bool
+    pub id: str
+    pub name: str
+    pub description: str
+    pub format: str
+    pub preset: str
+    pub crf: u32
+    pub audio: bool
+    pub extension: str
+    pub faststart: bool
 }
 
 @derive(Eq)
 pub struct PinnedRenderPlan {
-    out: str
-    format: str
-    preset_id: Option<str> = .None
-    preset: str
-    crf: u32
-    no_audio: bool
-    start: i64
-    frames: i64
-    faststart: bool
-    draft_width: Option<u32> = .None
-    draft_height: Option<u32> = .None
-    proxies: bool = false
+    pub out: str
+    pub format: str
+    pub preset_id: Option<str> = .None
+    pub preset: str
+    pub crf: u32
+    pub no_audio: bool
+    pub start: i64
+    pub frames: i64
+    pub faststart: bool
+    pub draft_width: Option<u32> = .None
+    pub draft_height: Option<u32> = .None
+    pub proxies: bool = false
 }
 
 @derive(Eq)
 pub struct JobProgress {
-    frames_done: i64
-    frames_total: i64
-    percent: u32
-    updated_at: u64
+    pub frames_done: i64
+    pub frames_total: i64
+    pub percent: u32
+    pub updated_at: u64
 }
 
 pub struct RenderJob {
-    id: str
-    status: str
-    method: str
-    label: str
-    params: std.json.Value
-    out: str
-    format: str
-    preset_id: Option<str> = .None
-    start: i64
-    frames: i64
-    revision: Option<u64> = .None
-    snapshot: Option<str> = .None
-    plan: Option<PinnedRenderPlan> = .None
-    profile: Option<widevideo.core.Profile> = .None
-    progress: Option<JobProgress> = .None
-    cancel_requested: bool = false
-    created_at: u64
-    started_at: Option<u64> = .None
-    finished_at: Option<u64> = .None
-    error: Option<str> = .None
-    result: Option<std.json.Value> = .None
+    pub id: str
+    pub status: str
+    pub method: str
+    pub label: str
+    pub params: std.json.Value
+    pub out: str
+    pub format: str
+    pub preset_id: Option<str> = .None
+    pub start: i64
+    pub frames: i64
+    pub revision: Option<u64> = .None
+    pub snapshot: Option<str> = .None
+    pub plan: Option<PinnedRenderPlan> = .None
+    pub profile: Option<widevideo.core.Profile> = .None
+    pub progress: Option<JobProgress> = .None
+    pub cancel_requested: bool = false
+    pub created_at: u64
+    pub started_at: Option<u64> = .None
+    pub finished_at: Option<u64> = .None
+    pub error: Option<str> = .None
+    pub result: Option<std.json.Value> = .None
 }
 
 struct QueueFile {
@@ -80,18 +80,18 @@ struct QueueFile {
 }
 
 pub struct NewJob {
-    method: str
-    label: str
-    params: std.json.Value
-    out: str
-    format: str
-    preset_id: Option<str> = .None
-    start: i64
-    frames: i64
-    revision: Option<u64> = .None
-    snapshot: Option<str> = .None
-    plan: Option<PinnedRenderPlan> = .None
-    profile: Option<widevideo.core.Profile> = .None
+    pub method: str
+    pub label: str
+    pub params: std.json.Value
+    pub out: str
+    pub format: str
+    pub preset_id: Option<str> = .None
+    pub start: i64
+    pub frames: i64
+    pub revision: Option<u64> = .None
+    pub snapshot: Option<str> = .None
+    pub plan: Option<PinnedRenderPlan> = .None
+    pub profile: Option<widevideo.core.Profile> = .None
 }
 
 pub struct WorkerGuard {
@@ -158,6 +158,20 @@ pub fn presets() -> Vec<RenderPreset> {
         faststart: false,
     })
     out
+}
+
+pub fn preset_to_json(p: RenderPreset) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("id".clone(), json_str(p.id.clone())))
+    entries.push(("name".clone(), json_str(p.name.clone())))
+    entries.push(("description".clone(), json_str(p.description.clone())))
+    entries.push(("format".clone(), json_str(p.format.clone())))
+    entries.push(("preset".clone(), json_str(p.preset.clone())))
+    entries.push(("crf".clone(), std.json.Value.from_u64(p.crf.to_u64())))
+    entries.push(("audio".clone(), std.json.Value.Bool { value: p.audio }))
+    entries.push(("extension".clone(), json_str(p.extension.clone())))
+    entries.push(("faststart".clone(), std.json.Value.Bool { value: p.faststart }))
+    widevideo.host.codec.json_obj(entries)
 }
 
 pub fn find_preset(id: str) -> Option<RenderPreset> {
@@ -234,7 +248,7 @@ fn opt_str_field(v: std.json.Value, key: str) -> Option<Option<str>> {
     }
 }
 
-fn pinned_plan_to_json(p: PinnedRenderPlan) -> std.json.Value {
+pub fn pinned_plan_to_json(p: PinnedRenderPlan) -> std.json.Value {
     let entries: Vec<(str, std.json.Value)> = Vec.new()
     entries.push(("out".clone(), json_str(p.out.clone())))
     entries.push(("format".clone(), json_str(p.format.clone())))
@@ -289,7 +303,7 @@ fn pinned_plan_from_json(v: std.json.Value) -> Option<PinnedRenderPlan> {
     })
 }
 
-fn job_progress_to_json(p: JobProgress) -> std.json.Value {
+pub fn job_progress_to_json(p: JobProgress) -> std.json.Value {
     let entries: Vec<(str, std.json.Value)> = Vec.new()
     entries.push(("frames_done".clone(), std.json.Value.from_i64(p.frames_done)))
     entries.push(("frames_total".clone(), std.json.Value.from_i64(p.frames_total)))
@@ -332,7 +346,7 @@ fn opt_progress_to_json(v: Option<JobProgress>) -> std.json.Value {
     }
 }
 
-fn render_job_to_json(job: RenderJob) -> std.json.Value {
+pub fn render_job_to_json(job: RenderJob) -> std.json.Value {
     let entries: Vec<(str, std.json.Value)> = Vec.new()
     entries.push(("id".clone(), json_str(job.id.clone())))
     entries.push(("status".clone(), json_str(job.status.clone())))

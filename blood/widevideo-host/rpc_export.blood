@@ -1,0 +1,595 @@
+namespace widevideo.host.rpc
+
+// Export/import, style and template RPC handlers.
+
+fn rpc_parent(path: str) -> Option<str> {
+    let p: Option<str> = try {
+        Option.Some(std.path.parent(path.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    p
+}
+
+fn rpc_read_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let out: Result<str, str> = try {
+        .Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err("I/O error".clone()),
+        std.Malformed { .. } => .Err("stream did not contain valid UTF-8".clone()),
+    }
+    out
+}
+
+fn rpc_write_output(path: str, bytes: Vec<u8>, what: str) -> Result<(), RpcError> needs { std.sys.Fs } {
+    match rpc_parent(path.clone()) {
+        .Some(parent) => {
+            try {
+                std.sys.Fs.make_dir_all(parent.clone())?
+            } catch {
+                err => return .Err(RpcError.application("failed to create output directory: ${err}".clone())),
+            }
+        },
+        .None => (),
+    }
+    try {
+        std.sys.Fs.write(path.clone(), bytes.clone())?
+        .Ok(())
+    } catch {
+        err => .Err(RpcError.application("failed to write ${what}: ${err}".clone())),
+    }
+}
+
+fn param_bool_opt(params: std.json.Value, name: str) -> Option<bool> {
+    match widevideo.host.codec.json_get(params.clone(), name.clone()) {
+        .Some(v) => v.as_bool(),
+        .None => Option.None,
+    }
+}
+
+fn parse_base_revision(params: std.json.Value) -> Result<Option<u64>, RpcError> {
+    match widevideo.host.codec.json_get(params.clone(), "base_revision".clone()) {
+        .None => .Ok(Option.None),
+        .Some(value) => {
+            if value.is_null() {
+                return .Ok(Option.None)
+            }
+            let rev = match int_param(value.clone(), "base_revision".clone()) {
+                .Ok(n) => n,
+                .Err(e) => return .Err(e.clone()),
+            }
+            if rev < 0 {
+                return .Err(RpcError.invalid_params("'base_revision' must be non-negative".clone()))
+            }
+            .Ok(Option.Some(rev.to_u64()))
+        },
+    }
+}
+
+fn build_import_tx(
+    params: std.json.Value,
+    label: str,
+    actor: str,
+    operations: Vec<widevideo.core.Operation>,
+) -> Result<widevideo.core.Transaction, RpcError> {
+    let base = match parse_base_revision(params.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let tx = widevideo.core.Transaction.new(label, actor, operations)
+    tx.base_revision = base
+    match trimmed_str(params.clone(), "idempotency_key".clone()) {
+        .Some(key) => tx.idempotency_key = Option.Some(key.clone()),
+        .None => (),
+    }
+    .Ok(tx.clone())
+}
+
+pub fn captions_export(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let out_default = match trimmed_str(params.clone(), "out".clone()) {
+        .Some(v) => v,
+        .None => "captions.srt".clone(),
+    }
+    let out_path = widevideo.host.control.resolve_output_path(h.dir.clone(), out_default)
+    let track_filter = trimmed_str(params.clone(), "track_id".clone())
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let state = match widevideo.host.session.Session.state(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let project = widevideo.core.Engine.project(state.engine.clone())
+    match track_filter {
+        .Some(wanted) => {
+            let found = false
+            for i in 0..project.sequence.tracks.len() {
+                if project.sequence.tracks[i].id == wanted {
+                    found = true
+                }
+            }
+            if !found {
+                return .Err(RpcError.invalid_params("unknown caption track '${wanted}'".clone()))
+            }
+        },
+        .None => (),
+    }
+    let exported = widevideo.host.captions.export_srt(project.clone(), track_filter.clone())
+    let srt = exported.0
+    let cues = exported.1
+    match rpc_write_output(out_path.clone(), std.bytes.of_str(srt.clone()), "captions".clone()) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("output".clone(), jstr(out_path.clone())))
+    entries.push(("cues".clone(), ju64(cues)))
+    entries.push(("bytes".clone(), ju64(srt.len())))
+    .Ok(obj(entries))
+}
+
+pub fn edl_export(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let out_default = match trimmed_str(params.clone(), "out".clone()) {
+        .Some(v) => v,
+        .None => "timeline.edl".clone(),
+    }
+    let out_path = widevideo.host.control.resolve_output_path(h.dir.clone(), out_default)
+    let title_override = trimmed_str(params.clone(), "title".clone())
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let state = match widevideo.host.session.Session.state(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let project = widevideo.core.Engine.project(state.engine.clone())
+    let result = match widevideo.host.edl.export_edl(project.clone(), title_override.clone()) {
+        .Ok(r) => r,
+        .Err(msg) => return .Err(RpcError.invalid_params(msg.clone())),
+    }
+    match rpc_write_output(out_path.clone(), std.bytes.of_str(result.edl.clone()), "EDL".clone()) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("output".clone(), jstr(out_path.clone())))
+    entries.push(("title".clone(), jstr(result.title.clone())))
+    entries.push(("fps".clone(), ju64(result.fps.to_u64())))
+    entries.push(("events".clone(), ju64(result.events)))
+    entries.push(("bytes".clone(), ju64(result.edl.len())))
+    entries.push(("warnings".clone(), str_list_json(result.warnings.clone())))
+    .Ok(obj(entries))
+}
+
+pub fn fcpxml_export(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let out_default = match trimmed_str(params.clone(), "out".clone()) {
+        .Some(v) => v,
+        .None => "timeline.fcpxml".clone(),
+    }
+    let out_path = widevideo.host.control.resolve_output_path(h.dir.clone(), out_default)
+    let title_override = trimmed_str(params.clone(), "title".clone())
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let state = match widevideo.host.session.Session.state(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let project = widevideo.core.Engine.project(state.engine.clone())
+    let result = match widevideo.host.fcpxml.export_fcpxml(project.clone(), title_override.clone()) {
+        .Ok(r) => r,
+        .Err(msg) => return .Err(RpcError.invalid_params(msg.clone())),
+    }
+    match rpc_write_output(out_path.clone(), std.bytes.of_str(result.fcpxml.clone()), "FCPXML".clone()) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let rate_entries: Vec<(str, std.json.Value)> = Vec.new()
+    rate_entries.push(("num".clone(), ju64(result.frame_rate.num.to_u64())))
+    rate_entries.push(("den".clone(), ju64(result.frame_rate.den.to_u64())))
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("output".clone(), jstr(out_path.clone())))
+    entries.push(("title".clone(), jstr(result.title.clone())))
+    entries.push(("format".clone(), jstr(result.format.clone())))
+    entries.push(("frame_rate".clone(), obj(rate_entries)))
+    entries.push(("duration_frames".clone(), ji64(result.duration_frames)))
+    entries.push(("clips".clone(), ju64(result.clips)))
+    entries.push(("assets".clone(), ju64(result.assets)))
+    entries.push(("bytes".clone(), ju64(result.fcpxml.len())))
+    entries.push(("warnings".clone(), str_list_json(result.warnings.clone())))
+    .Ok(obj(entries))
+}
+
+pub fn aaf_export(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let out_default = match trimmed_str(params.clone(), "out".clone()) {
+        .Some(v) => v,
+        .None => "timeline.aaf".clone(),
+    }
+    let out_path = widevideo.host.control.resolve_output_path(h.dir.clone(), out_default)
+    let title_override = trimmed_str(params.clone(), "title".clone())
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let state = match widevideo.host.session.Session.state(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let project = widevideo.core.Engine.project(state.engine.clone())
+    let result = match widevideo.host.aaf_export.export_aaf(project.clone(), title_override.clone()) {
+        .Ok(r) => r,
+        .Err(msg) => return .Err(RpcError.invalid_params(msg.clone())),
+    }
+    let byte_count = result.aaf.len()
+    match rpc_write_output(out_path.clone(), result.aaf.clone(), "AAF".clone()) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let rate_entries: Vec<(str, std.json.Value)> = Vec.new()
+    rate_entries.push(("num".clone(), ju64(result.frame_rate.num.to_u64())))
+    rate_entries.push(("den".clone(), ju64(result.frame_rate.den.to_u64())))
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("output".clone(), jstr(out_path.clone())))
+    entries.push(("title".clone(), jstr(result.title.clone())))
+    entries.push(("frame_rate".clone(), obj(rate_entries)))
+    entries.push(("duration_frames".clone(), ji64(result.duration_frames)))
+    entries.push(("compositions".clone(), ju64(result.compositions)))
+    entries.push(("masters".clone(), ju64(result.masters)))
+    entries.push(("clips".clone(), ju64(result.clips)))
+    entries.push(("tracks".clone(), ju64(result.tracks)))
+    entries.push(("bytes".clone(), ju64(byte_count)))
+    entries.push(("warnings".clone(), str_list_json(result.warnings.clone())))
+    .Ok(obj(entries))
+}
+
+pub fn aaf_import(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let raw = match trimmed_str(params.clone(), "path".clone()) {
+        .Some(v) => v,
+        .None => return .Err(RpcError.invalid_params("aaf.import requires a non-empty 'path'".clone())),
+    }
+    let path = if is_abs_path(raw.clone()) { raw.clone() } else { std.path.join(h.dir.clone(), raw.clone()) }
+    let bytes: Result<Vec<u8>, str> = try {
+        .Ok(std.sys.Fs.read(path.clone())?)
+    } catch {
+        err => .Err("${err}".clone()),
+    }
+    let data = match bytes {
+        .Ok(b) => b,
+        .Err(msg) => return .Err(RpcError.invalid_params("cannot read '${path}': ${msg}".clone())),
+    }
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let state = match widevideo.host.session.Session.state(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let project = widevideo.core.Engine.project(state.engine.clone())
+    let imported = match widevideo.host.aaf_import.import_aaf(project.clone(), data.clone(), rpc_parent(path.clone())) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(RpcError.invalid_params(msg.clone())),
+    }
+    let actor = actor_param(params.clone())
+    let label = match trimmed_str(params.clone(), "label".clone()) {
+        .Some(v) => v,
+        .None => "import AAF".clone(),
+    }
+    let tx = match build_import_tx(params.clone(), label, actor, imported.operations.clone()) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let commit = match widevideo.host.session.Session.apply(session, tx) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let value = match apply_value(commit) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let with1 = with_key(value, "aaf".clone(), jstr(path.clone()))
+    let with2 = with_key(with1, "title".clone(), jstr(imported.title.clone()))
+    let with3 = with_key(with2, "fps".clone(), ju64(imported.fps.to_u64()))
+    let with4 = with_key(with3, "clips".clone(), ju64(imported.clips))
+    let with5 = with_key(with4, "skipped".clone(), ju64(imported.skipped))
+    let with6 = with_key(with5, "sources_created".clone(), ju64(imported.sources_created))
+    let with7 = with_key(with6, "tracks_created".clone(), ju64(imported.tracks_created))
+    .Ok(with_key(with7, "warnings".clone(), str_list_json(imported.warnings.clone())))
+}
+
+pub fn edl_import(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let raw = match trimmed_str(params.clone(), "path".clone()) {
+        .Some(v) => v,
+        .None => return .Err(RpcError.invalid_params("edl.import requires a non-empty 'path'".clone())),
+    }
+    let path = if is_abs_path(raw.clone()) { raw.clone() } else { std.path.join(h.dir.clone(), raw.clone()) }
+    let text = match rpc_read_text(path.clone()) {
+        .Ok(t) => t,
+        .Err(msg) => return .Err(RpcError.invalid_params("cannot read '${path}': ${msg}".clone())),
+    }
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let state = match widevideo.host.session.Session.state(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let project = widevideo.core.Engine.project(state.engine.clone())
+    let imported = match widevideo.host.edl.import_edl(project.clone(), text.clone(), rpc_parent(path.clone())) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(RpcError.invalid_params(msg.clone())),
+    }
+    let actor = actor_param(params.clone())
+    let label = match trimmed_str(params.clone(), "label".clone()) {
+        .Some(v) => v,
+        .None => "import EDL".clone(),
+    }
+    let tx = match build_import_tx(params.clone(), label, actor, imported.operations.clone()) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let commit = match widevideo.host.session.Session.apply(session, tx) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let value = match apply_value(commit) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let title_json = match imported.title {
+        .Some(t) => jstr(t.clone()),
+        .None => std.json.Value.Null,
+    }
+    let with1 = with_key(value, "edl".clone(), jstr(path.clone()))
+    let with2 = with_key(with1, "title".clone(), title_json)
+    let with3 = with_key(with2, "fps".clone(), ju64(imported.fps.to_u64()))
+    let with4 = with_key(with3, "events".clone(), ju64(imported.events))
+    let with5 = with_key(with4, "skipped".clone(), ju64(imported.skipped))
+    let with6 = with_key(with5, "sources_created".clone(), ju64(imported.sources_created))
+    let with7 = with_key(with6, "tracks_created".clone(), ju64(imported.tracks_created))
+    .Ok(with_key(with7, "warnings".clone(), str_list_json(imported.warnings.clone())))
+}
+
+pub fn fcpxml_import(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let raw = match trimmed_str(params.clone(), "path".clone()) {
+        .Some(v) => v,
+        .None => return .Err(RpcError.invalid_params("fcpxml.import requires a non-empty 'path'".clone())),
+    }
+    let path = if is_abs_path(raw.clone()) { raw.clone() } else { std.path.join(h.dir.clone(), raw.clone()) }
+    let text = match rpc_read_text(path.clone()) {
+        .Ok(t) => t,
+        .Err(msg) => return .Err(RpcError.invalid_params("cannot read '${path}': ${msg}".clone())),
+    }
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let state = match widevideo.host.session.Session.state(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let project = widevideo.core.Engine.project(state.engine.clone())
+    let imported = match widevideo.host.fcpxml_import.import_fcpxml(project.clone(), text.clone(), rpc_parent(path.clone())) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(RpcError.invalid_params(msg.clone())),
+    }
+    let actor = actor_param(params.clone())
+    let label = match trimmed_str(params.clone(), "label".clone()) {
+        .Some(v) => v,
+        .None => "import FCPXML".clone(),
+    }
+    let tx = match build_import_tx(params.clone(), label, actor, imported.operations.clone()) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let commit = match widevideo.host.session.Session.apply(session, tx) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let value = match apply_value(commit) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let with1 = with_key(value, "fcpxml".clone(), jstr(path.clone()))
+    let with2 = with_key(with1, "title".clone(), jstr(imported.title.clone()))
+    let with3 = with_key(with2, "fps".clone(), ju64(imported.fps.to_u64()))
+    let with4 = with_key(with3, "clips".clone(), ju64(imported.clips))
+    let with5 = with_key(with4, "skipped".clone(), ju64(imported.skipped))
+    let with6 = with_key(with5, "sources_created".clone(), ju64(imported.sources_created))
+    let with7 = with_key(with6, "tracks_created".clone(), ju64(imported.tracks_created))
+    .Ok(with_key(with7, "warnings".clone(), str_list_json(imported.warnings.clone())))
+}
+
+pub fn captions_import(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let raw = match trimmed_str(params.clone(), "path".clone()) {
+        .Some(v) => v,
+        .None => return .Err(RpcError.invalid_params("captions.import requires a non-empty 'path'".clone())),
+    }
+    let path = if is_abs_path(raw.clone()) { raw.clone() } else { std.path.join(h.dir.clone(), raw.clone()) }
+    let loaded = match rpc_read_text(path.clone()) {
+        .Ok(t) => t,
+        .Err(msg) => return .Err(RpcError.invalid_params("cannot read '${path}': ${msg}".clone())),
+    }
+    let text = if std.text.starts_with(loaded.clone(), "\u{feff}".clone()) {
+        loaded[3..loaded.len()].clone()
+    } else {
+        loaded.clone()
+    }
+    let track_id = trimmed_str(params.clone(), "track_id".clone())
+    let font_size: u32 = match widevideo.host.codec.json_get(params.clone(), "font_size".clone()) {
+        .None => widevideo.core.DEFAULT_TITLE_FONT_SIZE,
+        .Some(value) => {
+            if value.is_null() {
+                widevideo.core.DEFAULT_TITLE_FONT_SIZE
+            } else {
+                let size = match int_param(value.clone(), "font_size".clone()) {
+                    .Ok(n) => n,
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if size <= 0 || size > 4294967295 {
+                    return .Err(RpcError.invalid_params("'font_size' must be a positive integer".clone()))
+                }
+                size.to_u32()
+            }
+        },
+    }
+    let color = match trimmed_str(params.clone(), "color".clone()) {
+        .Some(v) => v,
+        .None => widevideo.core.DEFAULT_TITLE_COLOR.clone(),
+    }
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let state = match widevideo.host.session.Session.state(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let project = widevideo.core.Engine.project(state.engine.clone())
+    let imported = match widevideo.host.captions.import_srt(project.clone(), text.clone(), track_id.clone(), font_size, color.clone()) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(RpcError.invalid_params(msg.clone())),
+    }
+    let track = imported.0
+    let operations = imported.1
+    let cues = imported.2
+    let actor = actor_param(params.clone())
+    let label = match trimmed_str(params.clone(), "label".clone()) {
+        .Some(v) => v,
+        .None => "import SRT captions".clone(),
+    }
+    let tx = match build_import_tx(params.clone(), label, actor, operations.clone()) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let commit = match widevideo.host.session.Session.apply(session, tx) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let value = match apply_value(commit) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let with1 = with_key(value, "track_id".clone(), jstr(track.clone()))
+    let with2 = with_key(with1, "cues".clone(), ju64(cues))
+    .Ok(with_key(with2, "srt".clone(), jstr(path.clone())))
+}
+
+pub fn project_templates(h: Host) -> Result<std.json.Value, RpcError> {
+    let templates = widevideo.host.project_templates.builtin_project_templates()
+    let items: Vec<std.json.Value> = Vec.new()
+    for i in 0..templates.len() {
+        items.push(widevideo.host.project_templates.template_to_json(templates[i].clone()))
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("templates".clone(), widevideo.host.codec.json_list(items)))
+    .Ok(obj(entries))
+}
+
+pub fn project_template_capture(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let id = match trimmed_str(params.clone(), "id".clone()) {
+        .Some(v) => v,
+        .None => return .Err(RpcError.invalid_params("'id' is required (template id, e.g. 'my-show')".clone())),
+    }
+    let name = match widevideo.host.codec.json_get(params.clone(), "name".clone()) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => "".clone(),
+        },
+        .None => "".clone(),
+    }
+    let description = match widevideo.host.codec.json_get(params.clone(), "description".clone()) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => "".clone(),
+        },
+        .None => "".clone(),
+    }
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let state = match widevideo.host.session.Session.state(session) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let project = widevideo.core.Engine.project(state.engine.clone())
+    let template = match widevideo.host.project_templates.project_template_from_project(project.clone(), id, name, description) {
+        .Ok(t) => t,
+        .Err(msg) => return .Err(RpcError.invalid_params(msg.clone())),
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("template".clone(), widevideo.host.project_templates.template_to_json(template)))
+    .Ok(obj(entries))
+}
+
+pub fn style_analyze(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let reference = trimmed_str(params.clone(), "reference".clone())
+    let project: widevideo.core.Project = match reference {
+        .None => {
+            let session = match Host.session(h.clone()) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+            }
+            let state = match widevideo.host.session.Session.state(session) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+            }
+            widevideo.core.Engine.project(state.engine.clone())
+        },
+        .Some(raw) => {
+            let path = widevideo.host.control.resolve_output_path(h.dir.clone(), raw)
+            let is_dir: bool = try {
+                std.sys.Fs.stat(path.clone())?.kind == std.sys.FileKind.Dir
+            } catch {
+                _ => false,
+            }
+            let project_path = if is_dir {
+                let working = std.path.join(path.clone(), "working.kdenlive".clone())
+                let base = std.path.join(path.clone(), "base.kdenlive".clone())
+                if file_exists(working.clone()) {
+                    working
+                } else if file_exists(base.clone()) {
+                    base
+                } else {
+                    return .Err(RpcError.invalid_params("reference directory '${path}' has no working.kdenlive or base.kdenlive".clone()))
+                }
+            } else {
+                path.clone()
+            }
+            let xml = match rpc_read_text(project_path.clone()) {
+                .Ok(t) => t,
+                .Err(msg) => return .Err(RpcError.invalid_params("cannot read reference project '${project_path}': ${msg}".clone())),
+            }
+            match widevideo.project.import_kdenlive(xml.clone()) {
+                .Ok(imported) => imported.project,
+                .Err(err) => return .Err(RpcError.invalid_params("invalid reference project: ${widevideo.project.ProjectError.message(err.clone())}".clone())),
+            }
+        },
+    }
+    let source = match reference {
+        .None => "session".clone(),
+        .Some(raw) => {
+            let path = widevideo.host.control.resolve_output_path(h.dir.clone(), raw)
+            let is_dir: bool = try {
+                std.sys.Fs.stat(path.clone())?.kind == std.sys.FileKind.Dir
+            } catch {
+                _ => false,
+            }
+            if is_dir {
+                let working = std.path.join(path.clone(), "working.kdenlive".clone())
+                let base = std.path.join(path.clone(), "base.kdenlive".clone())
+                if file_exists(working.clone()) { working } else { base }
+            } else {
+                path
+            }
+        },
+    }
+    let profile = widevideo.host.style.analyze_style(project.clone())
+    let value = style_profile_to_json(profile)
+    .Ok(with_key(value, "source".clone(), jstr(source.clone())))
+}

@@ -1,0 +1,1313 @@
+namespace widevideo.host.rpc
+
+// Preview and media RPC handlers.
+
+fn set_key(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match v.clone() {
+        .Object { keys, values } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            let found = false
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    entries.push((key.clone(), value.clone()))
+                    found = true
+                } else {
+                    entries.push((keys[i].clone(), values[i].clone()))
+                }
+            }
+            if !found {
+                entries.push((key.clone(), value.clone()))
+            }
+            widevideo.host.codec.json_obj(entries)
+        },
+        _ => v.clone(),
+    }
+}
+
+fn media_with_ext(path: str, extension: str) -> str {
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            cut = i + 1
+        }
+        i += 1
+    }
+    let base = path[cut..path.len()].clone()
+    let dot: i64 = -1
+    let j: u64 = 0
+    while j < base.len() {
+        if base.byte(j) == 46 {
+            dot = j.to_i64()
+        }
+        j += 1
+    }
+    if dot < 0 {
+        return "${path}.${extension}".clone()
+    }
+    let d = dot.to_u64()
+    let stem = path[0..cut + d].clone()
+    "${stem}.${extension}".clone()
+}
+
+fn media_read_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let out: Result<str, str> = try {
+        .Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err("I/O error".clone()),
+        std.Malformed { .. } => .Err("stream did not contain valid UTF-8".clone()),
+    }
+    out
+}
+
+fn media_make_dir_all(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let out: Result<(), str> = try {
+        std.sys.Fs.make_dir_all(path.clone())?
+        .Ok(())
+    } catch {
+        err => .Err("${err}".clone()),
+    }
+    out
+}
+
+fn media_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path.clone())? } catch { _ => () }
+}
+
+fn media_target(
+    h: Host,
+    session: widevideo.host.session.Session,
+    params: std.json.Value,
+) -> Result<str, RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let source_id = trimmed_str(params.clone(), "source_id".clone())
+    let raw_path = trimmed_str(params.clone(), "path".clone())
+    let source_dir = widevideo.host.session.Session.source_dir(session.clone())
+    let candidate: str = match source_id {
+        Option.Some(id) => match raw_path {
+            Option.Some(_) => return .Err(RpcError.invalid_params("pass either 'source_id' or 'path', not both".clone())),
+            Option.None => {
+                let state = match widevideo.host.session.Session.state(session.clone()) {
+                    .Ok(s) => s,
+                    .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+                }
+                let project = widevideo.core.Engine.project(state.engine.clone())
+                let found: Option<widevideo.core.Source> = Option.None
+                for i in 0..project.bin.len() {
+                    if found.is_none() && project.bin[i].id == id {
+                        found = Option.Some(project.bin[i].clone())
+                    }
+                }
+                let source = match found {
+                    Option.Some(s) => s,
+                    Option.None => return .Err(RpcError.invalid_params("unknown source_id '${id}'".clone())),
+                }
+                let resource = std.text.trim(source.resource.clone())
+                if resource.len() == 0 || std.text.starts_with(resource.clone(), "<".clone()) || source.service == "color" || source.service == "blipflash" {
+                    return .Err(RpcError.invalid_params("source '${id}' (${source.service}) is a generator, not a media file".clone()))
+                }
+                if std.path.is_abs_in(std.path.host_flavor(), resource.clone()) {
+                    resource.clone()
+                } else {
+                    match source_dir.clone() {
+                        Option.Some(dir) => {
+                            let joined = std.path.join(dir.clone(), resource.clone())
+                            if file_exists(joined.clone()) {
+                                joined
+                            } else {
+                                let in_session = std.path.join(h.dir.clone(), resource.clone())
+                                if file_exists(in_session.clone()) { in_session } else { joined }
+                            }
+                        },
+                        Option.None => std.path.join(h.dir.clone(), resource.clone()),
+                    }
+                }
+            },
+        },
+        Option.None => match raw_path {
+            Option.Some(raw) => {
+                if std.path.is_abs_in(std.path.host_flavor(), raw.clone()) {
+                    raw.clone()
+                } else {
+                    let in_session = std.path.join(h.dir.clone(), raw.clone())
+                    if file_exists(in_session.clone()) {
+                        in_session
+                    } else {
+                        match source_dir.clone() {
+                            Option.Some(dir) => std.path.join(dir.clone(), raw.clone()),
+                            Option.None => in_session.clone(),
+                        }
+                    }
+                }
+            },
+            Option.None => return .Err(RpcError.invalid_params("media requests need a 'source_id' or 'path'".clone())),
+        },
+    }
+    if !file_exists(candidate.clone()) {
+        return .Err(RpcError.application("media file not found: ${candidate}".clone()))
+    }
+    .Ok(candidate)
+}
+
+fn project_fps(session: widevideo.host.session.Session) -> Result<f64, RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let status = match widevideo.host.session.Session.status(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let rate = status.profile.frame_rate.clone()
+    .Ok(rate.num.to_f64() / rate.den.to_f64())
+}
+
+fn length_frames_at(duration: Option<f64>, fps: f64) -> Option<i64> {
+    match duration {
+        Option.Some(d) => {
+            let n = std.f64.round(d * fps).to_i64()
+            if n > 0 { Option.Some(n) } else { Option.None }
+        },
+        Option.None => Option.None,
+    }
+}
+
+pub fn preview_frame(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Stdio,
+    widevideo.host.mlt_native.Kernel32,
+    widevideo.host.mlt_native.Mlt,
+    std.Unsafe,
+} {
+    let frame_value = match widevideo.host.codec.json_get(params.clone(), "frame".clone()) {
+        .Some(v) => v.clone(),
+        .None => return .Err(RpcError.invalid_params("preview.frame requires 'frame'".clone())),
+    }
+    let frame = match int_param(frame_value.clone(), "frame".clone()) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if frame < 0 {
+        return .Err(RpcError.invalid_params("'frame' must be non-negative".clone()))
+    }
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let status = match widevideo.host.session.Session.status(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let profile = status.profile.clone()
+    let width: u32 = match widevideo.host.codec.json_get(params.clone(), "width".clone()) {
+        .None => std.num.min(960u32, std.num.max(profile.width.clone(), 2u32)),
+        .Some(v) => {
+            if v.is_null() {
+                std.num.min(960u32, std.num.max(profile.width.clone(), 2u32))
+            } else {
+                let n = match int_param(v.clone(), "width".clone()) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if n < 32 || n > 1920 {
+                    return .Err(RpcError.invalid_params("'width' must be between 32 and 1920".clone()))
+                }
+                n.to_u32()
+            }
+        },
+    }
+    let height: u32 = match widevideo.host.codec.json_get(params.clone(), "height".clone()) {
+        .None => even_round(width.to_f64() * profile.height.to_f64() / std.num.max(profile.width.clone(), 1u32).to_f64()),
+        .Some(v) => {
+            if v.is_null() {
+                even_round(width.to_f64() * profile.height.to_f64() / std.num.max(profile.width.clone(), 1u32).to_f64())
+            } else {
+                let n = match int_param(v.clone(), "height".clone()) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if n < 32 || n > 1080 {
+                    return .Err(RpcError.invalid_params("'height' must be between 32 and 1080".clone()))
+                }
+                n.to_u32()
+            }
+        },
+    }
+    let working = widevideo.host.session.Session.working_path(session.clone())
+    let out_path = match trimmed_str(params.clone(), "out".clone()) {
+        Option.Some(out) => widevideo.host.control.resolve_output_path(h.dir.clone(), out.clone()),
+        Option.None => std.path.join(std.path.join(h.dir.clone(), "preview".clone()), "frame-${frame}.png".clone()),
+    }
+    let preview_xml: Option<str> = match widevideo.host.codec.json_get(params.clone(), "transaction".clone()) {
+        .None => Option.None,
+        .Some(value) => {
+            if value.is_null() {
+                Option.None
+            } else {
+                let tx = match widevideo.host.codec.transaction_from_json(value.clone()) {
+                    Option.Some(t) => t,
+                    Option.None => return .Err(RpcError.invalid_params("invalid 'transaction': missing or malformed field".clone())),
+                }
+                match widevideo.host.session.Session.preview_project_xml(session.clone(), tx.clone()) {
+                    .Ok(xml) => Option.Some(xml.clone()),
+                    .Err(err) => return .Err(rpc_error_from_host(err.clone())),
+                }
+            }
+        },
+    }
+    match preview_xml.clone() {
+        Option.None => {
+            match widevideo.host.session.Session.save(session.clone(), working.clone()) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+            }
+        },
+        Option.Some(_) => (),
+    }
+    let use_proxies: bool = match widevideo.host.codec.json_get(params.clone(), "proxies".clone()) {
+        .None => true,
+        .Some(v) => {
+            if v.is_null() {
+                true
+            } else {
+                match v.as_bool() {
+                    .Some(b) => b,
+                    .None => return .Err(RpcError.invalid_params("'proxies' must be a boolean".clone())),
+                }
+            }
+        },
+    }
+    let preview_dir = std.path.join(h.dir.clone(), "preview".clone())
+    match media_make_dir_all(preview_dir.clone()) {
+        .Ok(()) => (),
+        .Err(msg) => return .Err(RpcError.application("failed to create preview directory: ${msg}".clone())),
+    }
+    let raw_xml = match preview_xml {
+        Option.Some(xml) => xml.clone(),
+        Option.None => match media_read_text(working.clone()) {
+            .Ok(t) => t,
+            .Err(msg) => return .Err(RpcError.application("failed to read working project: ${msg}".clone())),
+        },
+    }
+    let windowed = match widevideo.host.render_xml.render_window_xml(raw_xml.clone(), frame, 1) {
+        .Ok(w) => w.clone(),
+        .Err(_) => raw_xml.clone(),
+    }
+    let used_proxies = false
+    let swapped_resources: u64 = 0
+    let render_xml = windowed.clone()
+    if use_proxies {
+        let proxy_list = widevideo.host.proxies.load_index(h.dir.clone())
+        if proxy_list.len() > 0 {
+            let swapped = widevideo.host.proxies.proxy_project_xml(render_xml.clone(), proxy_list.clone())
+            if swapped.1 > 0 {
+                render_xml = swapped.0.clone()
+                used_proxies = true
+                swapped_resources = swapped.1
+            }
+        }
+    }
+    let render_input = std.path.join(preview_dir.clone(), "still.kdenlive".clone())
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write(render_input.clone(), std.bytes.of_str(render_xml.clone()))?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match wrote {
+        .Ok(()) => (),
+        .Err(e) => return .Err(RpcError.application("failed to write preview project: ${e}".clone())),
+    }
+    let options = widevideo.host.media.FrameOptions.new(out_path.clone(), frame)
+    options.draft_size = Option.Some((width, height))
+    options.source_profile = Option.Some(profile.clone())
+    match media_parent(out_path.clone()) {
+        Option.Some(parent) => {
+            let _ = media_make_dir_all(parent.clone())
+        },
+        Option.None => (),
+    }
+    let staging = media_with_ext(out_path.clone(), "staging.png".clone())
+    options.out = staging.clone()
+    let result = match widevideo.host.media.render_frame_png(render_input.clone(), options.clone()) {
+        .Ok(r) => r.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let renamed: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename(staging.clone(), out_path.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match renamed {
+        .Ok(()) => (),
+        .Err(e) => return .Err(RpcError.application("failed to move preview still: ${e}".clone())),
+    }
+    result.output = out_path.clone()
+    let value = frame_result_to_json(result.clone())
+    let v1 = set_key(value, "used_proxies".clone(), jbool(used_proxies))
+    let v2 = set_key(v1, "swapped_resources".clone(), ju64(swapped_resources))
+    let v3 = set_key(v2, "width".clone(), ju64(width.to_u64()))
+    .Ok(set_key(v3, "height".clone(), ju64(height.to_u64())))
+}
+
+fn media_parent(path: str) -> Option<str> {
+    let out: Option<str> = try {
+        Option.Some(std.path.parent(path.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    out
+}
+
+pub fn media_scopes(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Stdio,
+    widevideo.host.mlt_native.Kernel32,
+    widevideo.host.mlt_native.Mlt,
+    std.Unsafe,
+} {
+    let frame: i64 = match widevideo.host.codec.json_get(params.clone(), "frame".clone()) {
+        .None => 0,
+        .Some(v) => {
+            if v.is_null() {
+                0
+            } else {
+                match int_param(v.clone(), "frame".clone()) {
+                    .Ok(n) => n,
+                    .Err(e) => return .Err(e.clone()),
+                }
+            }
+        },
+    }
+    if frame < 0 {
+        return .Err(RpcError.invalid_params("'frame' must be non-negative".clone()))
+    }
+    let width: u32 = match widevideo.host.codec.json_get(params.clone(), "width".clone()) {
+        .None => 480u32,
+        .Some(v) => {
+            if v.is_null() {
+                480u32
+            } else {
+                let n = match int_param(v.clone(), "width".clone()) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if n < 64 || n > 1920 {
+                    return .Err(RpcError.invalid_params("'width' must be between 64 and 1920".clone()))
+                }
+                n.to_u32()
+            }
+        },
+    }
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let status = match widevideo.host.session.Session.status(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let duration = std.num.max(status.duration_frames.clone(), 1i64)
+    if frame >= duration {
+        return .Err(RpcError.invalid_params("frame ${frame} is outside the project (0..${duration})".clone()))
+    }
+    let profile = status.profile.clone()
+    let height_u64 = std.num.max(
+        (width.to_u64() * profile.height.to_u64() + profile.width.to_u64() / 2) / std.num.max(profile.width.to_u64(), 1u64),
+        1u64,
+    )
+    let height = height_u64.to_u32()
+    let working = widevideo.host.session.Session.working_path(session.clone())
+    match widevideo.host.session.Session.save(session.clone(), working.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let preview_dir = std.path.join(h.dir.clone(), "preview".clone())
+    match media_make_dir_all(preview_dir.clone()) {
+        .Ok(()) => (),
+        .Err(msg) => return .Err(RpcError.application("failed to create preview directory: ${msg}".clone())),
+    }
+    let final_path = std.path.join(preview_dir.clone(), "scopes-frame.png".clone())
+    let staging = std.path.join(preview_dir.clone(), "scopes-frame.staging.png".clone())
+    let options = widevideo.host.media.FrameOptions {
+        out: staging.clone(),
+        frame: frame,
+        melt: Option.None,
+        width: Option.Some(width),
+        height: Option.Some(height),
+        draft_size: Option.None,
+        source_profile: Option.None,
+    }
+    let rendered = match widevideo.host.media.render_frame_png(working.clone(), options.clone()) {
+        .Ok(r) => r.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let renamed: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename(staging.clone(), final_path.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match renamed {
+        .Ok(()) => (),
+        .Err(e) => return .Err(RpcError.application("failed to move scope still: ${e}".clone())),
+    }
+    let report = match widevideo.host.scopes.scopes_from_png(final_path.clone(), Option.None) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let value = scope_report_to_json(report.clone())
+    let v1 = set_key(value, "frame".clone(), ji64(frame))
+    let v2 = set_key(v1, "output".clone(), jstr(final_path.clone()))
+    .Ok(set_key(v2, "render_ms".clone(), ju64(rendered.elapsed_ms)))
+}
+
+pub fn preview_playback(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Stdio,
+    widevideo.host.mlt_native.Kernel32,
+    widevideo.host.mlt_native.Mlt,
+    std.Unsafe,
+} {
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let status = match widevideo.host.session.Session.status(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let profile = status.profile.clone()
+    let start: i64 = match widevideo.host.codec.json_get(params.clone(), "start".clone()) {
+        .None => 0,
+        .Some(v) => {
+            if v.is_null() { 0 } else {
+                match int_param(v.clone(), "start".clone()) {
+                    .Ok(n) => n,
+                    .Err(e) => return .Err(e.clone()),
+                }
+            }
+        },
+    }
+    if start < 0 {
+        return .Err(RpcError.invalid_params("'start' must be non-negative".clone()))
+    }
+    if status.duration_frames > 0 && start >= status.duration_frames {
+        return .Err(RpcError.invalid_params("'start' is at or beyond the end of the project".clone()))
+    }
+    let default_frames = std.num.clamp(status.duration_frames - start, 1i64, 75i64)
+    let frames: i64 = match widevideo.host.codec.json_get(params.clone(), "frames".clone()) {
+        .None => default_frames,
+        .Some(v) => {
+            if v.is_null() { default_frames } else {
+                match int_param(v.clone(), "frames".clone()) {
+                    .Ok(n) => n,
+                    .Err(e) => return .Err(e.clone()),
+                }
+            }
+        },
+    }
+    if frames < 1 || frames > 1500 {
+        return .Err(RpcError.invalid_params("'frames' must be between 1 and 1500".clone()))
+    }
+    let width: u32 = match widevideo.host.codec.json_get(params.clone(), "width".clone()) {
+        .None => std.num.min(640u32, std.num.max(profile.width.clone(), 2u32)),
+        .Some(v) => {
+            if v.is_null() {
+                std.num.min(640u32, std.num.max(profile.width.clone(), 2u32))
+            } else {
+                let n = match int_param(v.clone(), "width".clone()) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if n < 32 || n > 1920 {
+                    return .Err(RpcError.invalid_params("'width' must be between 32 and 1920".clone()))
+                }
+                n.to_u32()
+            }
+        },
+    }
+    let height: u32 = match widevideo.host.codec.json_get(params.clone(), "height".clone()) {
+        .None => even_round(width.to_f64() * profile.height.to_f64() / std.num.max(profile.width.clone(), 1u32).to_f64()),
+        .Some(v) => {
+            if v.is_null() {
+                even_round(width.to_f64() * profile.height.to_f64() / std.num.max(profile.width.clone(), 1u32).to_f64())
+            } else {
+                let n = match int_param(v.clone(), "height".clone()) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if n < 32 || n > 1080 {
+                    return .Err(RpcError.invalid_params("'height' must be between 32 and 1080".clone()))
+                }
+                n.to_u32()
+            }
+        },
+    }
+    let audio: bool = match widevideo.host.codec.json_get(params.clone(), "audio".clone()) {
+        .None => true,
+        .Some(v) => {
+            if v.is_null() { true } else {
+                match v.as_bool() {
+                    .Some(b) => b,
+                    .None => return .Err(RpcError.invalid_params("'audio' must be a boolean".clone())),
+                }
+            }
+        },
+    }
+    let use_proxies: bool = match widevideo.host.codec.json_get(params.clone(), "proxies".clone()) {
+        .None => true,
+        .Some(v) => {
+            if v.is_null() { true } else {
+                match v.as_bool() {
+                    .Some(b) => b,
+                    .None => return .Err(RpcError.invalid_params("'proxies' must be a boolean".clone())),
+                }
+            }
+        },
+    }
+    let working = widevideo.host.session.Session.working_path(session.clone())
+    match widevideo.host.session.Session.save(session.clone(), working.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let preview_dir = std.path.join(h.dir.clone(), "preview".clone())
+    match media_make_dir_all(preview_dir.clone()) {
+        .Ok(()) => (),
+        .Err(msg) => return .Err(RpcError.application("failed to create preview dir: ${msg}".clone())),
+    }
+    let out_path = std.path.join(preview_dir.clone(), "playback.mp4".clone())
+    let staging = std.path.join(preview_dir.clone(), "playback.staging.mp4".clone())
+    let raw_xml = match media_read_text(working.clone()) {
+        .Ok(t) => t,
+        .Err(msg) => return .Err(RpcError.application("failed to read working project: ${msg}".clone())),
+    }
+    let render_xml = match widevideo.host.render_xml.render_window_xml(raw_xml.clone(), start, frames) {
+        .Ok(w) => w.clone(),
+        .Err(_) => raw_xml.clone(),
+    }
+    let used_proxies = false
+    let swapped: u64 = 0
+    if use_proxies {
+        let proxy_list = widevideo.host.proxies.load_index(h.dir.clone())
+        if proxy_list.len() > 0 {
+            let pair = widevideo.host.proxies.proxy_project_xml(render_xml.clone(), proxy_list.clone())
+            if pair.1 > 0 {
+                render_xml = pair.0.clone()
+                used_proxies = true
+                swapped = pair.1
+            }
+        }
+    }
+    let project_input = std.path.join(preview_dir.clone(), "playback.kdenlive".clone())
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write(project_input.clone(), std.bytes.of_str(render_xml.clone()))?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match wrote {
+        .Ok(()) => (),
+        .Err(e) => return .Err(RpcError.application("failed to write preview project: ${e}".clone())),
+    }
+    let options = widevideo.host.media.RenderOptions.new(staging.clone())
+    options.start = start
+    options.frames = frames
+    options.preset = "ultrafast".clone()
+    options.crf = 32
+    options.no_audio = !audio
+    options.faststart = true
+    options.draft_size = Option.Some((width, height))
+    options.source_profile = Option.Some(profile.clone())
+    let result = match widevideo.host.media.render_project(project_input.clone(), options.clone()) {
+        .Ok(r) => r.clone(),
+        .Err(e) => {
+            media_remove_quiet(staging.clone())
+            return .Err(rpc_error_from_host(e.clone()))
+        },
+    }
+    let rename_ok: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename(staging.clone(), out_path.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match rename_ok {
+        .Ok(()) => (),
+        .Err(_) => {
+            let copied: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Fs.copy_file(staging.clone(), out_path.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            match copied {
+                .Ok(_) => (),
+                .Err(e) => return .Err(RpcError.application("failed to place playback clip: ${e}".clone())),
+            }
+            media_remove_quiet(staging.clone())
+        },
+    }
+    let audio_levels: Option<widevideo.host.media.StereoLevels> = if audio {
+        let ffmpeg = widevideo.host.media.resolve_tool(Option.None, "WIDEVIDEO_FFMPEG".clone(), "ffmpeg.exe".clone(), "ffmpeg.exe".clone())
+        match widevideo.host.media.extract_audio_levels(ffmpeg.clone(), out_path.clone(), 24) {
+            .Ok(l) => Option.Some(l.clone()),
+            .Err(_) => Option.None,
+        }
+    } else {
+        Option.None
+    }
+    let has_audio_levels = audio_levels.is_some()
+    let event_entries: Vec<(str, std.json.Value)> = Vec.new()
+    event_entries.push(("out".clone(), jstr(out_path.clone())))
+    event_entries.push(("start".clone(), ji64(start)))
+    event_entries.push(("frames".clone(), ji64(frames)))
+    event_entries.push(("width".clone(), ju64(width.to_u64())))
+    event_entries.push(("height".clone(), ju64(height.to_u64())))
+    event_entries.push(("used_proxies".clone(), jbool(used_proxies)))
+    event_entries.push(("swapped_resources".clone(), ju64(swapped)))
+    event_entries.push(("has_audio_levels".clone(), jbool(has_audio_levels)))
+    event_entries.push(("elapsed_ms".clone(), ju64(result.elapsed_ms.clone())))
+    let _ = append_render_event(h.dir.clone(), "preview.playback".clone(), h.caller.actor.clone(), widevideo.host.codec.json_obj(event_entries))
+    let audio_json = match audio_levels {
+        Option.Some(levels) => stereo_levels_to_json(levels.clone()),
+        Option.None => std.json.Value.Null,
+    }
+    let duration_f = std.f64.round(
+        frames.to_f64() * profile.frame_rate.den.to_f64() * 1000.0 / std.num.max(profile.frame_rate.num.clone(), 1u32).to_f64(),
+    )
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("output".clone(), jstr(out_path.clone())))
+    entries.push(("start".clone(), ji64(start)))
+    entries.push(("frames".clone(), ji64(frames)))
+    entries.push(("end_inclusive".clone(), ji64(result.end_inclusive.clone())))
+    entries.push(("width".clone(), ju64(width.to_u64())))
+    entries.push(("height".clone(), ju64(height.to_u64())))
+    entries.push(("audio".clone(), jbool(audio)))
+    entries.push(("fps_num".clone(), ju64(profile.frame_rate.num.to_u64())))
+    entries.push(("fps_den".clone(), ju64(profile.frame_rate.den.to_u64())))
+    entries.push(("duration_ms".clone(), ji64(duration_f.to_i64())))
+    entries.push(("used_proxies".clone(), jbool(used_proxies)))
+    entries.push(("swapped_resources".clone(), ju64(swapped)))
+    entries.push(("audio_levels".clone(), audio_json))
+    entries.push(("output_bytes".clone(), ju64(result.output_bytes.clone())))
+    entries.push(("elapsed_ms".clone(), ju64(result.elapsed_ms.clone())))
+    .Ok(obj(entries))
+}
+
+pub fn preview_contact_sheet(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Stdio,
+    widevideo.host.mlt_native.Kernel32,
+    widevideo.host.mlt_native.Mlt,
+    std.Unsafe,
+} {
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let status = match widevideo.host.session.Session.status(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let duration = status.duration_frames.clone()
+    let profile = status.profile.clone()
+    let frames = match contact_sheet_frames(params.clone(), duration) {
+        .Ok(f) => f.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let provided_count = frames.len()
+    let raw_columns: u64 = match widevideo.host.codec.json_get(params.clone(), "columns".clone()) {
+        .None => std.f64.ceil(std.f64.sqrt(provided_count.to_f64())).to_u64(),
+        .Some(v) => {
+            if v.is_null() {
+                std.f64.ceil(std.f64.sqrt(provided_count.to_f64())).to_u64()
+            } else {
+                let n = match int_param(v.clone(), "columns".clone()) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if n < 1 || n > 16 {
+                    return .Err(RpcError.invalid_params("'columns' must be between 1 and 16".clone()))
+                }
+                n.to_u64()
+            }
+        },
+    }
+    let columns = std.num.min(raw_columns, provided_count)
+    let tile_width: u32 = match widevideo.host.codec.json_get(params.clone(), "tile_width".clone()) {
+        .None => 320u32,
+        .Some(v) => {
+            if v.is_null() {
+                320u32
+            } else {
+                let n = match int_param(v.clone(), "tile_width".clone()) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if n < 16 || n > 1920 {
+                    return .Err(RpcError.invalid_params("'tile_width' must be between 16 and 1920".clone()))
+                }
+                n.to_u32()
+            }
+        },
+    }
+    let default_tile_height = std.num.max(
+        (tile_width.to_u64() * profile.height.to_u64() + profile.width.to_u64() / 2) / profile.width.to_u64(),
+        1u64,
+    ).to_u32()
+    let tile_height: u32 = match widevideo.host.codec.json_get(params.clone(), "tile_height".clone()) {
+        .None => default_tile_height,
+        .Some(v) => {
+            if v.is_null() {
+                default_tile_height
+            } else {
+                let n = match int_param(v.clone(), "tile_height".clone()) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if n < 16 || n > 1080 {
+                    return .Err(RpcError.invalid_params("'tile_height' must be between 16 and 1080".clone()))
+                }
+                n.to_u32()
+            }
+        },
+    }
+    let out_path = match trimmed_str(params.clone(), "out".clone()) {
+        Option.Some(out) => widevideo.host.control.resolve_output_path(h.dir.clone(), out.clone()),
+        Option.None => std.path.join(
+            std.path.join(h.dir.clone(), "contact-sheets".clone()),
+            "sheet-${unix_millis()}-${std.sys.Process.pid()}.png".clone(),
+        ),
+    }
+    let working = widevideo.host.session.Session.working_path(session.clone())
+    match widevideo.host.session.Session.save(session.clone(), working.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let options = widevideo.host.media.ContactSheetOptions {
+        out: out_path.clone(),
+        frames: frames.clone(),
+        columns: columns,
+        tile_width: tile_width,
+        tile_height: tile_height,
+        melt: Option.None,
+        ffmpeg: Option.None,
+        ffprobe: Option.None,
+    }
+    let result = match widevideo.host.media.render_contact_sheet(working.clone(), options.clone()) {
+        .Ok(r) => r.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let event_entries: Vec<(str, std.json.Value)> = Vec.new()
+    event_entries.push(("out".clone(), jstr(result.output.clone())))
+    event_entries.push(("frames".clone(), i64_list_json(result.frames.clone())))
+    event_entries.push(("columns".clone(), ju64(result.columns.clone())))
+    event_entries.push(("rows".clone(), ju64(result.rows.clone())))
+    event_entries.push(("sheet_width".clone(), ju64(result.sheet_width.to_u64())))
+    event_entries.push(("sheet_height".clone(), ju64(result.sheet_height.to_u64())))
+    event_entries.push(("elapsed_ms".clone(), ju64(result.elapsed_ms.clone())))
+    let _ = append_render_event(h.dir.clone(), "render.contact_sheet".clone(), h.caller.actor.clone(), widevideo.host.codec.json_obj(event_entries))
+    .Ok(contact_sheet_result_to_json(result.clone()))
+}
+
+pub fn media_probe(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let path = match media_target(h.clone(), session.clone(), params.clone()) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let fps = match project_fps(session.clone()) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let ffprobe = widevideo.host.media.resolve_tool(Option.None, "WIDEVIDEO_FFPROBE".clone(), "ffprobe.exe".clone(), "ffprobe.exe".clone())
+    let summary = match widevideo.host.media.probe_media(ffprobe.clone(), path.clone()) {
+        .Ok(s) => s.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let length_frames = length_frames_at(summary.duration.clone(), fps.clone())
+    let summary_line = widevideo.host.media.MediaSummary.summary_line(summary.clone())
+    let value = media_summary_to_json(summary.clone())
+    let length_json = match length_frames {
+        Option.Some(n) => ji64(n),
+        Option.None => std.json.Value.Null,
+    }
+    let v1 = set_key(value, "path".clone(), jstr(path.clone()))
+    let v2 = set_key(v1, "summary_line".clone(), jstr(summary_line.clone()))
+    let v3 = set_key(v2, "length_frames".clone(), length_json)
+    .Ok(set_key(v3, "fps".clone(), jf64(std.f64.round(fps * 1000.0) / 1000.0)))
+}
+
+pub fn media_peaks(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let path = match media_target(h.clone(), session.clone(), params.clone()) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let buckets: u64 = match widevideo.host.codec.json_get(params.clone(), "buckets".clone()) {
+        .None => 200u64,
+        .Some(v) => {
+            if v.is_null() {
+                200u64
+            } else {
+                let n = match int_param(v.clone(), "buckets".clone()) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if n < 1 || n > widevideo.host.media.MAX_PEAK_BUCKETS.to_i64() {
+                    return .Err(RpcError.invalid_params("'buckets' must be between 1 and 4000".clone()))
+                }
+                n.to_u64()
+            }
+        },
+    }
+    let ffmpeg = widevideo.host.media.resolve_tool(Option.None, "WIDEVIDEO_FFMPEG".clone(), "ffmpeg.exe".clone(), "ffmpeg.exe".clone())
+    let peaks = match widevideo.host.media.extract_audio_peaks(ffmpeg.clone(), path.clone(), buckets) {
+        .Ok(p) => p.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    .Ok(audio_peaks_to_json(peaks.clone()))
+}
+
+pub fn media_analyze(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let path = match media_target(h.clone(), session.clone(), params.clone()) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let fps = match project_fps(session.clone()) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let options = widevideo.host.media.AnalyzeOptions.default()
+    match widevideo.host.codec.json_get(params.clone(), "silence_db".clone()) {
+        .Some(v) => {
+            if !v.is_null() {
+                let db = match float_param(v.clone(), "silence_db".clone()) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if !std.f64.is_finite(db) || db > 0.0 {
+                    return .Err(RpcError.invalid_params("'silence_db' must be a negative dB value".clone()))
+                }
+                options.noise_db = db
+            }
+        },
+        .None => (),
+    }
+    match widevideo.host.codec.json_get(params.clone(), "silence_min_s".clone()) {
+        .Some(v) => {
+            if !v.is_null() {
+                let secs = match float_param(v.clone(), "silence_min_s".clone()) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if !std.f64.is_finite(secs) || secs <= 0.0 {
+                    return .Err(RpcError.invalid_params("'silence_min_s' must be positive".clone()))
+                }
+                options.silence_min_s = secs
+            }
+        },
+        .None => (),
+    }
+    match widevideo.host.codec.json_get(params.clone(), "scene_threshold".clone()) {
+        .Some(v) => {
+            if !v.is_null() {
+                let threshold = match float_param(v.clone(), "scene_threshold".clone()) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if !std.f64.is_finite(threshold) || threshold < 0.0 || threshold > 1.0 {
+                    return .Err(RpcError.invalid_params("'scene_threshold' must be between 0 and 1".clone()))
+                }
+                options.scene_threshold = threshold
+            }
+        },
+        .None => (),
+    }
+    let ffmpeg = widevideo.host.media.resolve_tool(Option.None, "WIDEVIDEO_FFMPEG".clone(), "ffmpeg.exe".clone(), "ffmpeg.exe".clone())
+    let ffprobe = widevideo.host.media.resolve_tool(Option.None, "WIDEVIDEO_FFPROBE".clone(), "ffprobe.exe".clone(), "ffprobe.exe".clone())
+    let analysis = match widevideo.host.media.analyze_media(ffmpeg.clone(), ffprobe.clone(), path.clone(), options.clone()) {
+        .Ok(a) => a.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let length_frames = length_frames_at(analysis.summary.duration.clone(), fps.clone())
+    let length_json = match length_frames {
+        Option.Some(n) => ji64(n),
+        Option.None => std.json.Value.Null,
+    }
+    let value = media_analysis_to_json(analysis.clone())
+    let v1 = set_key(value, "fps".clone(), jf64(std.f64.round(fps * 1000.0) / 1000.0))
+    .Ok(set_key(v1, "length_frames".clone(), length_json))
+}
+
+pub fn media_thumbnail(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let source = match media_target(h.clone(), session.clone(), params.clone()) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let at_s: f64 = match widevideo.host.codec.json_get(params.clone(), "at_s".clone()) {
+        .None => 0.0,
+        .Some(v) => {
+            if v.is_null() { 0.0 } else {
+                match float_param(v.clone(), "at_s".clone()) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e.clone()),
+                }
+            }
+        },
+    }
+    if !std.f64.is_finite(at_s) || at_s < 0.0 {
+        return .Err(RpcError.invalid_params("'at_s' must be >= 0".clone()))
+    }
+    let max_width: u32 = match widevideo.host.codec.json_get(params.clone(), "max_width".clone()) {
+        .None => 160u32,
+        .Some(v) => {
+            if v.is_null() {
+                160u32
+            } else {
+                let n = match int_param(v.clone(), "max_width".clone()) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if n < 16 || n > 3840 {
+                    return .Err(RpcError.invalid_params("'max_width' must be between 16 and 3840".clone()))
+                }
+                n.to_u32()
+            }
+        },
+    }
+    let out_path = match trimmed_str(params.clone(), "out".clone()) {
+        Option.Some(out) => widevideo.host.control.resolve_output_path(h.dir.clone(), out.clone()),
+        Option.None => std.path.join(
+            std.path.join(h.dir.clone(), "thumbs".clone()),
+            "thumb-${unix_millis()}-${std.sys.Process.pid()}.png".clone(),
+        ),
+    }
+    let ffmpeg = widevideo.host.media.resolve_tool(Option.None, "WIDEVIDEO_FFMPEG".clone(), "ffmpeg.exe".clone(), "ffmpeg.exe".clone())
+    let staging = media_with_ext(out_path.clone(), "staging.png".clone())
+    let result = match widevideo.host.media.extract_thumbnail(ffmpeg.clone(), source.clone(), staging.clone(), at_s, max_width) {
+        .Ok(r) => r.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let renamed: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename(staging.clone(), out_path.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match renamed {
+        .Ok(()) => (),
+        .Err(e) => return .Err(RpcError.application("failed to move thumbnail: ${e}".clone())),
+    }
+    result.output = out_path.clone()
+    let event_entries: Vec<(str, std.json.Value)> = Vec.new()
+    event_entries.push(("source".clone(), jstr(result.source.clone())))
+    event_entries.push(("out".clone(), jstr(result.output.clone())))
+    event_entries.push(("at_s".clone(), jf64(result.at_s)))
+    event_entries.push(("max_width".clone(), ju64(result.max_width.to_u64())))
+    event_entries.push(("bytes".clone(), ju64(result.bytes.clone())))
+    event_entries.push(("elapsed_ms".clone(), ju64(result.elapsed_ms.clone())))
+    let _ = append_render_event(h.dir.clone(), "media.thumbnail".clone(), h.caller.actor.clone(), widevideo.host.codec.json_obj(event_entries))
+    .Ok(thumbnail_result_to_json(result.clone()))
+}
+
+pub fn media_proxies(h: Host) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let status = match widevideo.host.session.Session.status(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let source_dir = widevideo.host.session.Session.source_dir(session.clone())
+    let records = widevideo.host.proxies.load_index(h.dir.clone())
+    let sources_json: Vec<std.json.Value> = Vec.new()
+    let ready: u64 = 0
+    let stale: u64 = 0
+    let missing: u64 = 0
+    for i in 0..status.sources.len() {
+        let source = status.sources[i].clone()
+        let candidate = widevideo.host.proxies.is_proxy_candidate(source.resource.clone())
+        let original = resolve_bin_resource(source_dir.clone(), h.dir.clone(), source.resource.clone())
+        let record: Option<widevideo.host.proxies.ProxyRecord> = {
+            let found: Option<widevideo.host.proxies.ProxyRecord> = Option.None
+            for j in 0..records.len() {
+                if found.is_none() && records[j].source_id == source.id && records[j].resource == source.resource {
+                    found = Option.Some(records[j].clone())
+                }
+            }
+            found
+        }
+        let freshness: Option<widevideo.host.proxies.ProxyFreshness> = match record.clone() {
+            Option.Some(r) => Option.Some(widevideo.host.proxies.record_freshness(r.clone(), original.clone())),
+            Option.None => Option.None,
+        }
+        let proxy_ready = false
+        let proxy_stale = false
+        let proxy_status: str = "none".clone()
+        match freshness.clone() {
+            Option.Some(f) => match f {
+                widevideo.host.proxies.ProxyFreshness.Fresh => {
+                    proxy_ready = true
+                    proxy_stale = false
+                    proxy_status = "ready".clone()
+                },
+                widevideo.host.proxies.ProxyFreshness.Stale => {
+                    proxy_ready = true
+                    proxy_stale = true
+                    proxy_status = "stale".clone()
+                },
+                _ => {
+                    proxy_ready = false
+                    proxy_stale = false
+                    proxy_status = if candidate { "missing".clone() } else { "none".clone() }
+                },
+            },
+            Option.None => {
+                proxy_ready = false
+                proxy_stale = false
+                proxy_status = if candidate { "missing".clone() } else { "none".clone() }
+            },
+        }
+        let original_exists = file_exists(original.clone())
+        if proxy_ready && !proxy_stale {
+            ready += 1
+        } else if proxy_stale {
+            stale += 1
+        } else if candidate && original_exists {
+            missing += 1
+        }
+        let original_bytes: u64 = try {
+            std.sys.Fs.stat(original.clone())?.len
+        } catch {
+            _ => 0,
+        }
+        let caption = match source.caption.clone() {
+            Option.Some(c) => c.clone(),
+            Option.None => source.id.clone(),
+        }
+        let proxy_json = match record.clone() {
+            Option.Some(r) => widevideo.host.proxies.proxy_record_to_json(r.clone()),
+            Option.None => std.json.Value.Null,
+        }
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("source_id".clone(), jstr(source.id.clone())))
+        entries.push(("caption".clone(), jstr(caption.clone())))
+        entries.push(("resource".clone(), jstr(source.resource.clone())))
+        entries.push(("original".clone(), jstr(original.clone())))
+        entries.push(("candidate".clone(), jbool(candidate)))
+        entries.push(("exists".clone(), jbool(original_exists)))
+        entries.push(("original_bytes".clone(), ju64(original_bytes)))
+        entries.push(("proxy".clone(), proxy_json))
+        entries.push(("proxy_ready".clone(), jbool(proxy_ready)))
+        entries.push(("proxy_fresh".clone(), jbool(proxy_ready && !proxy_stale)))
+        entries.push(("proxy_stale".clone(), jbool(proxy_stale)))
+        entries.push(("proxy_status".clone(), jstr(proxy_status.clone())))
+        sources_json.push(obj(entries))
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("proxy_dir".clone(), jstr(widevideo.host.proxies.proxy_dir(h.dir.clone()))))
+    entries.push(("sources".clone(), widevideo.host.codec.json_list(sources_json.clone())))
+    entries.push(("proxies".clone(), widevideo.host.proxies.proxies_json(records.clone())))
+    entries.push(("ready".clone(), ju64(ready)))
+    entries.push(("stale".clone(), ju64(stale)))
+    entries.push(("missing".clone(), ju64(missing)))
+    .Ok(obj(entries))
+}
+
+fn proxy_record_eq(a: widevideo.host.proxies.ProxyRecord, b: widevideo.host.proxies.ProxyRecord) -> bool {
+    a.source_id == b.source_id
+        && a.resource == b.resource
+        && a.proxy == b.proxy
+        && a.target_height == b.target_height
+        && a.width == b.width
+        && a.height == b.height
+        && a.original_bytes == b.original_bytes
+        && a.original_mtime_ns == b.original_mtime_ns
+        && a.proxy_bytes == b.proxy_bytes
+        && a.generated_at == b.generated_at
+}
+
+pub fn media_proxy(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let source_id = match required_str(params.clone(), "source_id".clone(), "media.proxy".clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let state = match widevideo.host.session.Session.state(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let project = widevideo.core.Engine.project(state.engine.clone())
+    let found: Option<widevideo.core.Source> = Option.None
+    for i in 0..project.bin.len() {
+        if found.is_none() && project.bin[i].id == source_id {
+            found = Option.Some(project.bin[i].clone())
+        }
+    }
+    let source = match found {
+        Option.Some(s) => s,
+        Option.None => return .Err(RpcError.invalid_params("unknown source_id '${source_id}'".clone())),
+    }
+    let original = match media_target(h.clone(), session.clone(), params.clone()) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let explicit_height: Option<u32> = match widevideo.host.codec.json_get(params.clone(), "height".clone()) {
+        .None => Option.None,
+        .Some(v) => {
+            if v.is_null() {
+                Option.None
+            } else {
+                let n = match int_param(v.clone(), "height".clone()) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if n < 64 || n > 2160 {
+                    return .Err(RpcError.invalid_params("'height' must be between 64 and 2160".clone()))
+                }
+                Option.Some(n.to_u32())
+            }
+        },
+    }
+    let force: bool = match widevideo.host.codec.json_get(params.clone(), "force".clone()) {
+        .None => false,
+        .Some(v) => {
+            if v.is_null() { false } else {
+                match v.as_bool() {
+                    .Some(b) => b,
+                    .None => return .Err(RpcError.invalid_params("'force' must be a boolean".clone())),
+                }
+            }
+        },
+    }
+    let records = widevideo.host.proxies.load_index(h.dir.clone())
+    let now = unix_millis() / 1000
+    let build = match widevideo.host.proxies.build_proxy(
+        h.dir.clone(),
+        source.id.clone(),
+        source.resource.clone(),
+        original.clone(),
+        explicit_height.clone(),
+        force,
+        records.clone(),
+        now,
+    ) {
+        .Ok(b) => b.clone(),
+        .Err(msg) => return .Err(RpcError.application(msg.clone())),
+    }
+    let reused = if build.replaced_existing {
+        false
+    } else {
+        let contains = false
+        for i in 0..records.len() {
+            if proxy_record_eq(records[i].clone(), build.record.clone()) {
+                contains = true
+            }
+        }
+        contains
+    }
+    let fresh: Vec<widevideo.host.proxies.ProxyRecord> = Vec.new()
+    fresh.push(build.record.clone())
+    widevideo.host.proxies.merge_records(mut records, fresh.clone())
+    match widevideo.host.proxies.save_index(h.dir.clone(), records.clone()) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let event_entries: Vec<(str, std.json.Value)> = Vec.new()
+    event_entries.push(("source_id".clone(), jstr(source.id.clone())))
+    event_entries.push(("proxy".clone(), jstr(build.record.proxy.clone())))
+    event_entries.push(("height".clone(), ju64(build.record.height.to_u64())))
+    event_entries.push(("reused".clone(), jbool(reused)))
+    event_entries.push(("proxy_bytes".clone(), ju64(build.record.proxy_bytes.clone())))
+    let _ = append_render_event(h.dir.clone(), "media.proxy".clone(), h.caller.actor.clone(), widevideo.host.codec.json_obj(event_entries))
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("source_id".clone(), jstr(source.id.clone())))
+    entries.push(("resource".clone(), jstr(source.resource.clone())))
+    entries.push(("proxy".clone(), jstr(build.record.proxy.clone())))
+    entries.push(("width".clone(), ju64(build.record.width.to_u64())))
+    entries.push(("height".clone(), ju64(build.record.height.to_u64())))
+    entries.push(("target_height".clone(), ju64(build.record.target_height.to_u64())))
+    entries.push(("original_bytes".clone(), ju64(build.record.original_bytes.clone())))
+    entries.push(("proxy_bytes".clone(), ju64(build.record.proxy_bytes.clone())))
+    entries.push(("reused".clone(), jbool(reused)))
+    entries.push(("replaced".clone(), jbool(build.replaced_existing)))
+    entries.push(("record".clone(), widevideo.host.proxies.proxy_record_to_json(build.record.clone())))
+    .Ok(obj(entries))
+}
+
+pub fn media_proxy_delete(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let source_id = match required_str(params.clone(), "source_id".clone(), "media.proxy.delete".clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let state = match widevideo.host.session.Session.state(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let project = widevideo.core.Engine.project(state.engine.clone())
+    let found: Option<widevideo.core.Source> = Option.None
+    for i in 0..project.bin.len() {
+        if found.is_none() && project.bin[i].id == source_id {
+            found = Option.Some(project.bin[i].clone())
+        }
+    }
+    let source = match found {
+        Option.Some(s) => s,
+        Option.None => return .Err(RpcError.invalid_params("unknown source_id '${source_id}'".clone())),
+    }
+    let records = widevideo.host.proxies.load_index(h.dir.clone())
+    let removal = widevideo.host.proxies.delete_proxies(h.dir.clone(), source.id.clone(), mut records)
+    let deleted = removal.removed_records > 0 || removal.removed_files.len() > 0
+    if deleted {
+        match widevideo.host.proxies.save_index(h.dir.clone(), records.clone()) {
+            .Ok(()) => (),
+            .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+        }
+        let event_entries: Vec<(str, std.json.Value)> = Vec.new()
+        event_entries.push(("source_id".clone(), jstr(source.id.clone())))
+        event_entries.push(("removed_records".clone(), ju64(removal.removed_records.clone())))
+        event_entries.push(("removed_files".clone(), ju64(removal.removed_files.len())))
+        event_entries.push(("freed_bytes".clone(), ju64(removal.freed_bytes.clone())))
+        let _ = append_render_event(h.dir.clone(), "media.proxy_deleted".clone(), h.caller.actor.clone(), widevideo.host.codec.json_obj(event_entries))
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("source_id".clone(), jstr(source.id.clone())))
+    entries.push(("resource".clone(), jstr(source.resource.clone())))
+    entries.push(("deleted".clone(), jbool(deleted)))
+    entries.push(("removed_records".clone(), ju64(removal.removed_records.clone())))
+    entries.push(("removed_files".clone(), str_list_json(removal.removed_files.clone())))
+    entries.push(("freed_bytes".clone(), ju64(removal.freed_bytes.clone())))
+    .Ok(obj(entries))
+}

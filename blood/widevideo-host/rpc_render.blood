@@ -1,0 +1,1549 @@
+namespace widevideo.host.rpc
+
+// Render presets, queue and encode RPC handlers. Mirrors the render section
+// of crates/widevideo-host/src/rpc.rs.
+
+struct PlannedRender {
+    out_path: str
+    format: widevideo.host.media.RenderFormat
+    preset_id: Option<str>
+    preset: str
+    crf: u32
+    no_audio: bool
+    start: i64
+    frames: i64
+    faststart: bool
+    draft_dims: Option<(u32, u32)>
+    proxies: bool
+}
+
+struct QueuedRender {
+    job_id: str
+    snapshot: str
+    revision: Option<u64>
+    plan: widevideo.host.jobs.PinnedRenderPlan
+    profile: widevideo.core.Profile
+}
+
+// ---------------------------------------------------------------------------
+// Helpers.
+
+fn render_remove_key(v: std.json.Value, key: str) -> std.json.Value {
+    match v.clone() {
+        .Object { keys, values } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            for i in 0..keys.len() {
+                if keys[i] != key {
+                    entries.push((keys[i].clone(), values[i].clone()))
+                }
+            }
+            widevideo.host.codec.json_obj(entries)
+        },
+        _ => v.clone(),
+    }
+}
+
+fn render_file_name(path: str) -> str {
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            cut = i + 1
+        }
+        i += 1
+    }
+    let name = path[cut..path.len()].clone()
+    if name.len() == 0 {
+        path.clone()
+    } else {
+        name
+    }
+}
+
+fn render_default_label(out_path: str, start: i64, frames: i64) -> str {
+    let name = render_file_name(out_path.clone())
+    "${name} (${start}+${frames})".clone()
+}
+
+fn render_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let out: bool = try {
+        let info = std.sys.Fs.stat(path.clone())?
+        info.kind == std.sys.FileKind.File
+    } catch {
+        _ => false,
+    }
+    out
+}
+
+fn render_unix_nanos() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        0
+    } else {
+        ns.to_u64()
+    }
+}
+
+fn render_revision_label(revision: Option<u64>) -> str {
+    match revision {
+        Option.Some(r) => "${r}".clone(),
+        Option.None => "?".clone(),
+    }
+}
+
+fn render_plain_file_name(reference: str) -> bool {
+    if std.text.trim(reference.clone()).len() == 0 {
+        return false
+    }
+    if reference == "." || reference == ".." {
+        return false
+    }
+    for i in 0..reference.len() {
+        let b = reference.byte(i)
+        if b == 47 || b == 92 || b == 58 {
+            return false
+        }
+    }
+    true
+}
+
+fn render_is_draft_preset(preset_id: Option<str>) -> bool {
+    match preset_id {
+        Option.Some(id) => id == "mp4_h264_draft",
+        Option.None => false,
+    }
+}
+
+fn render_format_from_preset(preset: Option<widevideo.host.jobs.RenderPreset>) -> widevideo.host.media.RenderFormat {
+    match preset {
+        Option.Some(p) => match widevideo.host.media.RenderFormat.parse(p.format.clone()) {
+            Option.Some(f) => f,
+            Option.None => widevideo.host.media.RenderFormat.Mp4,
+        },
+        Option.None => widevideo.host.media.RenderFormat.Mp4,
+    }
+}
+
+fn render_default_out(
+    h: Host,
+    is_draft: bool,
+    format: widevideo.host.media.RenderFormat,
+) -> Result<str, RpcError> needs { std.sys.Clock, std.sys.Process } {
+    if !is_draft {
+        return .Err(RpcError.invalid_params("render.start requires a non-empty 'out' path".clone()))
+    }
+    let ms = unix_millis()
+    let pid = std.sys.Process.pid()
+    let name = if format == widevideo.host.media.RenderFormat.PngSequence {
+        "draft-${ms}-${pid}-frame-%05d.png".clone()
+    } else {
+        "draft-${ms}-${pid}.mp4".clone()
+    }
+    let dir = std.path.join(h.dir.clone(), "drafts".clone())
+    .Ok(std.path.join(dir, name))
+}
+
+fn render_draft_frames(
+    status: widevideo.host.session.SessionStatus,
+    start: i64,
+) -> Result<i64, RpcError> {
+    let remaining = status.duration_frames - start
+    let rem = if remaining < 0 {
+        0
+    } else {
+        remaining
+    }
+    if rem == 0 {
+        return .Err(RpcError.invalid_params("'start' is at or beyond the end of the project".clone()))
+    }
+    let limit: i64 = 75
+    if rem < limit {
+        .Ok(rem)
+    } else {
+        .Ok(limit)
+    }
+}
+
+fn render_jobs_json(items: Vec<widevideo.host.jobs.RenderJob>) -> std.json.Value {
+    let values: Vec<std.json.Value> = Vec.new()
+    for i in 0..items.len() {
+        values.push(render_job_to_json(items[i].clone()))
+    }
+    widevideo.host.codec.json_list(values)
+}
+
+fn render_job_queue_payload(job: widevideo.host.jobs.RenderJob) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("job".clone(), jstr(job.id.clone())))
+    entries.push(("out".clone(), jstr(job.out.clone())))
+    entries.push(("format".clone(), jstr(job.format.clone())))
+    entries.push(("start".clone(), ji64(job.start)))
+    entries.push(("frames".clone(), ji64(job.frames)))
+    entries.push(("revision".clone(), opt_u64_json(job.revision.clone())))
+    entries.push(("snapshot".clone(), opt_str_json(job.snapshot.clone())))
+    obj(entries)
+}
+
+fn render_progress_payload(
+    method: str,
+    out: str,
+    start: i64,
+    frames: i64,
+    progress: widevideo.host.media.RenderProgress,
+) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("method".clone(), jstr(method.clone())))
+    entries.push(("out".clone(), jstr(out.clone())))
+    entries.push(("start".clone(), ji64(start)))
+    entries.push(("frames".clone(), ji64(frames)))
+    entries.push(("frames_done".clone(), ji64(progress.frames_done)))
+    entries.push(("frames_total".clone(), ji64(progress.frames_total)))
+    entries.push(("percent".clone(), ju64(progress.percent.to_u64())))
+    entries.push(("queued".clone(), jbool(false)))
+    obj(entries)
+}
+
+fn render_fail_stale(h: Host) -> Result<(), RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let failed = match widevideo.host.jobs.fail_stale_running(h.dir.clone()) {
+        .Ok(list) => list.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    for i in 0..failed.len() {
+        let job = failed[i].clone()
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("job".clone(), jstr(job.id.clone())))
+        entries.push(("status".clone(), jstr(job.status.clone())))
+        entries.push(("out".clone(), jstr(job.out.clone())))
+        entries.push(("revision".clone(), opt_u64_json(job.revision.clone())))
+        entries.push(("error".clone(), opt_str_json(job.error.clone())))
+        let _ = append_render_event(
+            h.dir.clone(),
+            "render.job_failed".clone(),
+            h.caller.actor.clone(),
+            obj(entries),
+        )
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Presets.
+
+pub fn render_presets(h: Host) -> Result<std.json.Value, RpcError> {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("presets".clone(), render_presets_to_json(widevideo.host.jobs.presets())))
+    .Ok(obj(entries))
+}
+
+// ---------------------------------------------------------------------------
+// Parameter normalisation.
+
+fn normalise_render_params(
+    h: Host,
+    status: widevideo.host.session.SessionStatus,
+    method: str,
+    params: std.json.Value,
+) -> Result<PlannedRender, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let is_draft = method == "render.draft"
+    let preset_id = trimmed_str(params.clone(), "preset_id".clone())
+    let preset: Option<widevideo.host.jobs.RenderPreset> = match preset_id.clone() {
+        Option.Some(id) => match widevideo.host.jobs.find_preset(id.clone()) {
+            Option.Some(p) => Option.Some(p.clone()),
+            Option.None => return .Err(RpcError.invalid_params("unknown render preset '${id}'".clone())),
+        },
+        Option.None => Option.None,
+    }
+    let format: widevideo.host.media.RenderFormat = match widevideo.host.codec.json_get(params.clone(), "format".clone()) {
+        Option.Some(v) => match v.as_str() {
+            Option.Some(raw) => {
+                let t = std.text.trim(raw.clone())
+                if t.len() > 0 {
+                    match widevideo.host.media.RenderFormat.parse(t.clone()) {
+                        Option.Some(f) => f,
+                        Option.None => return .Err(RpcError.invalid_params("unknown render format '${t}'".clone())),
+                    }
+                } else {
+                    render_format_from_preset(preset.clone())
+                }
+            },
+            Option.None => render_format_from_preset(preset.clone()),
+        },
+        Option.None => render_format_from_preset(preset.clone()),
+    }
+    let out_path: str = match widevideo.host.codec.json_get(params.clone(), "out".clone()) {
+        Option.Some(v) => match v.as_str() {
+            Option.Some(raw) => {
+                let t = std.text.trim(raw.clone())
+                if t.len() > 0 {
+                    widevideo.host.control.resolve_output_path(h.dir.clone(), t.clone())
+                } else {
+                    return .Err(RpcError.invalid_params("'out' must not be empty".clone()))
+                }
+            },
+            Option.None => match render_default_out(h.clone(), is_draft, format.clone()) {
+                .Ok(p) => p.clone(),
+                .Err(e) => return .Err(e.clone()),
+            },
+        },
+        Option.None => match render_default_out(h.clone(), is_draft, format.clone()) {
+            .Ok(p) => p.clone(),
+            .Err(e) => return .Err(e.clone()),
+        },
+    }
+    let start: i64 = match widevideo.host.codec.json_get(params.clone(), "start".clone()) {
+        Option.None => 0,
+        Option.Some(v) => {
+            if v.is_null() {
+                0
+            } else {
+                match int_param(v.clone(), "start".clone()) {
+                    .Ok(n) => n,
+                    .Err(e) => return .Err(e.clone()),
+                }
+            }
+        },
+    }
+    if start < 0 {
+        return .Err(RpcError.invalid_params("'start' must be non-negative".clone()))
+    }
+    let frames: i64 = match widevideo.host.codec.json_get(params.clone(), "frames".clone()) {
+        Option.None => if is_draft {
+            match render_draft_frames(status.clone(), start) {
+                .Ok(n) => n,
+                .Err(e) => return .Err(e.clone()),
+            }
+        } else {
+            25
+        },
+        Option.Some(v) => {
+            if v.is_null() {
+                if is_draft {
+                    match render_draft_frames(status.clone(), start) {
+                        .Ok(n) => n,
+                        .Err(e) => return .Err(e.clone()),
+                    }
+                } else {
+                    25
+                }
+            } else {
+                match int_param(v.clone(), "frames".clone()) {
+                    .Ok(n) => n,
+                    .Err(e) => return .Err(e.clone()),
+                }
+            }
+        },
+    }
+    if frames < 1 {
+        return .Err(RpcError.invalid_params("'frames' must be at least 1".clone()))
+    }
+    let preset_raw: Option<str> = match widevideo.host.codec.json_get(params.clone(), "preset".clone()) {
+        Option.Some(v) => match v.as_str() {
+            Option.Some(s) => {
+                let t = std.text.trim(s.clone())
+                if t.len() > 0 {
+                    Option.Some(t.clone())
+                } else {
+                    Option.None
+                }
+            },
+            Option.None => Option.None,
+        },
+        Option.None => Option.None,
+    }
+    let x264_preset: str = match preset_raw {
+        Option.Some(p) => p.clone(),
+        Option.None => match preset.clone() {
+            Option.Some(p) => p.preset.clone(),
+            Option.None => "ultrafast".clone(),
+        },
+    }
+    let default_crf: u32 = if is_draft { 32 } else { 28 }
+    let crf: u32 = match widevideo.host.codec.json_get(params.clone(), "crf".clone()) {
+        Option.None => match preset.clone() {
+            Option.Some(p) => p.crf,
+            Option.None => default_crf,
+        },
+        Option.Some(v) => {
+            if v.is_null() {
+                match preset.clone() {
+                    Option.Some(p) => p.crf,
+                    Option.None => default_crf,
+                }
+            } else {
+                let n = match int_param(v.clone(), "crf".clone()) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if n < 0 || n > 51 {
+                    return .Err(RpcError.invalid_params("'crf' must be between 0 and 51".clone()))
+                }
+                n.to_u32()
+            }
+        },
+    }
+    let no_audio: bool = match widevideo.host.codec.json_get(params.clone(), "no_audio".clone()) {
+        Option.Some(v) => match v.as_bool() {
+            Option.Some(b) => b,
+            Option.None => return .Err(RpcError.invalid_params("'no_audio' must be a boolean".clone())),
+        },
+        Option.None => match preset.clone() {
+            Option.Some(p) => !p.audio || format == widevideo.host.media.RenderFormat.PngSequence,
+            Option.None => is_draft || format == widevideo.host.media.RenderFormat.PngSequence,
+        },
+    }
+    let draft_dims: Option<(u32, u32)> = if is_draft {
+        match draft_dimensions(status.profile.clone(), params.clone()) {
+            .Ok(pair) => Option.Some(pair.clone()),
+            .Err(e) => return .Err(e.clone()),
+        }
+    } else {
+        Option.None
+    }
+    let proxies: bool = match widevideo.host.codec.json_get(params.clone(), "proxies".clone()) {
+        Option.None => is_draft || render_is_draft_preset(preset_id.clone()),
+        Option.Some(v) => {
+            if v.is_null() {
+                is_draft || render_is_draft_preset(preset_id.clone())
+            } else {
+                match v.as_bool() {
+                    Option.Some(b) => b,
+                    Option.None => return .Err(RpcError.invalid_params("'proxies' must be a boolean".clone())),
+                }
+            }
+        },
+    }
+    let faststart: bool = match widevideo.host.codec.json_get(params.clone(), "faststart".clone()) {
+        Option.Some(v) => match v.as_bool() {
+            Option.Some(b) => b,
+            Option.None => return .Err(RpcError.invalid_params("'faststart' must be a boolean".clone())),
+        },
+        Option.None => match preset.clone() {
+            Option.Some(p) => p.faststart,
+            Option.None => true,
+        },
+    }
+    .Ok(PlannedRender {
+        out_path: out_path.clone(),
+        format: format.clone(),
+        preset_id: preset_id.clone(),
+        preset: x264_preset.clone(),
+        crf: crf,
+        no_audio: no_audio,
+        start: start,
+        frames: frames,
+        faststart: faststart,
+        draft_dims: draft_dims.clone(),
+        proxies: proxies,
+    })
+}
+
+fn planned_from_pinned(plan: widevideo.host.jobs.PinnedRenderPlan) -> Result<PlannedRender, RpcError> {
+    let format = match widevideo.host.media.RenderFormat.parse(plan.format.clone()) {
+        Option.Some(f) => f,
+        Option.None => return .Err(RpcError.application(
+            "queued render plan has unknown format '${plan.format}'; refusing to render".clone(),
+        )),
+    }
+    let draft_dims: Option<(u32, u32)> = match plan.draft_width.clone() {
+        Option.Some(w) => match plan.draft_height.clone() {
+            Option.Some(h) => Option.Some((w, h)),
+            Option.None => return .Err(RpcError.application(
+                "queued render plan has incomplete draft dimensions; refusing to render".clone(),
+            )),
+        },
+        Option.None => match plan.draft_height.clone() {
+            Option.Some(_) => return .Err(RpcError.application(
+                "queued render plan has incomplete draft dimensions; refusing to render".clone(),
+            )),
+            Option.None => Option.None,
+        },
+    }
+    .Ok(PlannedRender {
+        out_path: plan.out.clone(),
+        format: format,
+        preset_id: plan.preset_id.clone(),
+        preset: plan.preset.clone(),
+        crf: plan.crf,
+        no_audio: plan.no_audio,
+        start: plan.start,
+        frames: plan.frames,
+        faststart: plan.faststart,
+        draft_dims: draft_dims,
+        proxies: plan.proxies,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Enqueue / update / duplicate / move.
+
+fn prepare_new_job(
+    h: Host,
+    session: widevideo.host.session.Session,
+    status: widevideo.host.session.SessionStatus,
+    params: std.json.Value,
+) -> Result<widevideo.host.jobs.NewJob, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let method = "render.start"
+    let planned = match normalise_render_params(h.clone(), status.clone(), method.clone(), params.clone()) {
+        .Ok(p) => p.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let out_path = planned.out_path.clone()
+    let format = planned.format.clone()
+    let preset_id = planned.preset_id.clone()
+    let start = planned.start
+    let frames = planned.frames
+    let normalised: std.json.Value = params.clone()
+    if normalised.is_object() {
+        normalised = set_key(normalised.clone(), "out".clone(), jstr(out_path.clone()))
+        normalised = set_key(normalised.clone(), "format".clone(), jstr(widevideo.host.media.RenderFormat.as_str(format.clone())))
+        normalised = set_key(normalised.clone(), "preset".clone(), jstr(planned.preset.clone()))
+        normalised = set_key(normalised.clone(), "crf".clone(), ju64(planned.crf.to_u64()))
+        normalised = set_key(normalised.clone(), "no_audio".clone(), jbool(planned.no_audio))
+        normalised = set_key(normalised.clone(), "start".clone(), ji64(start))
+        normalised = set_key(normalised.clone(), "frames".clone(), ji64(frames))
+        normalised = set_key(normalised.clone(), "faststart".clone(), jbool(planned.faststart))
+        match planned.draft_dims.clone() {
+            Option.Some(dims) => {
+                normalised = set_key(normalised.clone(), "width".clone(), ju64(dims.0.to_u64()))
+                normalised = set_key(normalised.clone(), "height".clone(), ju64(dims.1.to_u64()))
+            },
+            Option.None => (),
+        }
+        normalised = set_key(normalised.clone(), "proxies".clone(), jbool(planned.proxies))
+        match preset_id.clone() {
+            Option.Some(id) => {
+                normalised = set_key(normalised.clone(), "preset_id".clone(), jstr(id.clone()))
+            },
+            Option.None => {
+                normalised = render_remove_key(normalised.clone(), "preset_id".clone())
+            },
+        }
+    }
+    let label_raw: Option<str> = match widevideo.host.codec.json_get(params.clone(), "label".clone()) {
+        Option.Some(v) => match v.as_str() {
+            Option.Some(s) => {
+                let t = std.text.trim(s.clone())
+                if t.len() > 0 {
+                    Option.Some(t.clone())
+                } else {
+                    Option.None
+                }
+            },
+            Option.None => Option.None,
+        },
+        Option.None => Option.None,
+    }
+    let label = match label_raw {
+        Option.Some(l) => l.clone(),
+        Option.None => render_default_label(out_path.clone(), start, frames),
+    }
+    let snapped: (u64, str) = match widevideo.host.session.Session.create_render_snapshot(session.clone()) {
+        .Ok(pair) => pair.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let revision = snapped.0
+    let snapshot = snapped.1.clone()
+    let format_text = widevideo.host.media.RenderFormat.as_str(format.clone())
+    let plan = widevideo.host.jobs.PinnedRenderPlan {
+        out: out_path.clone(),
+        format: format_text.clone(),
+        preset_id: preset_id.clone(),
+        preset: planned.preset.clone(),
+        crf: planned.crf,
+        no_audio: planned.no_audio,
+        start: planned.start,
+        frames: planned.frames,
+        faststart: planned.faststart,
+        draft_width: match planned.draft_dims.clone() {
+            Option.Some(dims) => Option.Some(dims.0),
+            Option.None => Option.None,
+        },
+        draft_height: match planned.draft_dims.clone() {
+            Option.Some(dims) => Option.Some(dims.1),
+            Option.None => Option.None,
+        },
+        proxies: planned.proxies,
+    }
+    .Ok(widevideo.host.jobs.NewJob {
+        method: "render.start".clone(),
+        label: label.clone(),
+        params: normalised.clone(),
+        out: out_path.clone(),
+        format: format_text.clone(),
+        preset_id: preset_id.clone(),
+        start: planned.start,
+        frames: planned.frames,
+        revision: Option.Some(revision),
+        snapshot: Option.Some(snapshot.clone()),
+        plan: Option.Some(plan.clone()),
+        profile: Option.Some(status.profile.clone()),
+    })
+}
+
+fn execute_enqueue(
+    h: Host,
+    session: widevideo.host.session.Session,
+    params: std.json.Value,
+) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let status = match widevideo.host.session.Session.status(session.clone()) {
+        .Ok(s) => s.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let new_job = match prepare_new_job(h.clone(), session.clone(), status.clone(), params.clone()) {
+        .Ok(j) => j.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let job = match widevideo.host.jobs.enqueue(h.dir.clone(), new_job.clone()) {
+        .Ok(j) => j.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let _ = append_render_event(
+        h.dir.clone(),
+        "render.enqueued".clone(),
+        h.caller.actor.clone(),
+        render_job_queue_payload(job.clone()),
+    )
+    let all = match widevideo.host.jobs.list(h.dir.clone()) {
+        .Ok(l) => l.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("status".clone(), jstr("queued".clone())))
+    entries.push(("job".clone(), render_job_to_json(job.clone())))
+    entries.push(("counts".clone(), widevideo.host.jobs.counts(all.clone())))
+    .Ok(obj(entries))
+}
+
+pub fn render_enqueue(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    execute_enqueue(h.clone(), session.clone(), params.clone())
+}
+
+fn execute_update(
+    h: Host,
+    session: widevideo.host.session.Session,
+    id: str,
+    params: std.json.Value,
+) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let existing = match widevideo.host.jobs.get(h.dir.clone(), id.clone()) {
+        .Ok(j) => j.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    if existing.status != "queued" {
+        return .Err(RpcError.application("render job '${id}' is ${existing.status} and cannot be edited".clone()))
+    }
+    let status = match widevideo.host.session.Session.status(session.clone()) {
+        .Ok(s) => s.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let new_job = match prepare_new_job(h.clone(), session.clone(), status.clone(), params.clone()) {
+        .Ok(j) => j.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let job = match widevideo.host.jobs.update_queued(h.dir.clone(), id.clone(), new_job.clone()) {
+        .Ok(j) => j.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let _ = append_render_event(
+        h.dir.clone(),
+        "render.updated".clone(),
+        h.caller.actor.clone(),
+        render_job_queue_payload(job.clone()),
+    )
+    let all = match widevideo.host.jobs.list(h.dir.clone()) {
+        .Ok(l) => l.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("status".clone(), jstr("queued".clone())))
+    entries.push(("job".clone(), render_job_to_json(job.clone())))
+    entries.push(("counts".clone(), widevideo.host.jobs.counts(all.clone())))
+    .Ok(obj(entries))
+}
+
+pub fn render_update(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let id = match required_str(params.clone(), "id".clone(), "render.update".clone()) {
+        .Ok(s) => s.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let existing = match widevideo.host.jobs.get(h.dir.clone(), id.clone()) {
+        .Ok(j) => j.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    if existing.status != "queued" {
+        return .Err(RpcError.application("render job '${id}' is ${existing.status} and cannot be edited".clone()))
+    }
+    execute_update(h.clone(), session.clone(), id.clone(), params.clone())
+}
+
+pub fn render_duplicate(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let id = match required_str(params.clone(), "id".clone(), "render.duplicate".clone()) {
+        .Ok(s) => s.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    match render_fail_stale(h.clone()) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let job = match widevideo.host.jobs.duplicate(h.dir.clone(), id.clone()) {
+        .Ok(j) => j.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("job".clone(), jstr(job.id.clone())))
+    entries.push(("source".clone(), jstr(id.clone())))
+    entries.push(("out".clone(), jstr(job.out.clone())))
+    entries.push(("format".clone(), jstr(job.format.clone())))
+    entries.push(("start".clone(), ji64(job.start)))
+    entries.push(("frames".clone(), ji64(job.frames)))
+    entries.push(("revision".clone(), opt_u64_json(job.revision.clone())))
+    entries.push(("snapshot".clone(), opt_str_json(job.snapshot.clone())))
+    let _ = append_render_event(
+        h.dir.clone(),
+        "render.duplicated".clone(),
+        h.caller.actor.clone(),
+        obj(entries),
+    )
+    let all = match widevideo.host.jobs.list(h.dir.clone()) {
+        .Ok(l) => l.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let result: Vec<(str, std.json.Value)> = Vec.new()
+    result.push(("status".clone(), jstr("queued".clone())))
+    result.push(("job".clone(), render_job_to_json(job.clone())))
+    result.push(("counts".clone(), widevideo.host.jobs.counts(all.clone())))
+    .Ok(obj(result))
+}
+
+pub fn render_move(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let id = match required_str(params.clone(), "id".clone(), "render.move".clone()) {
+        .Ok(s) => s.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let to_index: i64 = match widevideo.host.codec.json_get(params.clone(), "to_index".clone()) {
+        Option.Some(v) => match int_param(v.clone(), "to_index".clone()) {
+            .Ok(n) => n,
+            .Err(e) => return .Err(e.clone()),
+        },
+        Option.None => return .Err(RpcError.invalid_params("missing 'to_index'".clone())),
+    }
+    if to_index < 0 {
+        return .Err(RpcError.invalid_params("'to_index' must be non-negative".clone()))
+    }
+    match render_fail_stale(h.clone()) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let job = match widevideo.host.jobs.move_to(h.dir.clone(), id.clone(), to_index.to_u64()) {
+        .Ok(j) => j.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let event_entries: Vec<(str, std.json.Value)> = Vec.new()
+    event_entries.push(("job".clone(), jstr(job.id.clone())))
+    event_entries.push(("to_index".clone(), ji64(to_index)))
+    event_entries.push(("out".clone(), jstr(job.out.clone())))
+    let _ = append_render_event(
+        h.dir.clone(),
+        "render.reordered".clone(),
+        h.caller.actor.clone(),
+        obj(event_entries),
+    )
+    let all = match widevideo.host.jobs.list(h.dir.clone()) {
+        .Ok(l) => l.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("status".clone(), jstr("queued".clone())))
+    entries.push(("job".clone(), render_job_to_json(job.clone())))
+    entries.push(("counts".clone(), widevideo.host.jobs.counts(all.clone())))
+    .Ok(obj(entries))
+}
+
+// ---------------------------------------------------------------------------
+// Queue / status / worker pid.
+
+fn render_worker_pid(h: Host) -> Option<u32> needs { std.sys.Fs } {
+    let path = std.path.join(h.dir.clone(), "render-worker.pid".clone())
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let text = match text_opt {
+        Option.Some(t) => t.clone(),
+        Option.None => return Option.None,
+    }
+    let trimmed = std.text.trim(text.clone())
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(trimmed.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        Option.None => Option.None,
+        Option.Some(n) => {
+            if n > 4294967295 {
+                Option.None
+            } else {
+                Option.Some(n.to_u32())
+            }
+        },
+    }
+}
+
+pub fn render_queue(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    match render_fail_stale(h.clone()) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let all = match widevideo.host.jobs.list(h.dir.clone()) {
+        .Ok(l) => l.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let filter: Option<str> = match widevideo.host.codec.json_get(params.clone(), "status".clone()) {
+        Option.Some(v) => match v.as_str() {
+            Option.Some(s) => {
+                let t = std.text.trim(s.clone())
+                if t.len() > 0 {
+                    Option.Some(t.clone())
+                } else {
+                    Option.None
+                }
+            },
+            Option.None => Option.None,
+        },
+        Option.None => Option.None,
+    }
+    let listed: Vec<std.json.Value> = Vec.new()
+    let running = false
+    for i in 0..all.len() {
+        let job = all[i].clone()
+        if job.status == "running" {
+            running = true
+        }
+        let include = match filter.clone() {
+            Option.Some(f) => job.status == f,
+            Option.None => true,
+        }
+        if include {
+            listed.push(render_job_to_json(job.clone()))
+        }
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("jobs".clone(), widevideo.host.codec.json_list(listed.clone())))
+    entries.push(("counts".clone(), widevideo.host.jobs.counts(all.clone())))
+    entries.push(("running".clone(), jbool(running)))
+    entries.push(("worker_pid".clone(), opt_u32_json(render_worker_pid(h.clone()))))
+    .Ok(obj(entries))
+}
+
+pub fn render_status(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    match render_fail_stale(h.clone()) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let all = match widevideo.host.jobs.list(h.dir.clone()) {
+        .Ok(l) => l.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let running = false
+    for i in 0..all.len() {
+        if all[i].status == "running" {
+            running = true
+        }
+    }
+    let pid = render_worker_pid(h.clone())
+    let id = trimmed_str(params.clone(), "id".clone())
+    match id {
+        Option.Some(job_id) => {
+            let found: Option<widevideo.host.jobs.RenderJob> = Option.None
+            for i in 0..all.len() {
+                if found.is_none() && all[i].id == job_id {
+                    found = Option.Some(all[i].clone())
+                }
+            }
+            let job = match found {
+                Option.Some(j) => j.clone(),
+                Option.None => return .Err(RpcError.application("render job '${job_id}' not found".clone())),
+            }
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("job".clone(), render_job_to_json(job.clone())))
+            entries.push(("counts".clone(), widevideo.host.jobs.counts(all.clone())))
+            entries.push(("running".clone(), jbool(running)))
+            entries.push(("worker_pid".clone(), opt_u32_json(pid.clone())))
+            .Ok(obj(entries))
+        },
+        Option.None => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("jobs".clone(), render_jobs_json(all.clone())))
+            entries.push(("counts".clone(), widevideo.host.jobs.counts(all.clone())))
+            entries.push(("running".clone(), jbool(running)))
+            entries.push(("worker_pid".clone(), opt_u32_json(pid.clone())))
+            .Ok(obj(entries))
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Run next / cancel.
+
+pub fn render_run_next(h: Host) -> Result<std.json.Value, RpcError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Stdio,
+} {
+    let guard = match widevideo.host.jobs.try_acquire_worker(h.dir.clone()) {
+        .Ok(Option.Some(g)) => g,
+        .Ok(Option.None) => return .Err(RpcError.application(
+            "another render worker is already running for this session".clone(),
+        )),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let result = render_run_next_worker(h.clone())
+    widevideo.host.jobs.release_worker(move guard)
+    result
+}
+
+fn queued_outcome(
+    h: Host,
+    session: widevideo.host.session.Session,
+    job: widevideo.host.jobs.RenderJob,
+    path: str,
+) -> Result<std.json.Value, str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Stdio,
+} {
+    let rev_label = render_revision_label(job.revision.clone())
+    match job.plan.clone() {
+        Option.Some(plan) => match job.profile.clone() {
+            Option.Some(profile) => {
+                let queued = QueuedRender {
+                    job_id: job.id.clone(),
+                    snapshot: path.clone(),
+                    revision: job.revision.clone(),
+                    plan: plan.clone(),
+                    profile: profile.clone(),
+                }
+                match execute_render_from(
+                    h.clone(),
+                    session.clone(),
+                    job.method.clone(),
+                    job.params.clone(),
+                    h.caller.actor.clone(),
+                    Option.Some(queued),
+                ) {
+                    .Ok(v) => .Ok(v.clone()),
+                    .Err(err) => .Err(err.message.clone()),
+                }
+            },
+            Option.None => .Err(
+                "queued job for revision ${rev_label} has no pinned render plan/profile; refusing to render (re-enqueue the job)".clone(),
+            ),
+        },
+        Option.None => .Err(
+            "queued job for revision ${rev_label} has no pinned render plan/profile; refusing to render (re-enqueue the job)".clone(),
+        ),
+    }
+}
+
+fn render_run_next_worker(h: Host) -> Result<std.json.Value, RpcError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Stdio,
+} {
+    let claimed = match widevideo.host.jobs.claim_next(h.dir.clone()) {
+        .Ok(o) => o.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let job = match claimed {
+        Option.Some(j) => j.clone(),
+        Option.None => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("ran".clone(), jbool(false)))
+            entries.push(("job".clone(), std.json.Value.Null))
+            return .Ok(obj(entries))
+        },
+    }
+    let started_entries: Vec<(str, std.json.Value)> = Vec.new()
+    started_entries.push(("job".clone(), jstr(job.id.clone())))
+    started_entries.push(("out".clone(), jstr(job.out.clone())))
+    started_entries.push(("method".clone(), jstr(job.method.clone())))
+    started_entries.push(("revision".clone(), opt_u64_json(job.revision.clone())))
+    started_entries.push(("snapshot".clone(), opt_str_json(job.snapshot.clone())))
+    let _ = append_render_event(
+        h.dir.clone(),
+        "render.job_started".clone(),
+        h.caller.actor.clone(),
+        obj(started_entries),
+    )
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let outcome: Result<std.json.Value, str> = match job.snapshot.clone() {
+        Option.None => {
+            let message = match job.revision.clone() {
+                Option.Some(revision) => "queued job has no project snapshot for revision ${revision}; refusing to render (re-enqueue the job)".clone(),
+                Option.None => "queued before project revision snapshots existed; refusing to render a newer revision (cancel and re-enqueue the job)".clone(),
+            }
+            .Err(message)
+        },
+        Option.Some(reference) => match resolve_queue_snapshot(h.dir.clone(), reference.clone()) {
+            .Err(message) => .Err(message.clone()),
+            .Ok(path) => {
+                if !render_is_file(path.clone()) {
+                    let rev_label = render_revision_label(job.revision.clone())
+                    .Err("project snapshot for revision ${rev_label} is missing (${path}); refusing to render a different revision".clone())
+                } else {
+                    queued_outcome(h.clone(), session.clone(), job.clone(), path.clone())
+                }
+            },
+        },
+    }
+    let outcome_is_err = match outcome.clone() {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+    let finished: widevideo.host.jobs.RenderJob = if outcome_is_err && widevideo.host.jobs.cancel_requested(h.dir.clone(), job.id.clone()) {
+        match widevideo.host.jobs.mark_cancelled(h.dir.clone(), job.id.clone()) {
+            .Ok(Option.Some(cancelled)) => cancelled.clone(),
+            .Ok(Option.None) => match widevideo.host.jobs.finish(h.dir.clone(), job.id.clone(), outcome.clone()) {
+                .Ok(f) => f.clone(),
+                .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+            },
+            .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+        }
+    } else {
+        match widevideo.host.jobs.finish(h.dir.clone(), job.id.clone(), outcome.clone()) {
+            .Ok(f) => f.clone(),
+            .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+        }
+    }
+    let kind = if finished.status == "completed" {
+        "render.job_finished".clone()
+    } else if finished.status == "cancelled" {
+        "render.job_cancelled".clone()
+    } else {
+        "render.job_failed".clone()
+    }
+    let finished_entries: Vec<(str, std.json.Value)> = Vec.new()
+    finished_entries.push(("job".clone(), jstr(finished.id.clone())))
+    finished_entries.push(("status".clone(), jstr(finished.status.clone())))
+    finished_entries.push(("out".clone(), jstr(finished.out.clone())))
+    finished_entries.push(("revision".clone(), opt_u64_json(finished.revision.clone())))
+    finished_entries.push(("error".clone(), opt_str_json(finished.error.clone())))
+    let _ = append_render_event(
+        h.dir.clone(),
+        kind.clone(),
+        h.caller.actor.clone(),
+        obj(finished_entries),
+    )
+    let all = match widevideo.host.jobs.list(h.dir.clone()) {
+        .Ok(l) => l.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("ran".clone(), jbool(true)))
+    entries.push(("job".clone(), render_job_to_json(finished.clone())))
+    entries.push(("counts".clone(), widevideo.host.jobs.counts(all.clone())))
+    .Ok(obj(entries))
+}
+
+fn resolve_queue_snapshot(session_dir: str, reference: str) -> Result<str, str> {
+    if !render_plain_file_name(reference.clone()) {
+        return .Err(
+            "render queue snapshot reference '${reference}' is not a plain file name; refusing to render".clone(),
+        )
+    }
+    .Ok(std.path.join(session_dir.clone(), reference.clone()))
+}
+
+pub fn render_cancel(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let missing_id = match widevideo.host.codec.json_get(params.clone(), "id".clone()) {
+        Option.None => true,
+        Option.Some(v) => {
+            if v.is_null() {
+                true
+            } else {
+                match v.as_str() {
+                    Option.Some(text) => std.text.trim(text.clone()).len() == 0,
+                    Option.None => false,
+                }
+            }
+        },
+    }
+    if missing_id {
+        if !direct_render_active(h.dir.clone()) {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("status".clone(), jstr("idle".clone())))
+            entries.push(("direct".clone(), jbool(true)))
+            return .Ok(obj(entries))
+        }
+        match request_direct_cancel(h.dir.clone()) {
+            .Ok(()) => (),
+            .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+        }
+        let data_entries: Vec<(str, std.json.Value)> = Vec.new()
+        data_entries.push(("direct".clone(), jbool(true)))
+        let _ = append_render_event(
+            h.dir.clone(),
+            "render.cancel_requested".clone(),
+            h.caller.actor.clone(),
+            obj(data_entries),
+        )
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("status".clone(), jstr("cancelling".clone())))
+        entries.push(("direct".clone(), jbool(true)))
+        return .Ok(obj(entries))
+    }
+    let id = match required_str(params.clone(), "id".clone(), "render.cancel".clone()) {
+        .Ok(s) => s.clone(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    match render_fail_stale(h.clone()) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let job = match widevideo.host.jobs.cancel(h.dir.clone(), id.clone()) {
+        .Ok(j) => j.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    if job.status == "running" {
+        let data_entries: Vec<(str, std.json.Value)> = Vec.new()
+        data_entries.push(("job".clone(), jstr(job.id.clone())))
+        data_entries.push(("out".clone(), jstr(job.out.clone())))
+        let _ = append_render_event(
+            h.dir.clone(),
+            "render.cancel_requested".clone(),
+            h.caller.actor.clone(),
+            obj(data_entries),
+        )
+        let all = match widevideo.host.jobs.list(h.dir.clone()) {
+            .Ok(l) => l.clone(),
+            .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+        }
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("status".clone(), jstr("cancelling".clone())))
+        entries.push(("job".clone(), render_job_to_json(job.clone())))
+        entries.push(("counts".clone(), widevideo.host.jobs.counts(all.clone())))
+        return .Ok(obj(entries))
+    }
+    let data_entries: Vec<(str, std.json.Value)> = Vec.new()
+    data_entries.push(("job".clone(), jstr(job.id.clone())))
+    data_entries.push(("out".clone(), jstr(job.out.clone())))
+    let _ = append_render_event(
+        h.dir.clone(),
+        "render.cancelled".clone(),
+        h.caller.actor.clone(),
+        obj(data_entries),
+    )
+    let all = match widevideo.host.jobs.list(h.dir.clone()) {
+        .Ok(l) => l.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("status".clone(), jstr("cancelled".clone())))
+    entries.push(("job".clone(), render_job_to_json(job.clone())))
+    entries.push(("counts".clone(), widevideo.host.jobs.counts(all.clone())))
+    .Ok(obj(entries))
+}
+
+// ---------------------------------------------------------------------------
+// Immediate renders (`render.start` / `render.draft`).
+
+pub fn render_request(h: Host, method: str, params: std.json.Value) -> Result<std.json.Value, RpcError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Stdio,
+} {
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s.clone(),
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    execute_render_from(h.clone(), session.clone(), method.clone(), params.clone(), h.caller.actor.clone(), Option.None)
+}
+
+fn render_response(
+    result: widevideo.host.media.RenderResult,
+    draft_dims: Option<(u32, u32)>,
+    preset_id: Option<str>,
+    revision: Option<u64>,
+) -> Result<std.json.Value, RpcError> {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("status".clone(), jstr("completed".clone())))
+    match draft_dims {
+        Option.Some(dims) => {
+            entries.push(("draft".clone(), jbool(true)))
+            entries.push(("width".clone(), ju64(dims.0.to_u64())))
+            entries.push(("height".clone(), ju64(dims.1.to_u64())))
+        },
+        Option.None => (),
+    }
+    match preset_id {
+        Option.Some(id) => entries.push(("preset_id".clone(), jstr(id.clone()))),
+        Option.None => (),
+    }
+    match revision {
+        Option.Some(rev) => entries.push(("revision".clone(), ju64(rev))),
+        Option.None => (),
+    }
+    match render_result_to_json(result.clone()) {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                entries.push((keys[i].clone(), values[i].clone()))
+            }
+        },
+        _ => (),
+    }
+    .Ok(obj(entries))
+}
+
+fn prepare_render_window(
+    dir: str,
+    source: str,
+    start: i64,
+    frames: i64,
+    use_proxies: bool,
+) -> Option<(str, bool, u64)> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(source.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let raw = match raw_opt {
+        Option.Some(text) => text.clone(),
+        Option.None => return Option.None,
+    }
+    let windowed = widevideo.host.render_xml.render_window_xml(raw.clone(), start, frames)
+    let windowed_ok = match windowed.clone() {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    let xml: str = match windowed {
+        .Ok(w) => w.clone(),
+        .Err(_) => raw.clone(),
+    }
+    let xml_current = xml.clone()
+    let used_proxies = false
+    let swapped: u64 = 0
+    if use_proxies {
+        let proxy_list = widevideo.host.proxies.load_index(dir.clone())
+        if proxy_list.len() > 0 {
+            let pair = widevideo.host.proxies.proxy_project_xml(xml_current.clone(), proxy_list.clone())
+            let count = pair.1
+            if count > 0 {
+                xml = pair.0.clone()
+                used_proxies = true
+                swapped = count
+            }
+        }
+    }
+    if !windowed_ok && !used_proxies {
+        return Option.None
+    }
+    let nanos = render_unix_nanos()
+    let pid = std.sys.Process.pid()
+    let name = "render-window-${pid}-${nanos}.kdenlive".clone()
+    let path = std.path.join(dir.clone(), name)
+    let written: bool = try {
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(xml.clone()))?
+        true
+    } catch {
+        _ => false,
+    }
+    if !written {
+        return Option.None
+    }
+    Option.Some((path.clone(), used_proxies, swapped))
+}
+
+fn execute_render_from(
+    h: Host,
+    session: widevideo.host.session.Session,
+    method: str,
+    params: std.json.Value,
+    actor: str,
+    queued: Option<QueuedRender>,
+) -> Result<std.json.Value, RpcError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Stdio,
+} {
+    let is_draft = method == "render.draft"
+    let pair: (PlannedRender, Option<widevideo.core.Profile>) = match queued.clone() {
+        Option.Some(q) => {
+            let p = match planned_from_pinned(q.plan.clone()) {
+                .Ok(v) => v.clone(),
+                .Err(e) => return .Err(e.clone()),
+            }
+            let prof: Option<widevideo.core.Profile> = match p.draft_dims.clone() {
+                Option.Some(_) => Option.Some(q.profile.clone()),
+                Option.None => Option.None,
+            }
+            (p.clone(), prof.clone())
+        },
+        Option.None => {
+            let status = match widevideo.host.session.Session.status(session.clone()) {
+                .Ok(s) => s.clone(),
+                .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+            }
+            let p = match normalise_render_params(h.clone(), status.clone(), method.clone(), params.clone()) {
+                .Ok(v) => v.clone(),
+                .Err(e) => return .Err(e.clone()),
+            }
+            let prof: Option<widevideo.core.Profile> = match p.draft_dims.clone() {
+                Option.Some(_) => Option.Some(status.profile.clone()),
+                Option.None => Option.None,
+            }
+            (p.clone(), prof.clone())
+        },
+    }
+    let planned = pair.0.clone()
+    let source_profile = pair.1.clone()
+    let out_path = planned.out_path.clone()
+    let start = planned.start
+    let frames = planned.frames
+    let options = widevideo.host.media.RenderOptions.new(out_path.clone())
+    options.start = start
+    options.frames = frames
+    options.preset = planned.preset.clone()
+    options.crf = planned.crf
+    options.no_audio = planned.no_audio
+    options.format = planned.format.clone()
+    options.faststart = planned.faststart
+    let draft_dims = planned.draft_dims.clone()
+    match draft_dims.clone() {
+        Option.Some(dims) => {
+            options.draft_size = Option.Some(dims.clone())
+            options.source_profile = source_profile.clone()
+        },
+        Option.None => (),
+    }
+    let source_pair: (str, Option<u64>) = match queued.clone() {
+        Option.Some(q) => {
+            let path = q.snapshot.clone()
+            if !render_is_file(path.clone()) {
+                let rev_label = render_revision_label(q.revision.clone())
+                return .Err(RpcError.application(
+                    "project snapshot for revision ${rev_label} is missing (${path}); refusing to render a different revision".clone(),
+                ))
+            }
+            (path.clone(), q.revision.clone())
+        },
+        Option.None => {
+            let working = widevideo.host.session.Session.working_path(session.clone())
+            let saved = match widevideo.host.session.Session.save(session.clone(), working.clone()) {
+                .Ok(s) => s.clone(),
+                .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+            }
+            (working.clone(), Option.Some(saved.revision))
+        },
+    }
+    let source_project = source_pair.0.clone()
+    let project_revision = source_pair.1.clone()
+    let window_opt = prepare_render_window(
+        h.dir.clone(),
+        source_project.clone(),
+        start,
+        frames,
+        planned.proxies,
+    )
+    let window_pair: (str, Option<str>, bool, u64) = match window_opt {
+        Option.Some(triple) => {
+            (triple.0.clone(), Option.Some(triple.0.clone()), triple.1, triple.2)
+        },
+        Option.None => {
+            (source_project.clone(), Option.None, false, 0)
+        },
+    }
+    let project = window_pair.0.clone()
+    let temp_window = window_pair.1.clone()
+    let used_proxies = window_pair.2
+    let swapped_resources = window_pair.3
+    let direct = match queued.clone() {
+        Option.Some(_) => false,
+        Option.None => true,
+    }
+    if direct {
+        clear_direct_cancel(h.dir.clone())
+        mark_direct_active(h.dir.clone())
+    }
+    let started_entries: Vec<(str, std.json.Value)> = Vec.new()
+    started_entries.push(("method".clone(), jstr(method.clone())))
+    started_entries.push(("out".clone(), jstr(out_path.clone())))
+    started_entries.push(("start".clone(), ji64(start)))
+    started_entries.push(("frames".clone(), ji64(frames)))
+    started_entries.push(("draft".clone(), jbool(is_draft)))
+    started_entries.push(("format".clone(), jstr(widevideo.host.media.RenderFormat.as_str(planned.format.clone()))))
+    started_entries.push(("preset_id".clone(), opt_str_json(planned.preset_id.clone())))
+    started_entries.push(("revision".clone(), opt_u64_json(project_revision.clone())))
+    started_entries.push(("queued".clone(), jbool(!direct)))
+    started_entries.push(("used_proxies".clone(), jbool(used_proxies)))
+    started_entries.push(("swapped_resources".clone(), ju64(swapped_resources)))
+    let _ = append_render_event(
+        h.dir.clone(),
+        "render.started".clone(),
+        actor.clone(),
+        obj(started_entries),
+    )
+    let dir_for_render = h.dir.clone()
+    let actor_for_render = actor.clone()
+    let method_for_render = method.clone()
+    let out_for_render = out_path.clone()
+    let rendered: Result<widevideo.host.media.RenderResult, widevideo.host.HostError> = match queued.clone() {
+        Option.Some(q) => {
+            let job_id = q.job_id.clone()
+            let zero_millis: u64 = 0
+            let last_write = std.cell.Cell.new(zero_millis)
+            widevideo.host.media.render_project_with_control(
+                project.clone(),
+                options.clone(),
+                { progress => {
+                    let now = unix_millis()
+                    let last = std.cell.Cell.get(last_write)
+                    let due = last == 0 || now - last >= 300 || progress.percent == 100
+                    if due {
+                        std.cell.Cell.set(last_write, now)
+                        let updated_at = unix_seconds()
+                        let job_progress = widevideo.host.jobs.JobProgress {
+                            frames_done: progress.frames_done,
+                            frames_total: progress.frames_total,
+                            percent: progress.percent,
+                            updated_at: updated_at,
+                        }
+                        let _ = widevideo.host.jobs.update_progress(dir_for_render.clone(), job_id.clone(), job_progress.clone())
+                    }
+                } },
+                { => widevideo.host.jobs.cancel_requested(dir_for_render.clone(), job_id.clone()) },
+            )
+        },
+        Option.None => {
+            let zero_millis: u64 = 0
+            let last_write = std.cell.Cell.new(zero_millis)
+            widevideo.host.media.render_project_with_control(
+                project.clone(),
+                options.clone(),
+                { progress => {
+                    let now = unix_millis()
+                    let last = std.cell.Cell.get(last_write)
+                    let due = last == 0 || now - last >= 300 || progress.percent == 100
+                    if due {
+                        std.cell.Cell.set(last_write, now)
+                        let payload = render_progress_payload(
+                            method_for_render.clone(),
+                            out_for_render.clone(),
+                            start,
+                            frames,
+                            progress.clone(),
+                        )
+                        let _ = append_render_event(
+                            dir_for_render.clone(),
+                            "render.progress".clone(),
+                            actor_for_render.clone(),
+                            payload.clone(),
+                        )
+                    }
+                } },
+                { => direct_cancel_requested(dir_for_render.clone()) },
+            )
+        },
+    }
+    let result: widevideo.host.media.RenderResult = match rendered {
+        .Ok(r) => r.clone(),
+        .Err(err) => {
+            if direct {
+                finish_direct_render(h.dir.clone())
+            }
+            match temp_window.clone() {
+                Option.Some(path) => {
+                    let _ = try { std.sys.Fs.remove(path.clone())? } catch { _ => () }
+                },
+                Option.None => (),
+            }
+            let is_cancelled = match err.clone() {
+                .RenderCancelled(_) => true,
+                _ => false,
+            }
+            let err_message = widevideo.host.HostError.message(err.clone())
+            if direct && is_cancelled {
+                let cancelled_entries: Vec<(str, std.json.Value)> = Vec.new()
+                cancelled_entries.push(("method".clone(), jstr(method.clone())))
+                cancelled_entries.push(("out".clone(), jstr(out_path.clone())))
+                cancelled_entries.push(("start".clone(), ji64(start)))
+                cancelled_entries.push(("frames".clone(), ji64(frames)))
+                cancelled_entries.push(("revision".clone(), opt_u64_json(project_revision.clone())))
+                cancelled_entries.push(("queued".clone(), jbool(false)))
+                cancelled_entries.push(("error".clone(), jstr(err_message.clone())))
+                let _ = append_render_event(
+                    h.dir.clone(),
+                    "render.cancelled".clone(),
+                    actor.clone(),
+                    obj(cancelled_entries),
+                )
+                return .Err(RpcError.application("render cancelled (${start} of ${frames} frames)".clone()))
+            }
+            let failed_entries: Vec<(str, std.json.Value)> = Vec.new()
+            failed_entries.push(("method".clone(), jstr(method.clone())))
+            failed_entries.push(("out".clone(), jstr(out_path.clone())))
+            failed_entries.push(("revision".clone(), opt_u64_json(project_revision.clone())))
+            failed_entries.push(("used_proxies".clone(), jbool(used_proxies)))
+            failed_entries.push(("swapped_resources".clone(), ju64(swapped_resources)))
+            failed_entries.push(("error".clone(), jstr(err_message.clone())))
+            let _ = append_render_event(
+                h.dir.clone(),
+                "render.failed".clone(),
+                actor.clone(),
+                obj(failed_entries),
+            )
+            return .Err(rpc_error_from_host(err.clone()))
+        },
+    }
+    if direct {
+        finish_direct_render(h.dir.clone())
+    }
+    match temp_window.clone() {
+        Option.Some(path) => {
+            let _ = try { std.sys.Fs.remove(path.clone())? } catch { _ => () }
+        },
+        Option.None => (),
+    }
+    let finished_entries: Vec<(str, std.json.Value)> = Vec.new()
+    finished_entries.push(("method".clone(), jstr(method.clone())))
+    finished_entries.push(("out".clone(), jstr(result.output.clone())))
+    finished_entries.push(("start".clone(), ji64(result.start)))
+    finished_entries.push(("frames".clone(), ji64(result.frames)))
+    finished_entries.push(("output_bytes".clone(), ju64(result.output_bytes)))
+    finished_entries.push(("elapsed_ms".clone(), ju64(result.elapsed_ms)))
+    finished_entries.push(("draft".clone(), jbool(is_draft)))
+    finished_entries.push(("format".clone(), jstr(result.format.clone())))
+    finished_entries.push(("outputs".clone(), ju64(result.outputs)))
+    finished_entries.push(("revision".clone(), opt_u64_json(project_revision.clone())))
+    finished_entries.push(("used_proxies".clone(), jbool(used_proxies)))
+    finished_entries.push(("swapped_resources".clone(), ju64(swapped_resources)))
+    let _ = append_render_event(
+        h.dir.clone(),
+        "render.finished".clone(),
+        actor.clone(),
+        obj(finished_entries),
+    )
+    render_response(result.clone(), draft_dims.clone(), planned.preset_id.clone(), project_revision.clone())
+}

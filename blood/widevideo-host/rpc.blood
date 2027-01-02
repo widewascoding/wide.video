@@ -1,5 +1,8 @@
 namespace widevideo.host.rpc
 
+// Transport-agnostic JSON-RPC 2.0 dispatcher. Mirrors
+// crates/widevideo-host/src/rpc.rs.
+
 /// Compares two tokens byte for byte without an early exit.
 pub fn token_eq(a: str, b: str) -> bool {
     if a.len() != b.len() {
@@ -49,6 +52,905 @@ pub fn push_json_str(mut out: str, s: str) {
     }
     out.push("\"")
 }
+
+@derive(Eq)
+pub struct RpcError {
+    pub code: i32
+    pub message: str
+}
+
+pub fn RpcError.invalid_request(message: str) -> RpcError {
+    RpcError { code: -32600, message: message.clone() }
+}
+
+pub fn RpcError.method_not_found(method: str) -> RpcError {
+    RpcError { code: -32601, message: "method not found: ${method}" }
+}
+
+pub fn RpcError.invalid_params(message: str) -> RpcError {
+    RpcError { code: -32602, message: message.clone() }
+}
+
+pub fn RpcError.application(message: str) -> RpcError {
+    RpcError { code: -32000, message: message.clone() }
+}
+
+pub fn RpcError.forbidden(message: str) -> RpcError {
+    RpcError { code: -32003, message: message.clone() }
+}
+
+pub fn rpc_error_from_host(err: widevideo.host.HostError) -> RpcError {
+    RpcError.application(widevideo.host.HostError.message(err))
+}
+
+/// A host bound to one session directory and caller identity.
+pub struct Host {
+    pub dir: str
+    pub caller: widevideo.host.control.Caller
+}
+
+pub fn Host.new(dir: str) -> Result<Host, widevideo.host.HostError> needs { std.sys.Fs } {
+    let opened = widevideo.host.session.Session.open(dir.clone())
+    match opened {
+        .Ok(_) => (),
+        .Err(err) => return .Err(err.clone()),
+    }
+    .Ok(Host { dir: dir.clone(), caller: widevideo.host.control.Caller.owner() })
+}
+
+pub fn Host.with_caller(dir: str, caller: widevideo.host.control.Caller) -> Host {
+    Host { dir: dir.clone(), caller: caller.clone() }
+}
+
+pub fn Host.session(h: Host) -> Result<widevideo.host.session.Session, widevideo.host.HostError> needs { std.sys.Fs } {
+    widevideo.host.session.Session.open(h.dir.clone())
+}
+
+const RPC_NEEDS_PLACEHOLDER: u64 = 0
+
+/// Dispatch one JSON-RPC method.
+pub fn Host.call(
+    h: Host,
+    method: str,
+    params: std.json.Value,
+) -> Result<std.json.Value, RpcError>
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Process,
+        std.sys.Env,
+        std.sys.Stdio,
+        widevideo.host.mlt_native.Kernel32,
+        widevideo.host.mlt_native.Mlt,
+        std.Unsafe,
+    } {
+    let p = if params.is_null() {
+        let empty: Vec<(str, std.json.Value)> = Vec.new()
+        widevideo.host.codec.json_obj(empty)
+    } else {
+        params.clone()
+    }
+    if !p.is_object() {
+        return .Err(RpcError.invalid_params("params must be a JSON object".clone()))
+    }
+    let scopes_opt = required_scopes(method.clone())
+    let scopes = match scopes_opt {
+        .None => return .Err(RpcError.method_not_found(method.clone())),
+        .Some(list) => list.clone(),
+    }
+    for i in 0..scopes.len() {
+        match widevideo.host.control.Caller.require(h.caller.clone(), scopes[i]) {
+            .Ok(()) => (),
+            .Err(message) => return .Err(RpcError.forbidden(message.clone())),
+        }
+    }
+    let registry = widevideo.host.lock.LockRegistry.new()
+    let take_lock = method_locks_session(method.clone()) && !method_self_locks(method.clone())
+    let lock_guard: Option<widevideo.host.lock.SessionLock> = if take_lock {
+        match widevideo.host.lock.lock_operation(mut registry, h.dir.clone()) {
+            .Ok(guard) => Option.Some(guard),
+            .Err(err) => return .Err(rpc_error_from_host(err.clone())),
+        }
+    } else {
+        Option.None
+    }
+    let outcome = dispatch_call(h.clone(), method.clone(), p.clone())
+    match lock_guard {
+        .Some(guard) => widevideo.host.lock.release_lock(mut registry, move guard),
+        .None => (),
+    }
+    outcome
+}
+
+/// Methods whose session mutator takes the lock internally in this port, so
+/// the dispatcher must not hold it twice on the same thread.
+fn method_self_locks(method: str) -> bool {
+    if method == "edit.apply" || method == "edit.undo" || method == "edit.redo" {
+        return true
+    }
+    if method == "session.save" || method == "session.recover" || method == "session.autosave" || method == "snapshot.create" {
+        return true
+    }
+    if method == "captions.import" || method == "edl.import" || method == "fcpxml.import" || method == "aaf.import" {
+        return true
+    }
+    if method == "render.enqueue" || method == "render.duplicate" || method == "render.update" {
+        return true
+    }
+    if method == "render.start" || method == "render.draft" || method == "project.archive" {
+        return true
+    }
+    if method == "preview.frame" || method == "preview.playback" || method == "preview.contact_sheet" || method == "media.thumbnail" {
+        return true
+    }
+    false
+}
+
+fn dispatch_call(
+    h: Host,
+    method: str,
+    params: std.json.Value,
+) -> Result<std.json.Value, RpcError>
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Process,
+        std.sys.Env,
+        std.sys.Stdio,
+        widevideo.host.mlt_native.Kernel32,
+        widevideo.host.mlt_native.Mlt,
+        std.Unsafe,
+    } {
+    if method == "session.status" || method == "project.inspect" {
+        return session_status(h.clone())
+    }
+    if method == "session.context" {
+        return session_context(h.clone())
+    }
+    if method == "session.lock" {
+        return session_lock(h.clone())
+    }
+    if method == "session.recover" {
+        return session_recover(h.clone())
+    }
+    if method == "session.autosave" {
+        return session_autosave(h.clone())
+    }
+    if method == "session.recovery" {
+        return session_recovery(h.clone())
+    }
+    if method == "snapshot.create" {
+        return snapshot_create(h.clone(), params.clone())
+    }
+    if method == "snapshot.list" {
+        return snapshot_list(h.clone())
+    }
+    if method == "snapshot.restore" {
+        return snapshot_restore(h.clone(), params.clone())
+    }
+    if method == "backup.restore" {
+        return backup_restore(h.clone(), params.clone())
+    }
+    if method == "project.archive" {
+        return project_archive(h.clone(), params.clone())
+    }
+    if method == "project.restore" {
+        return project_restore(h.clone(), params.clone())
+    }
+    if method == "token.create" {
+        return token_create(h.clone(), params.clone())
+    }
+    if method == "token.list" {
+        return token_list(h.clone())
+    }
+    if method == "token.revoke" {
+        return token_revoke(h.clone(), params.clone())
+    }
+    if method == "timeline.inspect" {
+        return timeline_inspect(h.clone(), params.clone())
+    }
+    if method == "snap.query" {
+        return snap_query_call(h.clone(), params.clone())
+    }
+    if method == "history.list" {
+        return history_list(h.clone())
+    }
+    if method == "events.list" {
+        return events_list(h.clone(), params.clone())
+    }
+    if method == "events.subscribe" {
+        return events_subscribe(h.clone(), params.clone())
+    }
+    if method == "edit.propose" {
+        return edit_propose(h.clone(), params.clone())
+    }
+    if method == "edit.apply" {
+        return edit_apply(h.clone(), params.clone())
+    }
+    if method == "edit.undo" {
+        return edit_undo(h.clone(), params.clone())
+    }
+    if method == "edit.redo" {
+        return edit_redo(h.clone(), params.clone())
+    }
+    if method == "render.start" || method == "render.draft" {
+        return render_request(h.clone(), method.clone(), params.clone())
+    }
+    if method == "captions.export" {
+        return captions_export(h.clone(), params.clone())
+    }
+    if method == "captions.import" {
+        return captions_import(h.clone(), params.clone())
+    }
+    if method == "edl.export" {
+        return edl_export(h.clone(), params.clone())
+    }
+    if method == "fcpxml.export" {
+        return fcpxml_export(h.clone(), params.clone())
+    }
+    if method == "aaf.export" {
+        return aaf_export(h.clone(), params.clone())
+    }
+    if method == "edl.import" {
+        return edl_import(h.clone(), params.clone())
+    }
+    if method == "fcpxml.import" {
+        return fcpxml_import(h.clone(), params.clone())
+    }
+    if method == "aaf.import" {
+        return aaf_import(h.clone(), params.clone())
+    }
+    if method == "style.analyze" {
+        return style_analyze(h.clone(), params.clone())
+    }
+    if method == "project.templates" {
+        return project_templates(h.clone())
+    }
+    if method == "project.template.capture" {
+        return project_template_capture(h.clone(), params.clone())
+    }
+    if method == "render.presets" {
+        return render_presets(h.clone())
+    }
+    if method == "render.enqueue" {
+        return render_enqueue(h.clone(), params.clone())
+    }
+    if method == "render.duplicate" {
+        return render_duplicate(h.clone(), params.clone())
+    }
+    if method == "render.move" {
+        return render_move(h.clone(), params.clone())
+    }
+    if method == "render.update" {
+        return render_update(h.clone(), params.clone())
+    }
+    if method == "render.queue" {
+        return render_queue(h.clone(), params.clone())
+    }
+    if method == "render.status" {
+        return render_status(h.clone(), params.clone())
+    }
+    if method == "render.run_next" {
+        return render_run_next(h.clone())
+    }
+    if method == "render.cancel" {
+        return render_cancel(h.clone(), params.clone())
+    }
+    if method == "preview.frame" {
+        return preview_frame(h.clone(), params.clone())
+    }
+    if method == "preview.playback" {
+        return preview_playback(h.clone(), params.clone())
+    }
+    if method == "preview.contact_sheet" {
+        return preview_contact_sheet(h.clone(), params.clone())
+    }
+    if method == "media.probe" {
+        return media_probe(h.clone(), params.clone())
+    }
+    if method == "media.peaks" {
+        return media_peaks(h.clone(), params.clone())
+    }
+    if method == "media.analyze" {
+        return media_analyze(h.clone(), params.clone())
+    }
+    if method == "media.thumbnail" {
+        return media_thumbnail(h.clone(), params.clone())
+    }
+    if method == "media.proxies" {
+        return media_proxies(h.clone())
+    }
+    if method == "media.proxy" {
+        return media_proxy(h.clone(), params.clone())
+    }
+    if method == "media.proxy.delete" {
+        return media_proxy_delete(h.clone(), params.clone())
+    }
+    if method == "media.scopes" {
+        return media_scopes(h.clone(), params.clone())
+    }
+    if method == "session.save" {
+        return session_save(h.clone(), params.clone())
+    }
+    .Err(RpcError.method_not_found(method.clone()))
+}
+
+/// Methods and the scopes they require. None means the method is unknown.
+pub fn required_scopes(method: str) -> Option<Vec<widevideo.host.control.Scope>> {
+    let observe: Vec<widevideo.host.control.Scope> = Vec.new()
+    let edit: Vec<widevideo.host.control.Scope> = Vec.new()
+    let admin: Vec<widevideo.host.control.Scope> = Vec.new()
+    let render: Vec<widevideo.host.control.Scope> = Vec.new()
+    let export: Vec<widevideo.host.control.Scope> = Vec.new()
+    let render_export: Vec<widevideo.host.control.Scope> = Vec.new()
+    if method == "session.context" || method == "session.status" || method == "session.lock" || method == "project.inspect" || method == "timeline.inspect" || method == "snap.query" || method == "history.list" || method == "events.list" || method == "events.subscribe" || method == "session.recovery" || method == "snapshot.list" || method == "render.presets" || method == "render.queue" || method == "render.status" || method == "media.proxies" || method == "project.templates" || method == "project.template.capture" || method == "edit.propose" || method == "media.probe" || method == "media.peaks" || method == "media.analyze" || method == "media.scopes" || method == "style.analyze" {
+        observe.push(widevideo.host.control.Scope.Observe)
+        return Option.Some(observe)
+    }
+    if method == "session.recover" || method == "session.autosave" || method == "snapshot.create" || method == "snapshot.restore" || method == "backup.restore" || method == "project.restore" || method == "edit.apply" || method == "edit.undo" || method == "edit.redo" || method == "captions.import" || method == "edl.import" || method == "fcpxml.import" || method == "aaf.import" {
+        edit.push(widevideo.host.control.Scope.Edit)
+        return Option.Some(edit)
+    }
+    if method == "token.create" || method == "token.list" || method == "token.revoke" {
+        admin.push(widevideo.host.control.Scope.Admin)
+        return Option.Some(admin)
+    }
+    if method == "captions.export" || method == "edl.export" || method == "fcpxml.export" || method == "aaf.export" || method == "media.thumbnail" || method == "preview.frame" || method == "preview.contact_sheet" || method == "render.draft" || method == "preview.playback" || method == "media.proxy" || method == "media.proxy.delete" || method == "render.cancel" || method == "render.move" {
+        render.push(widevideo.host.control.Scope.Render)
+        return Option.Some(render)
+    }
+    if method == "render.start" || method == "render.enqueue" || method == "render.run_next" || method == "render.duplicate" || method == "render.update" {
+        render_export.push(widevideo.host.control.Scope.Render)
+        render_export.push(widevideo.host.control.Scope.Export)
+        return Option.Some(render_export)
+    }
+    if method == "session.save" || method == "project.archive" {
+        export.push(widevideo.host.control.Scope.Export)
+        return Option.Some(export)
+    }
+    Option.None
+}
+
+/// Methods that write session files, tokens or outputs.
+pub fn method_locks_session(method: str) -> bool {
+    if method == "edit.apply" || method == "edit.undo" || method == "edit.redo" || method == "session.save" || method == "session.recover" || method == "session.autosave" || method == "snapshot.create" || method == "snapshot.restore" || method == "backup.restore" || method == "project.archive" || method == "project.restore" || method == "token.create" || method == "token.revoke" || method == "render.start" || method == "render.draft" || method == "preview.contact_sheet" || method == "media.thumbnail" || method == "preview.playback" || method == "media.proxy" || method == "media.proxy.delete" || method == "render.enqueue" || method == "render.duplicate" || method == "render.move" || method == "render.update" || method == "render.run_next" {
+        return true
+    }
+    if method == "captions.export" || method == "captions.import" || method == "edl.export" || method == "edl.import" || method == "fcpxml.export" || method == "fcpxml.import" || method == "aaf.export" || method == "aaf.import" {
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Helpers.
+
+pub fn unix_millis() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        0
+    } else {
+        (ns / 1_000_000).to_u64()
+    }
+}
+
+fn unix_seconds() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        0
+    } else {
+        (ns / 1_000_000_000).to_u64()
+    }
+}
+
+pub fn lock_status_json(dir: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let registry = widevideo.host.lock.LockRegistry.new()
+    let status = widevideo.host.lock.lock_status(registry, dir.clone())
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("enforced".clone(), std.json.Value.Bool { value: status.enforced }))
+    entries.push(("held".clone(), std.json.Value.Bool { value: status.held }))
+    entries.push(("stale".clone(), std.json.Value.Bool { value: status.stale }))
+    match status.pid {
+        Option.Some(p) => entries.push(("pid".clone(), std.json.Value.from_u64(p.to_u64()))),
+        Option.None => entries.push(("pid".clone(), std.json.Value.Null)),
+    }
+    match status.since {
+        Option.Some(s) => entries.push(("since".clone(), std.json.Value.from_u64(s))),
+        Option.None => entries.push(("since".clone(), std.json.Value.Null)),
+    }
+    match status.role {
+        Option.Some(r) => entries.push(("role".clone(), std.json.Value.Str { value: r.clone() })),
+        Option.None => entries.push(("role".clone(), std.json.Value.Null)),
+    }
+    match status.label {
+        Option.Some(l) => entries.push(("label".clone(), std.json.Value.Str { value: l.clone() })),
+        Option.None => entries.push(("label".clone(), std.json.Value.Null)),
+    }
+    entries.push(("note".clone(), std.json.Value.Str { value: status.note.clone() }))
+    widevideo.host.codec.json_obj(entries)
+}
+
+fn is_abs_path(path: str) -> bool {
+    if path.len() == 0 {
+        return false
+    }
+    let b = path.byte(0)
+    if b == '/' || b == '\\' {
+        return true
+    }
+    if path.len() >= 2 {
+        if path.byte(1) == ':' {
+            return true
+        }
+    }
+    false
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let out: bool = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        _ => false,
+    }
+    out
+}
+
+/// Resolve a bin resource to a file path the way media_target does.
+pub fn resolve_bin_resource(source_dir: Option<str>, session_dir: str, resource: str) -> str needs { std.sys.Fs } {
+    if is_abs_path(resource.clone()) {
+        return resource.clone()
+    }
+    match source_dir {
+        .Some(dir) => {
+            let joined = std.path.join(dir.clone(), resource.clone())
+            if file_exists(joined.clone()) {
+                return joined.clone()
+            }
+            let in_session = std.path.join(session_dir.clone(), resource.clone())
+            if file_exists(in_session.clone()) {
+                return in_session.clone()
+            }
+            joined.clone()
+        },
+        .None => std.path.join(session_dir.clone(), resource.clone()),
+    }
+}
+
+pub fn float_param(value: std.json.Value, name: str) -> Result<f64, RpcError> {
+    match value.as_f64() {
+        .Some(n) => return .Ok(n),
+        .None => (),
+    }
+    match value.as_str() {
+        .Some(s) => {
+            let parsed: Result<f64, std.Malformed> = try {
+                .Ok(std.num.parse_f64(std.text.trim(s.clone()))?)
+            } catch {
+                e => .Err(e),
+            }
+            match parsed {
+                .Ok(n) => return .Ok(n),
+                .Err(_) => (),
+            }
+        },
+        .None => (),
+    }
+    .Err(RpcError.invalid_params("'${name}' must be a number".clone()))
+}
+
+pub fn int_param(value: std.json.Value, name: str) -> Result<i64, RpcError> {
+    match value.as_i64() {
+        .Some(n) => .Ok(n),
+        .None => .Err(RpcError.invalid_params("'${name}' must be an integer".clone())),
+    }
+}
+
+pub fn required_str(params: std.json.Value, name: str, method: str) -> Result<str, RpcError> {
+    match widevideo.host.codec.json_get(params.clone(), name.clone()) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => {
+                let trimmed = std.text.trim(s.clone())
+                if trimmed.len() > 0 {
+                    return .Ok(trimmed.clone())
+                }
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    .Err(RpcError.invalid_params("${method} requires a non-empty '${name}'".clone()))
+}
+
+pub fn string_array_param(params: std.json.Value, name: str) -> Result<Option<Vec<str>>, RpcError> {
+    match widevideo.host.codec.json_get(params.clone(), name.clone()) {
+        .None => .Ok(Option.None),
+        .Some(v) => {
+            if v.is_null() {
+                return .Ok(Option.None)
+            }
+            match v {
+                .List { items } => {
+                    let out: Vec<str> = Vec.new()
+                    for i in 0..items.len() {
+                        match items[i].as_str() {
+                            .Some(text) => out.push(text.clone()),
+                            .None => return .Err(RpcError.invalid_params("'${name}' must contain strings".clone())),
+                        }
+                    }
+                    .Ok(Option.Some(out.clone()))
+                },
+                _ => .Err(RpcError.invalid_params("'${name}' must be an array of strings".clone())),
+            }
+        },
+    }
+}
+
+pub fn actor_param(params: std.json.Value) -> str {
+    match widevideo.host.codec.json_get(params.clone(), "actor".clone()) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => {
+                let trimmed = std.text.trim(s.clone())
+                if trimmed.len() > 0 {
+                    return trimmed.clone()
+                }
+                "rpc".clone()
+            },
+            .None => "rpc".clone(),
+        },
+        .None => "rpc".clone(),
+    }
+}
+
+pub fn optional_positive_dimension(params: std.json.Value, name: str) -> Result<Option<u32>, RpcError> {
+    match widevideo.host.codec.json_get(params.clone(), name.clone()) {
+        .None => .Ok(Option.None),
+        .Some(v) => {
+            if v.is_null() {
+                return .Ok(Option.None)
+            }
+            match int_param(v.clone(), name.clone()) {
+                .Ok(n) => {
+                    if n < 2 || n > 8192 {
+                        return .Err(RpcError.invalid_params("'${name}' must be between 2 and 8192".clone()))
+                    }
+                    .Ok(Option.Some(n.to_u32()))
+                },
+                .Err(e) => .Err(e.clone()),
+            }
+        },
+    }
+}
+
+pub fn even_round(value: f64) -> u32 {
+    let rounded = std.f64.round(value / 2.0)
+    let n: u32 = if rounded <= 0.0 {
+        0
+    } else if rounded >= 4294967295.0 {
+        4294967295
+    } else {
+        rounded.to_u32()
+    }
+    let even = n * 2
+    if even < 2 {
+        2
+    } else {
+        even
+    }
+}
+
+pub fn draft_dimensions(profile: widevideo.core.Profile, params: std.json.Value) -> Result<(u32, u32), RpcError> {
+    let width = match optional_positive_dimension(params.clone(), "width".clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let height = match optional_positive_dimension(params.clone(), "height".clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let pair: (u32, u32) = match width {
+        .Some(w) => match height {
+            .Some(h) => (w, h),
+            .None => {
+                let ratio = w.to_f64() * profile.height.to_f64() / profile.width.to_f64()
+                (w, even_round(ratio))
+            },
+        },
+        .None => match height {
+            .Some(h) => {
+                let ratio = h.to_f64() * profile.width.to_f64() / profile.height.to_f64()
+                (even_round(ratio), h)
+            },
+            .None => {
+                let w = even_round(profile.width.to_f64() / 2.0)
+                let h = even_round(w.to_f64() * profile.height.to_f64() / profile.width.to_f64())
+                (w, h)
+            },
+        },
+    }
+    if pair.0 == 0 || pair.1 == 0 || pair.0 > 8192 || pair.1 > 8192 {
+        return .Err(RpcError.invalid_params("draft dimensions out of range".clone()))
+    }
+    .Ok(pair)
+}
+
+pub fn contact_sheet_frames(params: std.json.Value, duration: i64) -> Result<Vec<i64>, RpcError> {
+    match widevideo.host.codec.json_get(params.clone(), "frames".clone()) {
+        .Some(value) => {
+            let items = match widevideo.host.codec.json_items(value.clone()) {
+                .Some(list) => list.clone(),
+                .None => return .Err(RpcError.invalid_params("'frames' must be an array of frame numbers".clone())),
+            }
+            if items.len() == 0 {
+                return .Err(RpcError.invalid_params("'frames' must not be empty".clone()))
+            }
+            if items.len() > 64 {
+                return .Err(RpcError.invalid_params("at most 64 frames per contact sheet".clone()))
+            }
+            let frames: Vec<i64> = Vec.new()
+            for i in 0..items.len() {
+                let frame = match int_param(items[i].clone(), "frames".clone()) {
+                    .Ok(n) => n,
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if frame < 0 {
+                    return .Err(RpcError.invalid_params("frame numbers must be non-negative".clone()))
+                }
+                if duration > 0 && frame >= duration {
+                    return .Err(RpcError.invalid_params("frame ${frame} is outside the project duration (${duration} frames)".clone()))
+                }
+                frames.push(frame)
+            }
+            return .Ok(frames.clone())
+        },
+        .None => (),
+    }
+    let count: u64 = match widevideo.host.codec.json_get(params.clone(), "count".clone()) {
+        .None => 6,
+        .Some(v) => {
+            if v.is_null() {
+                6
+            } else {
+                match int_param(v.clone(), "count".clone()) {
+                    .Ok(n) => {
+                        if n < 1 || n > 64 {
+                            return .Err(RpcError.invalid_params("'count' must be between 1 and 64".clone()))
+                        }
+                        n.to_u64()
+                    },
+                    .Err(e) => return .Err(e.clone()),
+                }
+            }
+        },
+    }
+    let default_end: i64 = if duration > 0 { duration } else { 1 }
+    let start: i64 = match widevideo.host.codec.json_get(params.clone(), "start".clone()) {
+        .None => 0,
+        .Some(v) => {
+            if v.is_null() {
+                0
+            } else {
+                match int_param(v.clone(), "start".clone()) {
+                    .Ok(n) => n,
+                    .Err(e) => return .Err(e.clone()),
+                }
+            }
+        },
+    }
+    let end_raw: i64 = match widevideo.host.codec.json_get(params.clone(), "end".clone()) {
+        .None => default_end,
+        .Some(v) => {
+            if v.is_null() {
+                default_end
+            } else {
+                match int_param(v.clone(), "end".clone()) {
+                    .Ok(n) => n,
+                    .Err(e) => return .Err(e.clone()),
+                }
+            }
+        },
+    }
+    if start < 0 {
+        return .Err(RpcError.invalid_params("'start' must be non-negative".clone()))
+    }
+    if end_raw <= start {
+        return .Err(RpcError.invalid_params("'end' must be greater than 'start'".clone()))
+    }
+    if duration > 0 && start >= duration {
+        return .Err(RpcError.invalid_params("'start' is at or beyond the project duration".clone()))
+    }
+    let end: i64 = if duration > 0 && end_raw > duration { duration } else { end_raw }
+    if end <= start {
+        return .Err(RpcError.invalid_params("'end' must be greater than 'start'".clone()))
+    }
+    let frames: Vec<i64> = Vec.new()
+    for i in 0..count {
+        let frame: i64 = if count == 1 {
+            start + (end - start) / 2
+        } else {
+            start + (i.to_i64() * (end - start - 1)) / (count.to_i64() - 1)
+        }
+        let found = false
+        for j in 0..frames.len() {
+            if frames[j] == frame {
+                found = true
+            }
+        }
+        if !found {
+            frames.push(frame)
+        }
+    }
+    .Ok(frames.clone())
+}
+
+pub fn snap_query_from_params(params: std.json.Value) -> Result<widevideo.core.SnapQuery, RpcError> {
+    let query = widevideo.core.SnapQuery.default()
+    match widevideo.host.codec.json_get(params.clone(), "playhead".clone()) {
+        .None => (),
+        .Some(v) => {
+            if !v.is_null() {
+                match int_param(v.clone(), "playhead".clone()) {
+                    .Ok(n) => query.playhead = Option.Some(widevideo.core.Frame.new(n)),
+                    .Err(e) => return .Err(e.clone()),
+                }
+            }
+        },
+    }
+    match widevideo.host.codec.json_get(params.clone(), "track_id".clone()) {
+        .None => (),
+        .Some(v) => {
+            if !v.is_null() {
+                match v.as_str() {
+                    .Some(s) => query.track_id = Option.Some(s.clone()),
+                    .None => return .Err(RpcError.invalid_params("'track_id' must be a string".clone())),
+                }
+            }
+        },
+    }
+    match widevideo.host.codec.json_get(params.clone(), "exclude_clip_id".clone()) {
+        .None => (),
+        .Some(v) => {
+            if !v.is_null() {
+                match v.as_str() {
+                    .Some(s) => query.exclude_clip_id = Option.Some(s.clone()),
+                    .None => return .Err(RpcError.invalid_params("'exclude_clip_id' must be a string".clone())),
+                }
+            }
+        },
+    }
+    match widevideo.host.codec.json_get(params.clone(), "near".clone()) {
+        .None => (),
+        .Some(v) => {
+            if !v.is_null() {
+                match int_param(v.clone(), "near".clone()) {
+                    .Ok(n) => query.near = Option.Some(widevideo.core.Frame.new(n)),
+                    .Err(e) => return .Err(e.clone()),
+                }
+            }
+        },
+    }
+    match widevideo.host.codec.json_get(params.clone(), "tolerance".clone()) {
+        .None => (),
+        .Some(v) => {
+            if !v.is_null() {
+                match int_param(v.clone(), "tolerance".clone()) {
+                    .Ok(n) => query.tolerance = Option.Some(widevideo.core.Frame.new(n)),
+                    .Err(e) => return .Err(e.clone()),
+                }
+            }
+        },
+    }
+    match query.tolerance {
+        .Some(t) => {
+            if t.get() < 0 {
+                return .Err(RpcError.invalid_params("'tolerance' must be non-negative".clone()))
+            }
+        },
+        .None => (),
+    }
+    .Ok(query.clone())
+}
+
+pub fn parse_transaction(params: std.json.Value) -> Result<widevideo.core.Transaction, RpcError> {
+    let tx = match widevideo.host.codec.json_get(params.clone(), "transaction".clone()) {
+        .None => return .Err(RpcError.invalid_params("missing 'transaction' object in params".clone())),
+        .Some(v) => v.clone(),
+    }
+    match widevideo.host.codec.transaction_from_json(tx.clone()) {
+        .Some(t) => .Ok(t.clone()),
+        .None => .Err(RpcError.invalid_params("invalid transaction: missing or malformed field".clone())),
+    }
+}
+
+pub fn apply_value(commit: widevideo.host.session.CommitResult) -> Result<std.json.Value, RpcError> {
+    let base = widevideo.host.rpc.commit_result_to_json(commit.clone())
+    match base.clone() {
+        .Object { keys, values } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            for i in 0..keys.len() {
+                entries.push((keys[i].clone(), values[i].clone()))
+            }
+            entries.push(("status".clone(), std.json.Value.Str { value: "committed".clone() }))
+            .Ok(widevideo.host.codec.json_obj(entries))
+        },
+        _ => .Ok(base.clone()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct render markers and events.
+
+pub const DIRECT_ACTIVE_MARKER: str = "render-direct.active"
+pub const DIRECT_CANCEL_FLAG: str = "render-cancel-direct.flag"
+
+pub fn direct_render_active(dir: str) -> bool needs { std.sys.Fs } {
+    file_exists(std.path.join(dir.clone(), DIRECT_ACTIVE_MARKER))
+}
+
+pub fn mark_direct_active(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    let path = std.path.join(dir.clone(), DIRECT_ACTIVE_MARKER)
+    let text = "${std.sys.Process.pid()}\n"
+    try {
+        let _ = std.sys.Fs.write(path.clone(), std.bytes.of_str(text.clone()))?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => (),
+    }
+    ()
+}
+
+pub fn request_direct_cancel(dir: str) -> Result<(), widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock } {
+    let path = std.path.join(dir.clone(), DIRECT_CANCEL_FLAG)
+    let text = "${unix_seconds()}\n"
+    try {
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(text.clone()))?
+        .Ok(())
+    } catch {
+        err => .Err(widevideo.host.HostError.Io {
+            context: "failed to write direct render cancel flag".clone(),
+            source: "${err}".clone(),
+        }),
+    }
+}
+
+pub fn direct_cancel_requested(dir: str) -> bool needs { std.sys.Fs } {
+    file_exists(std.path.join(dir.clone(), DIRECT_CANCEL_FLAG))
+}
+
+pub fn clear_direct_cancel(dir: str) needs { std.sys.Fs } {
+    let path = std.path.join(dir.clone(), DIRECT_CANCEL_FLAG)
+    try {
+        let _ = std.sys.Fs.remove(path.clone())?
+    } catch {
+        _ => (),
+    }
+    ()
+}
+
+pub fn finish_direct_render(dir: str) needs { std.sys.Fs } {
+    let path = std.path.join(dir.clone(), DIRECT_ACTIVE_MARKER)
+    try {
+        let _ = std.sys.Fs.remove(path.clone())?
+    } catch {
+        _ => (),
+    }
+    clear_direct_cancel(dir.clone())
+}
+
+pub fn append_render_event(dir: str, kind: str, actor: str, data: std.json.Value) -> Result<(), widevideo.host.HostError> needs { std.sys.Fs, std.sys.Clock } {
+    let fields = widevideo.host.events.EventFields {
+        revision: Option.None,
+        actor: Option.Some(actor.clone()),
+        label: Option.None,
+        transaction_id: Option.None,
+        data: data.clone(),
+    }
+    match widevideo.host.events.append_event(dir.clone(), kind.clone(), fields) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(err.clone()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy request parsing helpers kept for the IPC line contract.
 
 /// One decoded JSON-RPC request line.
 pub struct Request {
@@ -105,123 +1007,102 @@ fn error_response(id_text: str, code: str, message: str) -> str {
     out
 }
 
-const STATUS_HEAD: str = r##"{"duration_frames":0,"journal_entries":0,"marker_categories":[{"color":"#9b59b6","index":0,"name":"Category 1"},{"color":"#3daee9","index":1,"name":"Category 2"},{"color":"#1abc9c","index":2,"name":"Category 3"},{"color":"#1cdc9a","index":3,"name":"Category 4"},{"color":"#c9ce3b","index":4,"name":"Category 5"},{"color":"#fdbc4b","index":5,"name":"Category 6"},{"color":"#f39c1f","index":6,"name":"Category 7"},{"color":"#f47750","index":7,"name":"Category 8"},{"color":"#da4453","index":8,"name":"Category 9"}],"markers":[],"name":"Untitled","profile":{"colorspace":709,"description":"HD 1080p 25 fps","display_aspect_den":9,"display_aspect_num":16,"frame_rate":{"den":1,"num":25},"height":1080,"progressive":true,"sample_aspect_den":1,"sample_aspect_num":1,"width":1920},"project":"##
-
-const STATUS_MID: str = r#","project_id":"0","redo_depth":0,"revision":0,"session":"#
-
-const STATUS_TAIL: str = r#","snap_points":[],"sources":[],"track_mix":{},"tracks":[],"transitions":[],"undo_depth":0,"zone":{"duration":0,"start":0}}"#
-
-/// The minimal status shared by session.status, project.inspect and timeline.inspect.
-pub fn status_json(dir: str) -> str {
-    let project = std.path.join(dir, "base.kdenlive")
-    let out = STATUS_HEAD
-    push_json_str(mut out, project)
-    out.push(STATUS_MID)
-    push_json_str(mut out, dir)
-    out.push(STATUS_TAIL)
-    out
-}
-
-const CONTEXT_HEAD: str = r#"{"actor":"owner","project_lock":{"enforced":true,"held":false,"label":null,"note":"session is not locked","pid":null,"role":null,"since":null,"stale":false},"scopes":["observe","edit","render","export","admin"],"session":"#
-
-pub fn context_json(dir: str) -> str {
-    let out = CONTEXT_HEAD
-    push_json_str(mut out, dir)
+fn success_response(id_text: str, result_json: str) -> str {
+    let out = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_text)
+    out.push(",\"result\":")
+    out.push(result_json)
     out.push("}")
     out
 }
 
-const PROXIES_HEAD: str = r#"{"missing":0,"proxies":[],"proxy_dir":"#
-
-const PROXIES_TAIL: str = r#","ready":0,"sources":[],"stale":0}"#
-
-pub fn proxies_json(dir: str) -> str {
-    let proxy_dir = std.path.join(dir, "proxies")
-    let out = PROXIES_HEAD
-    push_json_str(mut out, proxy_dir)
-    out.push(PROXIES_TAIL)
-    out
+/// Runs one method against the session directory; unknown methods are -32601.
+pub fn dispatch(dir: str, method: str) -> Outcome
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Process,
+        std.sys.Env,
+        std.sys.Stdio,
+        widevideo.host.mlt_native.Kernel32,
+        widevideo.host.mlt_native.Mlt,
+        std.Unsafe,
+    } {
+    let host = Host.with_caller(dir.clone(), widevideo.host.control.Caller.owner())
+    let params = std.json.Value.Null
+    match Host.call(host, method.clone(), params) {
+        .Ok(result) => .Found { result: std.json.encode(canonical(result.clone())) },
+        .Err(err) => .Missing { message: err.message.clone() },
+    }
 }
 
-const RECOVERY_JSON: str = r#"{"autosave":null,"autosave_current":false,"backups":[],"journal_entries":0,"lock":{"enforced":true,"held":false,"label":null,"note":"session is not locked","pid":null,"role":null,"since":null,"stale":false},"note":"session is clean; working.kdenlive matches the replay of base + journal","pending":false,"revision":0,"snapshots":[],"stale_temp_files":[],"torn_journal_bytes":0,"working_stale":false}"#
-
-const RENDER_QUEUE_JSON: str = r#"{"counts":{"cancelled":0,"completed":0,"failed":0,"queued":0,"running":0,"total":0},"jobs":[],"running":false,"worker_pid":null}"#
-
-const AUTOSAVE_JSON: str = r#"{"bytes":0,"journal_entries":0,"path":null,"revision":0,"timestamp":0,"written":false}"#
-
-const SNAPSHOT_LIST_JSON: str = r#"{"snapshots":[]}"#
-
-const EVENTS_LIST_JSON: str = r#"{"events":[],"latest_seq":0,"next_since":0}"#
-
-const HISTORY_LIST_JSON: str = "[]"
-
-/// Runs one method against the session directory; unknown methods are -32601.
-pub fn dispatch(dir: str, method: str) -> Outcome {
-    if method == "session.recovery" {
-        .Found(RECOVERY_JSON)
-    } else if method == "timeline.inspect" || method == "project.inspect" || method == "session.status" {
-        .Found(status_json(dir))
-    } else if method == "events.list" {
-        .Found(EVENTS_LIST_JSON)
-    } else if method == "snapshot.list" {
-        .Found(SNAPSHOT_LIST_JSON)
-    } else if method == "history.list" {
-        .Found(HISTORY_LIST_JSON)
-    } else if method == "render.queue" {
-        .Found(RENDER_QUEUE_JSON)
-    } else if method == "media.proxies" {
-        .Found(proxies_json(dir))
-    } else if method == "session.context" {
-        .Found(context_json(dir))
-    } else if method == "session.autosave" {
-        .Found(AUTOSAVE_JSON)
-    } else {
-        .Missing("method not found: $method")
+/// Handle one JSON-RPC 2.0 request object; None for notifications.
+pub fn handle_json_rpc(dir: str, request: std.json.Value) -> Option<str>
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Process,
+        std.sys.Env,
+        std.sys.Stdio,
+        widevideo.host.mlt_native.Kernel32,
+        widevideo.host.mlt_native.Mlt,
+        std.Unsafe,
+    } {
+    let id_opt = widevideo.host.codec.json_get(request.clone(), "id".clone())
+    let id_text = match id_opt.clone() {
+        .Some(v) => std.json.encode(v.clone()),
+        .None => "null".clone(),
+    }
+    let method_opt: Option<str> = match widevideo.host.codec.json_get(request.clone(), "method".clone()) {
+        .Some(v) => v.as_str(),
+        .None => Option.None,
+    }
+    let method = match method_opt {
+        .Some(m) => m.clone(),
+        .None => {
+            let out = error_response(id_text.clone(), "-32600".clone(), "invalid request: missing 'method'".clone())
+            return .Some(out)
+        },
+    }
+    let params = match widevideo.host.codec.json_get(request.clone(), "params".clone()) {
+        .Some(p) => p.clone(),
+        .None => std.json.Value.Null,
+    }
+    let host = Host.with_caller(dir.clone(), widevideo.host.control.Caller.owner())
+    let response = match Host.call(host, method.clone(), params.clone()) {
+        .Ok(result) => success_response(id_text.clone(), std.json.encode(canonical(result.clone()))),
+        .Err(err) => error_response(id_text.clone(), "${err.code}", err.message.clone()),
+    }
+    match id_opt {
+        .Some(_) => .Some(response),
+        .None => .None,
     }
 }
 
 /// Answers one request line without its newline; .None for a notification.
-pub fn handle_request(dir: str, line: str) -> Option<str> {
-    let message = ""
-    let parsed: Option<Option<Request>> = try {
-        .Some(parse_request(line)?)
+pub fn handle_request(dir: str, line: str) -> Option<str>
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Process,
+        std.sys.Env,
+        std.sys.Stdio,
+        widevideo.host.mlt_native.Kernel32,
+        widevideo.host.mlt_native.Mlt,
+        std.Unsafe,
+    } {
+    let parsed: Result<std.json.Value, std.json.Bad> = try {
+        .Ok(std.json.Value.parse(line.clone())?)
     } catch {
-        err => {
-            message = "parse error: ${err.format()}"
-            .None
-        },
+        err => .Err(err),
     }
     match parsed {
-        .None => .Some(error_response("null", "-32700", message)),
-        .Some(found) => match found {
-            .None => .Some(error_response("null", "-32600", "invalid request: missing 'method'")),
-            .Some(req) => {
-                let head = "{\"jsonrpc\":\"2.0\",\"id\":"
-                head.push(req.id_text)
-                match req.method {
-                    .None => {
-                        head.push(",\"error\":{\"code\":-32600,\"message\":\"invalid request: missing 'method'\"}}")
-                        .Some(head)
-                    },
-                    .Some(method) => {
-                        if !req.has_id {
-                            return .None
-                        }
-                        match dispatch(dir, method) {
-                            .Found(result) => {
-                                head.push(",\"result\":")
-                                head.push(result)
-                                head.push("}")
-                                .Some(head)
-                            },
-                            .Missing(message) => {
-                                let out = error_response(req.id_text, "-32601", message)
-                                .Some(out)
-                            },
-                        }
-                    },
-                }
-            },
+        .Err(err) => .Some(error_response("null".clone(), "-32700".clone(), "parse error: ${err.format()}".clone())),
+        .Ok(value) => {
+            if !value.is_object() {
+                return .Some(error_response("null".clone(), "-32600".clone(), "invalid request: missing 'method'".clone()))
+            }
+            handle_json_rpc(dir.clone(), value.clone())
         },
     }
 }
@@ -239,21 +1120,27 @@ test "json strings are escaped" {
 }
 
 test "unknown method is -32601" {
-    let answer = handle_request("C:\\s", "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"no.such\"}") ?? ""
-    assert answer == "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32601,\"message\":\"method not found: no.such\"}}"
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let answer = handle_request("C:\\s", "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"no.such\"}") ?? ""
+        assert answer == "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32601,\"message\":\"method not found: no.such\"}}"
+    }
 }
 
 test "events.list keeps empty arrays" {
-    let answer = handle_request("C:\\s", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events.list\"}") ?? ""
-    assert answer == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"events\":[],\"latest_seq\":0,\"next_since\":0}}"
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let answer = handle_request("C:\\s", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events.list\"}") ?? ""
+        assert answer == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"events\":[],\"latest_seq\":0,\"next_since\":0}}"
+    }
 }
 
 test "missing method is -32600 and notifications are silent" {
-    let answer = handle_request("C:\\s", "{\"id\":1}")
-    match answer {
-        .Some(text) => assert text == "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32600,\"message\":\"invalid request: missing 'method'\"}}",
-        .None => assert false,
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, widevideo.host.mlt_native.Kernel32, widevideo.host.mlt_native.Mlt, std.Unsafe } {
+        let answer = handle_request("C:\\s", "{\"id\":1}")
+        match answer {
+            .Some(text) => assert text == "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32600,\"message\":\"invalid request: missing 'method'\"}}",
+            .None => assert false,
+        }
+        let note = handle_request("C:\\s", "{\"jsonrpc\":\"2.0\",\"method\":\"events.list\"}")
+        assert note is .None
     }
-    let note = handle_request("C:\\s", "{\"jsonrpc\":\"2.0\",\"method\":\"events.list\"}")
-    assert note is .None
 }

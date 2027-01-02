@@ -1,0 +1,568 @@
+namespace widevideo.host.rpc
+
+// Session, snapshot, token, timeline, event and edit RPC handlers.
+
+fn trimmed_str(params: std.json.Value, name: str) -> Option<str> {
+    match widevideo.host.codec.json_get(params.clone(), name.clone()) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => {
+                let t = std.text.trim(s.clone())
+                if t.len() > 0 {
+                    Option.Some(t.clone())
+                } else {
+                    Option.None
+                }
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+fn with_key(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match v.clone() {
+        .Object { keys, values } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            for i in 0..keys.len() {
+                entries.push((keys[i].clone(), values[i].clone()))
+            }
+            entries.push((key.clone(), value.clone()))
+            widevideo.host.codec.json_obj(entries)
+        },
+        _ => v.clone(),
+    }
+}
+
+pub fn session_status(h: Host) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    match widevideo.host.session.Session.status(session) {
+        .Ok(status) => .Ok(session_status_to_json(status)),
+        .Err(e) => .Err(rpc_error_from_host(e.clone())),
+    }
+}
+
+pub fn session_context(h: Host) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("session".clone(), jstr(h.dir.clone())))
+    entries.push(("actor".clone(), jstr(h.caller.actor.clone())))
+    entries.push(("scopes".clone(), widevideo.host.control.scopes_to_json(h.caller.scopes.clone())))
+    entries.push(("project_lock".clone(), lock_status_json(h.dir.clone())))
+    .Ok(obj(entries))
+}
+
+pub fn session_lock(h: Host) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    .Ok(lock_status_json(h.dir.clone()))
+}
+
+pub fn session_recover(h: Host) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    match widevideo.host.session.Session.recover(session) {
+        .Ok(r) => .Ok(recover_result_to_json(r)),
+        .Err(e) => .Err(RpcError.application("session.recover failed: ${widevideo.host.HostError.message(e)}".clone())),
+    }
+}
+
+pub fn session_autosave(h: Host) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    match widevideo.host.session.Session.autosave(session) {
+        .Ok(r) => .Ok(autosave_result_to_json(r)),
+        .Err(e) => .Err(rpc_error_from_host(e.clone())),
+    }
+}
+
+pub fn session_recovery(h: Host) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let status = match widevideo.host.session.Session.status(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let pending = match widevideo.host.session.Session.pending_recovery(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let backups = match widevideo.host.session.Session.list_backups(session.clone()) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let snapshots = match widevideo.host.session.Session.list_snapshots(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let snapshot_items: Vec<std.json.Value> = Vec.new()
+    for i in 0..snapshots.len() {
+        snapshot_items.push(snapshot_info_to_json(snapshots[i].clone()))
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("pending".clone(), jbool(pending.pending)))
+    match pending.autosave {
+        .Some(a) => entries.push(("autosave".clone(), autosave_meta_to_json(a.clone()))),
+        .None => entries.push(("autosave".clone(), std.json.Value.Null)),
+    }
+    entries.push(("autosave_current".clone(), jbool(pending.autosave_current)))
+    entries.push(("torn_journal_bytes".clone(), ju64(pending.torn_journal_bytes)))
+    entries.push(("stale_temp_files".clone(), str_list_json(pending.stale_temp_files.clone())))
+    entries.push(("working_stale".clone(), jbool(pending.working_stale)))
+    entries.push(("note".clone(), jstr(pending.note.clone())))
+    entries.push(("revision".clone(), ju64(status.revision)))
+    entries.push(("journal_entries".clone(), ju64(status.journal_entries)))
+    entries.push(("backups".clone(), str_list_json(backups.clone())))
+    entries.push(("snapshots".clone(), widevideo.host.codec.json_list(snapshot_items)))
+    entries.push(("lock".clone(), lock_status_json(h.dir.clone())))
+    .Ok(obj(entries))
+}
+
+pub fn snapshot_create(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let name = match trimmed_str(params.clone(), "name".clone()) {
+        .Some(v) => v,
+        .None => return .Err(RpcError.invalid_params("snapshot.create requires a non-empty 'name'".clone())),
+    }
+    let note = match widevideo.host.codec.json_get(params.clone(), "note".clone()) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => "".clone(),
+        },
+        .None => "".clone(),
+    }
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    match widevideo.host.session.Session.create_snapshot(session, name, note) {
+        .Ok(info) => .Ok(snapshot_info_to_json(info)),
+        .Err(e) => .Err(rpc_error_from_host(e.clone())),
+    }
+}
+
+pub fn snapshot_list(h: Host) -> Result<std.json.Value, RpcError> needs { std.sys.Fs } {
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let snapshots = match widevideo.host.session.Session.list_snapshots(session) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let items: Vec<std.json.Value> = Vec.new()
+    for i in 0..snapshots.len() {
+        items.push(snapshot_info_to_json(snapshots[i].clone()))
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("snapshots".clone(), widevideo.host.codec.json_list(items)))
+    .Ok(obj(entries))
+}
+
+pub fn snapshot_restore(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let id = match trimmed_str(params.clone(), "id".clone()) {
+        .Some(v) => v,
+        .None => return .Err(RpcError.invalid_params("snapshot.restore requires a non-empty 'id'".clone())),
+    }
+    let out = match trimmed_str(params.clone(), "out".clone()) {
+        .Some(v) => v,
+        .None => return .Err(RpcError.invalid_params("snapshot.restore requires an 'out' directory".clone())),
+    }
+    let out_path = widevideo.host.control.resolve_output_path(h.dir.clone(), out)
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let restored = match widevideo.host.session.Session.restore_snapshot(session, id.clone(), out_path.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let status = match widevideo.host.session.Session.status(restored) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("session".clone(), jstr(out_path.clone())))
+    entries.push(("id".clone(), jstr(id.clone())))
+    entries.push(("status".clone(), session_status_to_json(status)))
+    .Ok(obj(entries))
+}
+
+pub fn backup_restore(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let name = match trimmed_str(params.clone(), "name".clone()) {
+        .Some(v) => v,
+        .None => return .Err(RpcError.invalid_params("backup.restore requires a non-empty 'name'".clone())),
+    }
+    let out = match trimmed_str(params.clone(), "out".clone()) {
+        .Some(v) => v,
+        .None => return .Err(RpcError.invalid_params("backup.restore requires an 'out' directory".clone())),
+    }
+    let out_path = widevideo.host.control.resolve_output_path(h.dir.clone(), out)
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let restored = match widevideo.host.session.Session.restore_backup(session, name.clone(), out_path.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let status = match widevideo.host.session.Session.status(restored) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("session".clone(), jstr(out_path.clone())))
+    entries.push(("name".clone(), jstr(name.clone())))
+    entries.push(("status".clone(), session_status_to_json(status)))
+    .Ok(obj(entries))
+}
+
+pub fn project_archive(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let out = match trimmed_str(params.clone(), "out".clone()) {
+        .Some(v) => v,
+        .None => return .Err(RpcError.invalid_params("project.archive requires an 'out' archive path".clone())),
+    }
+    let out_path = widevideo.host.control.resolve_output_path(h.dir.clone(), out)
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    match widevideo.host.archive.create_archive(session, out_path) {
+        .Ok(r) => .Ok(widevideo.host.archive.archive_result_to_json(r)),
+        .Err(e) => .Err(rpc_error_from_host(e.clone())),
+    }
+}
+
+pub fn project_restore(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let raw_opt = match trimmed_str(params.clone(), "path".clone()) {
+        .Some(v) => Option.Some(v),
+        .None => trimmed_str(params.clone(), "archive".clone()),
+    }
+    let raw = match raw_opt {
+        .Some(v) => v,
+        .None => return .Err(RpcError.invalid_params("project.restore requires a non-empty 'path' archive".clone())),
+    }
+    let archive_path = if is_abs_path(raw.clone()) {
+        raw.clone()
+    } else {
+        std.path.join(h.dir.clone(), raw.clone())
+    }
+    let out = match trimmed_str(params.clone(), "out".clone()) {
+        .Some(v) => v,
+        .None => return .Err(RpcError.invalid_params("project.restore requires an 'out' directory".clone())),
+    }
+    let out_path = widevideo.host.control.resolve_output_path(h.dir.clone(), out)
+    let restored = match widevideo.host.archive.restore_archive(archive_path, out_path) {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let restored_session = restored.0
+    let result = restored.1
+    let status = match widevideo.host.session.Session.status(restored_session) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let base = widevideo.host.archive.restore_result_to_json(result)
+    .Ok(with_key(base, "status".clone(), session_status_to_json(status)))
+}
+
+pub fn token_create(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let actor = match trimmed_str(params.clone(), "actor".clone()) {
+        .Some(v) => v,
+        .None => return .Err(RpcError.invalid_params("token.create requires a non-empty 'actor'".clone())),
+    }
+    let scopes_value = match widevideo.host.codec.json_get(params.clone(), "scopes".clone()) {
+        .Some(v) => match widevideo.host.codec.json_items(v.clone()) {
+            .Some(items) => items.clone(),
+            .None => return .Err(RpcError.invalid_params("token.create requires a 'scopes' array".clone())),
+        },
+        .None => return .Err(RpcError.invalid_params("token.create requires a 'scopes' array".clone())),
+    }
+    let scopes: Vec<widevideo.host.control.Scope> = Vec.new()
+    for i in 0..scopes_value.len() {
+        let name = match scopes_value[i].as_str() {
+            .Some(s) => s.clone(),
+            .None => return .Err(RpcError.invalid_params("scopes must be strings".clone())),
+        }
+        let scope = match widevideo.host.control.Scope.parse(name.clone()) {
+            .Some(sc) => sc,
+            .None => return .Err(RpcError.invalid_params("unknown scope '${name}' (expected observe, edit, render, export or admin)".clone())),
+        }
+        scopes.push(scope)
+    }
+    let created = match widevideo.host.control.create_token(h.dir.clone(), actor, scopes) {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let info = created.0
+    let token = created.1
+    let value = widevideo.host.control.token_info_to_json(info)
+    .Ok(with_key(value, "token".clone(), jstr(token.clone())))
+}
+
+pub fn token_list(h: Host) -> Result<std.json.Value, RpcError> needs { std.sys.Fs } {
+    let tokens = match widevideo.host.control.list_tokens(h.dir.clone()) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("tokens".clone(), token_list_to_json(tokens.clone())))
+    .Ok(obj(entries))
+}
+
+pub fn token_revoke(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let id = match required_str(params.clone(), "id".clone(), "token.revoke".clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let info = match widevideo.host.control.revoke_token(h.dir.clone(), id) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("revoked".clone(), widevideo.host.control.token_info_to_json(info)))
+    .Ok(obj(entries))
+}
+
+pub fn timeline_inspect(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let query = match snap_query_from_params(params.clone()) {
+        .Ok(q) => q,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let status = match widevideo.host.session.Session.status(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let state = match widevideo.host.session.Session.state(session.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let project = widevideo.core.Engine.project(state.engine.clone())
+    let points = widevideo.core.snap_points(project.clone(), query.clone())
+    let point_items: Vec<std.json.Value> = Vec.new()
+    for i in 0..points.len() {
+        point_items.push(widevideo.host.codec.snap_point_to_json(points[i].clone()))
+    }
+    let value = session_status_to_json(status)
+    let mut_with_points = with_key(value, "snap_points".clone(), widevideo.host.codec.json_list(point_items))
+    match query.near {
+        .Some(_) => {
+            let nearest = match widevideo.core.nearest_snap(project.clone(), query.clone()) {
+                .Some(p) => widevideo.host.codec.snap_point_to_json(p),
+                .None => std.json.Value.Null,
+            }
+            .Ok(with_key(mut_with_points, "nearest_snap".clone(), nearest))
+        },
+        .None => .Ok(mut_with_points),
+    }
+}
+
+pub fn snap_query_call(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let query = match snap_query_from_params(params.clone()) {
+        .Ok(q) => q,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let state = match widevideo.host.session.Session.state(session) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let project = widevideo.core.Engine.project(state.engine.clone())
+    let points = widevideo.core.snap_points(project.clone(), query.clone())
+    let point_items: Vec<std.json.Value> = Vec.new()
+    for i in 0..points.len() {
+        point_items.push(widevideo.host.codec.snap_point_to_json(points[i].clone()))
+    }
+    let nearest = match widevideo.core.nearest_snap(project.clone(), query.clone()) {
+        .Some(p) => widevideo.host.codec.snap_point_to_json(p),
+        .None => std.json.Value.Null,
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("snap_points".clone(), widevideo.host.codec.json_list(point_items)))
+    entries.push(("nearest".clone(), nearest))
+    .Ok(obj(entries))
+}
+
+pub fn history_list(h: Host) -> Result<std.json.Value, RpcError> needs { std.sys.Fs } {
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let entries = match widevideo.host.session.Session.history(session) {
+        .Ok(entries) => entries,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let items: Vec<std.json.Value> = Vec.new()
+    for i in 0..entries.len() {
+        match history_entry_to_json(entries[i].clone()) {
+            .Some(v) => items.push(v),
+            .None => items.push(std.json.Value.Null),
+        }
+    }
+    .Ok(widevideo.host.codec.json_list(items))
+}
+
+pub fn events_list(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs } {
+    let since: u64 = match widevideo.host.codec.json_get(params.clone(), "since".clone()) {
+        .None => 0,
+        .Some(value) => {
+            if value.is_null() {
+                0
+            } else {
+                let n = match int_param(value.clone(), "since".clone()) {
+                    .Ok(n) => n,
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if n < 0 {
+                    return .Err(RpcError.invalid_params("'since' must be non-negative".clone()))
+                }
+                n.to_u64()
+            }
+        },
+    }
+    let limit: u64 = match widevideo.host.codec.json_get(params.clone(), "limit".clone()) {
+        .None => 100,
+        .Some(value) => {
+            if value.is_null() {
+                100
+            } else {
+                let n = match int_param(value.clone(), "limit".clone()) {
+                    .Ok(n) => n,
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if n < 1 {
+                    return .Err(RpcError.invalid_params("'limit' must be at least 1".clone()))
+                }
+                if n > 1000 { 1000 } else { n.to_u64() }
+            }
+        },
+    }
+    let kinds = match string_array_param(params.clone(), "kinds".clone()) {
+        .Ok(k) => k,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let all = match widevideo.host.events.read_events(h.dir.clone()) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let selected = widevideo.host.events.select_events(all.clone(), since, limit, kinds.clone())
+    let picked = selected.0
+    let next_since = selected.1
+    let latest_seq = selected.2
+    let items: Vec<std.json.Value> = Vec.new()
+    for i in 0..picked.len() {
+        items.push(widevideo.host.events.event_to_json(picked[i].clone()))
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("events".clone(), widevideo.host.codec.json_list(items)))
+    entries.push(("next_since".clone(), ju64(next_since)))
+    entries.push(("latest_seq".clone(), ju64(latest_seq)))
+    .Ok(obj(entries))
+}
+
+pub fn events_subscribe(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs } {
+    let kinds = match string_array_param(params.clone(), "kinds".clone()) {
+        .Ok(k) => k,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let all = match widevideo.host.events.read_events(h.dir.clone()) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let cursor: u64 = if all.len() > 0 { all[all.len() - 1].seq } else { 0 }
+    let kind_list: Vec<str> = match kinds {
+        .Some(list) => list.clone(),
+        .None => Vec.new(),
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("subscribed".clone(), jbool(true)))
+    entries.push(("cursor".clone(), ju64(cursor)))
+    entries.push(("kinds".clone(), str_list_json(kind_list.clone())))
+    entries.push(("note".clone(), jstr("live notifications are delivered on IPC connections as {\"jsonrpc\":\"2.0\",\"method\":\"events.event\",\"params\":<event>}".clone())))
+    .Ok(obj(entries))
+}
+
+pub fn edit_propose(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let tx = match parse_transaction(params.clone()) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    let proposal = match widevideo.host.session.Session.propose(session, tx) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    match widevideo.host.codec.proposal_to_json(proposal) {
+        .Some(v) => .Ok(v),
+        .None => .Err(RpcError.application("failed to serialize proposal".clone())),
+    }
+}
+
+pub fn edit_apply(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let tx = match parse_transaction(params.clone()) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    match widevideo.host.session.Session.apply(session, tx) {
+        .Ok(commit) => apply_value(commit),
+        .Err(e) => .Err(rpc_error_from_host(e.clone())),
+    }
+}
+
+pub fn edit_undo(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let actor = actor_param(params.clone())
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    match widevideo.host.session.Session.undo(session, actor) {
+        .Ok(commit) => apply_value(commit),
+        .Err(e) => .Err(rpc_error_from_host(e.clone())),
+    }
+}
+
+pub fn edit_redo(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let actor = actor_param(params.clone())
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    match widevideo.host.session.Session.redo(session, actor) {
+        .Ok(commit) => apply_value(commit),
+        .Err(e) => .Err(rpc_error_from_host(e.clone())),
+    }
+}
+
+pub fn session_save(h: Host, params: std.json.Value) -> Result<std.json.Value, RpcError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let out = match trimmed_str(params.clone(), "out".clone()) {
+        .Some(v) => v,
+        .None => return .Err(RpcError.invalid_params("session.save requires a non-empty 'out' path".clone())),
+    }
+    let path = widevideo.host.control.resolve_output_path(h.dir.clone(), out)
+    let session = match Host.session(h.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rpc_error_from_host(e.clone())),
+    }
+    match widevideo.host.session.Session.save(session, path) {
+        .Ok(saved) => .Ok(save_result_to_json(saved)),
+        .Err(e) => .Err(rpc_error_from_host(e.clone())),
+    }
+}
